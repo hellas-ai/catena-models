@@ -318,6 +318,17 @@ impl Weights {
             .with_context(|| format!("missing tensor {name}"))?;
         Ok(&self.shards[t.file].bytes[t.offset..t.offset + t.len])
     }
+    /// Upload an original tensor's bytes without changing its element type.
+    pub fn upload_raw(&self, runtime: &Runtime, name: &str) -> Result<MemOwn> {
+        let (words, tail) = self.raw_bytes(name)?.as_chunks::<2>();
+        ensure!(
+            tail.is_empty(),
+            "{name}: expected a whole number of 16-bit words"
+        );
+        let words: Vec<_> = words.iter().map(|word| u16::from_le_bytes(*word)).collect();
+        Ok(runtime.mem_u16(&words)?)
+    }
+
     pub fn host_f32(&self, name: &str) -> Result<Vec<f32>> {
         let t = self
             .tensors
@@ -407,6 +418,33 @@ impl Weights {
     pub(crate) fn insert_prepared(&mut self, name: &str, mem: MemOwn) -> Result<()> {
         ensure!(self.tensors.contains_key(name), "missing tensor {name}");
         self.converted.insert(name.to_owned(), mem);
+        Ok(())
+    }
+    /// Give the GPU a view of the original tensor without changing its element
+    /// type. HIP can map aligned mmap ranges directly; CUDA and misaligned
+    /// views need their own allocation.
+    pub fn prepare_raw(&mut self, runtime: &Runtime, name: &str) -> Result<()> {
+        let tensor = self
+            .tensors
+            .get(name)
+            .with_context(|| format!("missing tensor {name}"))?;
+        if runtime.dialect() == GpuDialect::Cuda
+            || !tensor
+                .offset
+                .is_multiple_of(tensor.dtype.bitsize().div_ceil(8))
+        {
+            let memory = self.upload_raw(runtime, name)?;
+            self.converted.insert(name.to_owned(), memory);
+        } else if !self.map_whole_shards {
+            let mapping =
+                MappedWeight::from_file(&self.shards[tensor.file].file, tensor.offset, tensor.len)?;
+            self.mapped.insert(name.to_owned(), mapping);
+        } else if self.shards[tensor.file].registration.is_none() {
+            self.shards[tensor.file].registration = Some(GpuRegistration::new(
+                &self.shards[tensor.file].bytes,
+                runtime.dialect(),
+            )?);
+        }
         Ok(())
     }
     /// Map only the tensor's pages so unused or repacked tensors stay pageable.
