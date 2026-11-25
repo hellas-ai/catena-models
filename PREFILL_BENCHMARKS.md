@@ -282,3 +282,324 @@ establish parity for other prompts or dense model sizes. WMMA remains opt-in.
 All library tests passed (30 passed, one ignored), as did all-target compilation,
 source-generation checks, focused GPU projection/FFN checks, and the compiler's
 native/emulated HIP stress check. No model inference was moved into Rust.
+
+## Qwen3 FP8 prefill on NVIDIA CUDA
+
+`--prefill-dtype fp8` selects native E4M3 projections for dense Qwen3 FP8
+safetensors. `--prefill-dtype bf16` remains the default. The initial FP8 path
+covers Q/K/V, attention output, and gate/up/down projections. It fuses residual
+addition and gate/up SiLU multiplication while retaining the existing BF16
+rounding boundaries. Attention, KV storage, normalization, vocabulary output,
+and single-token execution use their existing kernels.
+
+The checkpoint used here is `unsloth/Qwen3-0.6B-FP8`, revision
+`877ed919128bc5b13ab7f30878c6cf1ae78f4531`. Its 196 projection matrices are E4M3
+with 128×128 weight blocks and BF16 `weight_scale_inv` tensors. The loader also
+accepts F32 scales and explicit `quant_type: "float"`; this revision omits that
+field. Despite the scale tensor's name, reconstruction multiplies by it:
+`W[n,k] = decode_e4m3(bits[n,k]) * weight_scale_inv[n/128,k/128]`.
+
+Activations are dynamically quantized per token and 128-element K group using
+`amax / 448`, with scale 1 for an all-zero group. Packed conversion uses CUDA's
+round-to-nearest and finite saturation. GEMM accumulates each K group in FP32
+with `mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32`, then applies that
+group's activation and weight scales before adding to the final sum. Applying
+one scale after the entire K reduction would be incorrect.
+
+Kernels use four warps and 16×64×128 or 64×64×128 tiles, with shared-memory rows
+padded to avoid bank conflicts. Row tails are masked. Projection widths must be
+multiples of 128. Unquantized matrices in mixed checkpoints use BF16 kernels.
+Both BF16 decode weights and native FP8 prefill weights are retained: measured
+weight storage is 1,192,230,912 bytes for BF16 and 1,632,740,352 bytes for FP8 mode.
+
+FP8 opt-in assumes a suitable CUDA toolkit and SM89+ hardware. FP8 modules
+compile for SM89 with forward-compatible PTX. There is no hardware capability
+probe and no hardware version in compiler cache keys. The existing development
+cache policy applies; clear caches manually when changing hardware or toolkit.
+
+Reproduce generation or compare the CLI benchmark modes:
+
+```bash
+CATENA_GPU_DIALECT=cuda cargo run --release -- \
+  --model unsloth/Qwen3-0.6B-FP8 --prefill-dtype fp8 \
+  --prompt 'The capital of France is' -n 8
+CATENA_GPU_DIALECT=cuda cargo run --release -- \
+  --model unsloth/Qwen3-0.6B-FP8 --prefill-dtype bf16 \
+  --bench --pp 512 --tg 0 --bench-runs 9
+CATENA_GPU_DIALECT=cuda cargo run --release -- \
+  --model unsloth/Qwen3-0.6B-FP8 --prefill-dtype fp8 \
+  --bench --pp 512 --tg 0 --bench-runs 9
+```
+
+The dedicated measurements warm each shape twice and report the median of nine
+runs. Model loading, compilation, and session allocation are outside timing.
+Projection measurements include activation quantization and scratch allocation;
+input/weight uploads are outside timing. Run performance tests without competing
+GPU workloads:
+
+```bash
+CATENA_GPU_DIALECT=cuda cargo test --release --test qwen3_fp8 \
+  fp8_prefill_benchmark -- --ignored --nocapture
+CATENA_GPU_DIALECT=cuda cargo test --release --test qwen3_fp8 \
+  fp8_projection_benchmark -- --ignored --nocapture
+CATENA_GPU_DIALECT=cuda cargo test --release --test qwen3_fp8 \
+  fp8_kernels_match_independent_blockwise_reference -- --ignored --nocapture
+CATENA_GPU_DIALECT=cuda cargo test --release --test qwen3_fp8 \
+  unsloth_fp8_prefill_matches_bf16_and_continues_decode -- --ignored --nocapture
+```
+
+Regenerate the Hex kernels with `python3 tools/generate-qwen3-fp8.py`.
+The compiler primitives and CUDA target selection are implemented in the sibling
+`catena-lang` checkout selected by `.cargo/config.toml`.
+
+### Initial projection-only measurements, 2026-11-25
+
+Hardware: NVIDIA GeForce RTX 5050 Laptop GPU (SM120, 8 GiB), CUDA toolkit 13.2,
+driver 595.71.05. Release builds, isolated GPU execution, two warmups and nine
+measured runs per shape. End-to-end timings use the real checkpoint weights and
+deterministic synthetic tokens. The initial implementation with fused projection epilogues and BF16 attention measured:
+
+| Prompt tokens | BF16 median | FP8 median | BF16 tokens/s | FP8 tokens/s | Speedup |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 17 | 25.025 ms | 9.071 ms | 679.31 | 1,874.17 | 2.76× |
+| 128 | 91.508 ms | 24.860 ms | 1,398.78 | 5,148.81 | 3.68× |
+| 512 | 378.096 ms | 103.384 ms | 1,354.15 | 4,952.41 | 3.66× |
+| 1024 | 759.008 ms | 241.799 ms | 1,349.13 | 4,234.92 | 3.14× |
+
+Projection microbenchmarks use representable unit weights and constant BF16
+inputs. Timings include a separate activation quantization for each FP8 GEMM;
+the model shares quantized inputs across Q/K/V and computes gate/up together.
+Selected projection medians:
+
+| M | N | K | BF16 | FP8 including quantization |
+| ---: | ---: | ---: | ---: | ---: |
+| 512 | 2048 | 1024 | 1.529 ms | 0.254 ms |
+| 512 | 3072 | 1024 | 2.143 ms | 0.314 ms |
+| 512 | 1024 | 3072 | 2.273 ms | 0.399 ms |
+| 1024 | 2048 | 1024 | 2.868 ms | 0.439 ms |
+| 1024 | 3072 | 1024 | 4.121 ms | 0.553 ms |
+| 1024 | 1024 | 3072 | 4.186 ms | 0.579 ms |
+
+Independent CPU comparisons passed for both tile sizes, fused residual and
+SiLU/gate/up epilogues, multiple nonuniform scale blocks, zero activation groups,
+row tails, FP8 subnormals, and maximum finite E4M3 values. Full-model BF16/FP8
+logit cosine similarity was 0.994013–0.999288 across multi-token synthetic inputs
+of lengths 2, 17, 128, 512, 1024 and four text prompts. All logits were finite.
+One-token prefill and three subsequent teacher-forced decode steps matched BF16
+exactly. A 17+111-token chunked prefill passed the final-logit comparison against
+an uninterrupted 128-token prefill, and decode continued successfully from FP8
+prefilled caches.
+
+First graph compilation can take several minutes; subsequent runs use the
+existing compiler and native caches. Performance comparisons exclude that cost.
+
+## Fused FP8 attention and warp preparation
+
+These Qwen3 measurements predate mandatory FP8 attention. The current FP8 option
+also supports dense Qwen3.5 and uses FP8 attention for every batched prefill; the
+old attention toggle and short-batch BF16 fallback have been removed.
+
+The measured version used fused causal attention for batches of at least 64 tokens and
+head dimensions 32, 64, 128, or 256. The historical comparison mode retained the previous
+BF16 attention and preparation path while keeping FP8 projections, allowing an
+isolated comparison against the initial implementation above.
+
+Both QK and probability–value products use native E4M3 MMA with FP32
+accumulation. Online maximum, denominator, exponential, and context rescaling
+stay FP32. Softmax uses CUDA’s fast FP32 exponential; normalization and RoPE
+retain their existing math. The kernel processes 64 queries and 64 keys per tile without writing
+a score matrix or probability matrix to global memory. Query and key snapshots
+use one dynamic scale per head vector; value snapshots use one scale per KV head
+and 64-key tile. Unnormalized probabilities lie in [0,1] and use FP8 scale 1/448.
+Transient snapshots are released after attention. The persistent KV cache stays
+BF16, including cached prefixes and values consumed by subsequent decode.
+
+A warp preparation kernel handles full-head Q/K RMSNorm, RoPE, and BF16 KV append.
+Warp reductions replace shared-memory reduction stages, and RoPE partners stay
+in registers. Partial rotary heads retain the existing preparation kernel.
+Single-token execution and decode are unchanged. No GPU capability probing or
+hardware-specific cache keys were introduced.
+
+Before this change, a CUDA trace at 1024 tokens attributed approximately 53% of
+GPU kernel time to the separate QK/softmax/PV attention passes and 16% to Q/K
+normalization/RoPE preparation. After implementation, independent FP32 causal
+attention comparisons passed for head sizes 32/64/128/256, grouped query heads,
+nonzero prefix positions, row/key tails, and sharper scores. Relative RMS errors
+were below 2.6% and cosine similarity exceeded 0.9996 across 24 cases including zero Q/K heads.
+Preparation checks cover absolute RoPE, unchanged cache prefixes, and exact V
+copies; neither transformation changes persistent KV storage format.
+
+Additional component checks and timing:
+
+```bash
+CATENA_GPU_DIALECT=cuda cargo test --release --test qwen3_fp8_attention \
+  fp8_attention_matches_independent_causal_reference -- --ignored --nocapture
+CATENA_GPU_DIALECT=cuda cargo test --release --test qwen3_fp8_attention \
+  warp_prepare_preserves_bf16_kv_and_absolute_rope -- --ignored --nocapture
+CATENA_GPU_DIALECT=cuda cargo test --release --test qwen3_fp8_attention \
+  fp8_attention_benchmark -- --ignored --nocapture
+```
+
+Regenerate these kernels with `python3 tools/generate-qwen3-fp8-attention.py`.
+The generator also regenerates its shared dense FP8 helpers. CUDA warp shuffle
+support lives in the sibling `catena-lang` compiler.
+
+### Final attention/preparation measurements, 2026-11-25
+
+Same RTX 5050 Laptop GPU and checkpoint revision as above. Each path is loaded
+once, warmed twice per shape, and measured nine times; medians exclude loading,
+compilation, and session allocation. `FP8 projections` uses
+the former projection-only comparison mode; `Full FP8` uses `--prefill-dtype fp8`.
+
+| Tokens | BF16 median | FP8 projections | Full FP8 | Gain over FP8 projections | Gain over BF16 |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 17 | 25.080 ms | 9.014 ms | 8.535 ms | 1.06× | 2.94× |
+| 128 | 92.232 ms | 26.354 ms | 20.040 ms | 1.32× | 4.60× |
+| 512 | 379.470 ms | 102.733 ms | 57.007 ms | 1.80× | 6.66× |
+| 1024 | 760.396 ms | 244.734 ms | 119.711 ms | 2.04× | 6.35× |
+
+Full FP8 throughput was 8,981 tokens/s at 512 tokens and 8,554 tokens/s at 1024.
+Weight storage remains 1,632,740,352 bytes; attention snapshots are transient.
+The 17-token gain comes from warp preparation, since attention below 64 tokens
+retains the BF16 kernels.
+
+An isolated attention comparison uses the real model's head geometry (16 query
+heads, 8 KV heads, head dimension 128), including FP8 snapshot preparation,
+allocation, and cleanup:
+
+| Query tokens | BF16 attention | Fused FP8 attention |
+| ---: | ---: | ---: |
+| 64 | 0.091 ms | 0.062 ms |
+| 128 | 0.238 ms | 0.150 ms |
+| 512 | 1.596 ms | 0.547 ms |
+| 1024 | 4.430 ms | 1.075 ms |
+
+The final fast-exponential variant passed all 24 independent attention cases
+with the same reported error bounds. Full-model logit cosine similarity against
+BF16 was 0.994013–0.999288 across the synthetic lengths and four text prompts.
+The 128/512/1024-token cosines were 0.996423, 0.995099, and 0.998219. All logits
+were finite. Chunked 17+111-token prefill and subsequent decode passed; a
+single-token prefill and three subsequent decode steps still matched BF16 exactly.
+
+A follow-up CUDA trace confirms the targeted kernel changes. These are GPU
+kernel-only averages across 84 layer calls (28 layers × 3 PP1024 runs), excluding
+host allocation and API overhead:
+
+| Component | Previous FP8-projection path | New path | Kernel speedup |
+| --- | ---: | ---: | ---: |
+| Attention, including new Q/K/V quantization kernels | 3.757 ms | 0.705 ms | 5.33× |
+| Q/K normalization, RoPE, and KV append | 1.117 ms | 0.082 ms | 13.68× |
+
+Attention kernel launches per layer fell from 48 to 4 at 1024 tokens. The final
+CLI generation check completed successfully; a warm runtime/weight load took
+about 0.8 seconds in that run. Profile artifacts were captured under
+`/tmp/qwen-fp8-before.nsys-rep` and `/tmp/qwen-fp8-after.nsys-rep`.
+
+## Dense Qwen3.5 FP8 prefill
+
+`--prefill-dtype fp8` supports dynamic blockwise FP8 dense Qwen3.5 text
+checkpoints. Validation uses `surogate/Qwen3.5-0.8B-FP8` at revision
+`1423a80c469215a6045bd4cdb9f342fcc293d0ea`, whose text matrices
+use E4M3 bytes and F32 `weight_scale_inv` tensors for 128×128 blocks. The loader
+accepts quantization metadata at the model root or inside `text_config`, and
+handles both plain and `model.language_model` tensor names.
+
+Full-attention layers use native FP8 Q/G, K, V, output, and MLP projections.
+Fused FP8 attention applies the per-head sigmoid output gate after the same
+BF16 context rounding as the existing attention kernel. Partial RoPE and the
+canonical BF16 KV layout are preserved. Linear-attention layers use FP8 QKV,
+Z, output, and MLP projections, sharing one activation quantization across
+QKV/Z. Alpha/beta projections, convolution, recurrent updates, and gated
+normalization retain their existing arithmetic. Native value-head permutations
+reorder the FP8 bytes and their scale blocks together without requantization;
+the BF16 decode copies use the corresponding element permutation.
+
+Selecting FP8 also selects FP8 full attention for every batched prefill, including
+short batches. The separate attention option and the former 64-token cutoff
+have been removed for both Qwen3 and Qwen3.5. Single-token execution continues
+to use the existing decode path. Unsupported attention head sizes are rejected.
+The supported sizes are 32, 64, 128, and 256, and Qwen3.5 currently requires
+128-wide linear key heads. There are no hardware probes or changes to compiler
+cache key policy.
+
+Independent attention references cover 24 ungated and 24 gated cases: all four
+head sizes, GQA, cached prefixes, causal masks, partial tiles, zero Q/K, sharper
+scores, and NaN poison beyond valid cache positions. Gated cosine similarity
+is at least 0.999679; ungated similarity is at least 0.999681. Native head
+permutation tests verify identical bytes and dequantized BF16 values, including
+nonuniform scale blocks, a QKV prefix, and column permutations.
+
+```bash
+CATENA_GPU_DIALECT=cuda cargo run --release -- \
+  --model surogate/Qwen3.5-0.8B-FP8 --prefill-dtype fp8 \
+  --prompt 'The capital of France is' -n 16
+CATENA_GPU_DIALECT=cuda cargo test --release --test qwen35_fp8 \
+  dense_fp8_prefill_matches_bf16_and_continues_decode -- --ignored --nocapture
+CATENA_GPU_DIALECT=cuda cargo test --release --test qwen35_fp8 \
+  dense_fp8_prefill_benchmark -- --ignored --nocapture
+CATENA_GPU_DIALECT=cuda cargo test --release --test qwen3_fp8_attention \
+  fp8_gated_attention_matches_independent_causal_reference -- --ignored --nocapture
+```
+
+The end-to-end benchmark uses two warmups and seven measurements per shape,
+reports medians, and excludes checkpoint loading, compilation, and session
+allocation. `QWEN35_FP8_MODEL` selects another compatible checkpoint for these
+tests. `QWEN35_FP8_LAYERS=4` runs the parity check on a truncated model for faster
+debugging; final full-model validation leaves this unset.
+
+Full 24-layer checkpoint parity passes at 1, 2, 17, 65, 128, and 512 tokens,
+plus a natural-language prompt. Logit cosine similarities against the BF16
+path are respectively 1.00000000, 0.99730419, 0.99937044, 0.99931703,
+0.99926902, and 0.99886207; the five-token prompt gives 0.99951654. A 17+111
+chunked prefill versus a single 128-token prefill gives 0.99839956. All cases
+continue through three forced decode tokens with finite logits; single-token
+prefill and its forced decode continuation match BF16 exactly.
+
+The cold full-model FP8 Hex compile took 598.8 seconds on this development
+machine. Subsequent runs use the existing module and native caches. Compilation
+and loading are excluded from the performance measurements below.
+
+RTX 5050 Laptop GPU, release build, two warmups and seven measurements per
+shape, with medians excluding loading, compilation, and session allocation:
+
+| Tokens | BF16 median | FP8 median | FP8 throughput | Speedup |
+| ---: | ---: | ---: | ---: | ---: |
+| 17 | 29.627 ms | 12.427 ms | 1,367.95 tok/s | 2.38× |
+| 128 | 110.747 ms | 29.234 ms | 4,378.39 tok/s | 3.79× |
+| 512 | 397.101 ms | 95.666 ms | 5,351.96 tok/s | 4.15× |
+| 1024 | 769.944 ms | 183.717 ms | 5,573.80 tok/s | 4.19× |
+
+Text weight storage is 1,505,783,040 bytes in BF16 mode and 2,002,929,408 bytes
+in FP8 mode, including both BF16 decode operands and native FP8 prefill operands.
+
+### Preserving Qwen3 short-batch accuracy with mandatory FP8 attention
+
+Removing the old BF16 fallback exposed a Qwen3 accuracy regression at short
+sequence lengths: single-pass FP8 attention gave logit cosine 0.98360806 at
+17 tokens. Qwen3 batches below 64 tokens therefore use residual E4M3 operands
+for Q, K, V, and probabilities. Power-of-two Q/K/V scales avoid introducing
+extra rounding before splitting the BF16 operands. For each normalized operand,
+the second packet stores sixteen times the residual after the first E4M3
+rounding. QK and PV use four FP8 MMA products, rescaling the primary/residual
+cross products by 1/16 and the residual/residual product by 1/256.
+
+The short-batch path preserves the existing BF16 score boundary. For a single
+64-key tile it also preserves the BF16 normalized-probability boundary, using
+power-of-two probability scaling and already-normalized probabilities in PV.
+All matrix products remain FP8; this introduces no BF16 attention path or
+independent attention option. Longer Qwen3 batches and all Qwen3.5 batches keep
+the single-pass FP8 attention kernel measured above.
+
+Temporary Q/K/V packets and the shared probability tile have a second packet
+plane; persistent KV storage is unchanged.
+
+The residual kernel passes 24 independent reference cases across head sizes
+32, 64, 128, and 256, including the baseline score/probability boundaries.
+Maximum normalized RMS error is 0.001714; minimum reported cosine is
+0.999999.
+
+The final Qwen3 checkpoint regression passes with mandatory FP8 attention.
+At 2 and 17 tokens, logit cosine versus BF16 is 0.99401264 and 0.99851949.
+At 128, 512, and 1024 tokens it remains 0.99642262, 0.99509936, and 0.99821934.
+Natural-language prompts, chunked prefill, and decode continuation also pass;
+single-token prefill and forced decode remain identical to BF16.

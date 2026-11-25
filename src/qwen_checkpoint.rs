@@ -246,10 +246,16 @@ fn fp8_block_size(
     ensure!(
         matches!(
             architecture,
-            ModelArchitecture::Qwen3Dense | ModelArchitecture::Qwen35Moe
+            ModelArchitecture::Qwen3Dense
+                | ModelArchitecture::Qwen35Dense
+                | ModelArchitecture::Qwen35Moe
         ) && quantization["quant_method"] == "fp8"
             && quantization["activation_scheme"] == "dynamic",
-        "quantized Qwen safetensors require dynamic FP8 in Qwen3 dense or Qwen3.5 MoE"
+        "quantized Qwen safetensors require dynamic FP8 in Qwen3 dense or Qwen3.5 dense/MoE"
+    );
+    ensure!(
+        quantization["quant_type"].is_null() || quantization["quant_type"] == "float",
+        "FP8 quant_type must be float"
     );
     let block: [usize; 2] = Deserialize::deserialize(&quantization["weight_block_size"])
         .context("FP8 weight_block_size must contain two positive integers")?;
@@ -264,6 +270,8 @@ pub(crate) struct QwenWeights {
     weights: Weights,
     bindings: Vec<Binding>,
     moe: bool,
+    prefill: Vec<String>,
+    prefill_buffers: Vec<MemOwn>,
 }
 
 struct Binding {
@@ -315,6 +323,39 @@ impl Fp8Weight {
             .validate(&scale, &[rows.div_ceil(block[0]), cols.div_ceil(block[1])])
             .with_context(|| format!("{name}: invalid FP8 scales"))?;
         Ok(Self { scale, block })
+    }
+
+    /// Permute bytes and block scales together without requantizing checkpoint weights.
+    fn native_operands(
+        &self,
+        weights: &Weights,
+        name: &str,
+        order: Option<Permutation>,
+    ) -> Result<(Vec<u8>, Vec<f32>)> {
+        let raw = weights.raw_bytes(name)?;
+        let scales = weights.host_f32(&self.scale)?;
+        let Some(order) = order else {
+            return Ok((raw.to_vec(), scales));
+        };
+        let columns = weights.tensors[name].shape[1];
+        let [br, bc] = self.block;
+        // Whole-head permutations preserve 128x128 quantization blocks.
+        ensure!(
+            order.prefix.is_multiple_of(br)
+                && order
+                    .head_width
+                    .is_multiple_of(if order.columns { bc } else { br }),
+            "{name}: FP8 head permutation must preserve weight blocks"
+        );
+        let scale_order = Permutation {
+            head_width: order.head_width / if order.columns { bc } else { br },
+            prefix: order.prefix / br,
+            ..order
+        };
+        Ok((
+            order.reorder(raw, columns),
+            scale_order.reorder(&scales, columns.div_ceil(bc)),
+        ))
     }
 
     fn to_bf16(&self, weights: &Weights, name: &str) -> Result<Vec<u16>> {
@@ -546,7 +587,64 @@ impl QwenWeights {
             weights,
             bindings,
             moe: config.architecture == ModelArchitecture::Qwen35Moe,
+            prefill: Vec::new(),
+            prefill_buffers: Vec::new(),
         })
+    }
+
+    pub(crate) fn enable_fp8_prefill(&mut self, config: &ModelConfig) -> Result<()> {
+        let mut native_count = 0;
+        for layer in 0..config.num_layers {
+            let suffixes: &[&str] = if config.is_qwen35()
+                && config.layer_type(layer) == crate::spec::LayerType::LinearAttention
+            {
+                &[
+                    "linear_attn.in_proj_qkv",
+                    "linear_attn.in_proj_z",
+                    "linear_attn.out_proj",
+                    "mlp.gate_proj",
+                    "mlp.up_proj",
+                    "mlp.down_proj",
+                ]
+            } else {
+                &[
+                    "self_attn.q_proj",
+                    "self_attn.k_proj",
+                    "self_attn.v_proj",
+                    "self_attn.o_proj",
+                    "mlp.gate_proj",
+                    "mlp.up_proj",
+                    "mlp.down_proj",
+                ]
+            };
+            for suffix in suffixes {
+                let plain = format!("model.layers.{layer}.{suffix}.weight");
+                let wrapped = format!("model.language_model.layers.{layer}.{suffix}.weight");
+                let name = if self.bindings.iter().any(|b| b.name == plain) {
+                    plain
+                } else {
+                    wrapped
+                };
+                let binding = self
+                    .bindings
+                    .iter()
+                    .find(|b| b.name == name)
+                    .context("missing dense Qwen projection")?;
+                if let Some(fp8) = &binding.fp8 {
+                    ensure!(
+                        fp8.block == [128, 128],
+                        "FP8 prefill requires 128x128 weight blocks: {name}"
+                    );
+                    native_count += 1;
+                }
+                self.prefill.push(name);
+            }
+        }
+        ensure!(
+            native_count > 0,
+            "FP8 prefill requires an FP8 dense Qwen safetensors checkpoint"
+        );
+        Ok(())
     }
 
     pub(crate) fn prepare(&mut self, runtime: &Runtime) -> Result<usize> {
@@ -564,6 +662,26 @@ impl QwenWeights {
                 .prepare(runtime, &mut self.weights, map_tensors)
                 .with_context(|| format!("preparing {}", binding.name))?;
         }
+        for name in &self.prefill {
+            let binding = self.bindings.iter().find(|b| b.name == *name).unwrap();
+            if let Some(fp8) = &binding.fp8 {
+                let (raw, scales) =
+                    fp8.native_operands(&self.weights, name, binding.transform.permutation)?;
+                bytes += raw.len();
+                let mem = runtime.mem_u8(&raw)?;
+                ensure!(
+                    scales.iter().all(|s| s.is_finite() && *s >= 0.0),
+                    "invalid scales for {name}"
+                );
+                bytes += scales.len() * 4;
+                self.prefill_buffers.push(mem);
+                self.prefill_buffers.push(runtime.mem_f32(&scales)?);
+            } else {
+                // Empty scales select the existing BF16 operand in mixed checkpoints.
+                self.prefill_buffers.push(runtime.mem_u8(&[])?);
+                self.prefill_buffers.push(runtime.mem_f32(&[])?);
+            }
+        }
         startup_timing("Qwen safetensors preparation", start);
         eprintln!(
             "loaded safetensors, {:.2} GiB on disk; {:.2} GiB in the text weight ABI",
@@ -574,6 +692,9 @@ impl QwenWeights {
     }
 
     pub(crate) fn gpu_ref(&self, index: usize) -> Result<MemRef<'_>> {
+        if index >= self.bindings.len() {
+            return Ok(self.prefill_buffers[index - self.bindings.len()].as_ref());
+        }
         let binding = &self.bindings[index];
         if binding.experts.is_some() {
             return match binding
@@ -589,7 +710,7 @@ impl QwenWeights {
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.bindings.len()
+        self.bindings.len() + self.prefill.len() * 2
     }
 }
 
@@ -757,6 +878,101 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn dynamic_fp8_metadata_accepts_dense_and_moe_checkpoints() -> Result<()> {
+        let mut quantization = serde_json::json!({
+            "quant_method": "fp8",
+            "activation_scheme": "dynamic",
+            "quant_type": "float",
+            "weight_block_size": [128, 128],
+        });
+        for architecture in [
+            ModelArchitecture::Qwen3Dense,
+            ModelArchitecture::Qwen35Dense,
+            ModelArchitecture::Qwen35Moe,
+        ] {
+            assert_eq!(
+                fp8_block_size(&quantization, architecture)?,
+                Some([128, 128])
+            );
+            quantization["quant_type"] = serde_json::json!("int");
+            assert!(fp8_block_size(&quantization, architecture).is_err());
+            quantization["quant_type"] = serde_json::json!("float");
+        }
+        assert!(fp8_block_size(&quantization, ModelArchitecture::Lfm3).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn fp8_head_permutations_preserve_bytes_scales_and_decoded_values() -> Result<()> {
+        let directory =
+            std::env::temp_dir().join(format!("catena-qwen35-fp8-permute-{}", std::process::id()));
+        fs::create_dir_all(&directory)?;
+        let result = (|| {
+            for columns_order in [false, true] {
+                let (rows, cols, prefix) = if columns_order {
+                    (256, 512, 0)
+                } else {
+                    (768, 256, 256)
+                };
+                let raw: Vec<u8> = (0..rows * cols).map(|i| (i % 120) as u8).collect();
+                let scales: Vec<f32> = (0..rows / 128 * (cols / 128))
+                    .map(|i| (i + 1) as f32 * 0.125)
+                    .collect();
+                let scale_bytes: Vec<u8> = scales.iter().flat_map(|s| s.to_le_bytes()).collect();
+                let path = directory.join("weights.safetensors");
+                serialize_to_file(
+                    [
+                        (
+                            "w",
+                            TensorView::new(Dtype::F8_E4M3, vec![rows, cols], &raw)?,
+                        ),
+                        (
+                            "w_scale_inv",
+                            TensorView::new(
+                                Dtype::F32,
+                                vec![rows / 128, cols / 128],
+                                &scale_bytes,
+                            )?,
+                        ),
+                    ],
+                    None,
+                    &path,
+                )?;
+                let weights = Weights::open(&path)?;
+                let fp8 = Fp8Weight::new(&weights, "w", &[rows, cols], [128, 128])?;
+                let order = Permutation {
+                    keys: 2,
+                    replicas: 2,
+                    head_width: 128,
+                    prefix,
+                    columns: columns_order,
+                };
+                let (bytes, native_scales) = fp8.native_operands(&weights, "w", Some(order))?;
+                assert_eq!(bytes, order.reorder(&raw, cols));
+                let expected = order.reorder(&fp8.to_bf16(&weights, "w")?, cols);
+                let actual: Vec<u16> = bytes
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &b)| {
+                        let scale =
+                            native_scales[(i / cols) / 128 * (cols / 128) + (i % cols) / 128];
+                        f32_to_bf16(e4m3fn_to_f32(b) * scale)
+                    })
+                    .collect();
+                assert_eq!(actual, expected);
+                let invalid = Permutation {
+                    head_width: 64,
+                    ..order
+                };
+                assert!(fp8.native_operands(&weights, "w", Some(invalid)).is_err());
+            }
+            Ok(())
+        })();
+        fs::remove_dir_all(directory)?;
+        result
+    }
+
+    #[test]
     fn dynamic_fp8_uses_block_scales_across_shards() -> Result<()> {
         let directory =
             std::env::temp_dir().join(format!("catena-qwen-fp8-{}", std::process::id()));
@@ -782,6 +998,11 @@ mod tests {
                 fp8_block_size(&quantization, config.architecture)?,
                 Some([2, 3])
             );
+            quantization["quant_type"] = serde_json::json!("float");
+            assert!(fp8_block_size(&quantization, config.architecture)?.is_some());
+            quantization["quant_type"] = serde_json::json!("int");
+            assert!(fp8_block_size(&quantization, config.architecture).is_err());
+            quantization["quant_type"] = serde_json::json!("float");
             quantization["weight_block_size"] = serde_json::json!([0, 3]);
             assert!(fp8_block_size(&quantization, config.architecture).is_err());
             quantization["weight_block_size"] = serde_json::json!([2, 3]);

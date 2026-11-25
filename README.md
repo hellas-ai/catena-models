@@ -12,8 +12,10 @@ when the repository has no model GGUF. Safetensors
 checkpoints can be a single file or an indexed set of shards. LLM image inputs
 require a GGUF model and companion projector. BF16 and F32 GGUF weights retain
 their native storage.
-Dynamic FP8 safetensors for dense Qwen3 and Qwen3.5 MoE are dequantized to
-BF16 at load time.
+Dense Qwen3/3.5 dynamic FP8 safetensors use BF16 by default. On CUDA SM89+ GPUs,
+`--prefill-dtype fp8` additionally retains native E4M3 weights and block scales
+for prefill projections and attention. Decode keeps its BF16 weights.
+Dynamic FP8 Qwen3.5 MoE weights are dequantized to BF16 at load time.
 
 ## GPU selection
 
@@ -55,6 +57,43 @@ See [serving and coding-client setup](SERVING.md) for remote binding,
 authentication, request limits, tool calls, protocol logging with
 `RUST_LOG=catena_models::server::protocol=debug`, and the supported API subset.
 
+Select FP8 prefill explicitly on supported NVIDIA hardware:
+
+```bash
+CATENA_GPU_DIALECT=cuda cargo run -r -- \
+  --model unsloth/Qwen3-0.6B-FP8 --prefill-dtype fp8 --prompt 'Gravity is'
+```
+
+`--prefill-dtype bf16` selects the existing kernels and is the default. FP8
+supports dense Qwen3 and Qwen3.5 safetensors with dynamic activation quantization,
+E4M3 weights, and 128×128 weight blocks with `weight_scale_inv`. An explicit
+`quant_type: "float"` is accepted. Projection widths must be divisible by 128.
+The option assumes a suitable CUDA toolkit and SM89+ hardware; it does not query
+hardware capabilities. FP8 modules compile for SM89 with forward-compatible PTX.
+All batched prefill uses fused FP8 QK and probability–value attention with FP32
+online softmax. Supported attention head sizes are 32, 64, 128, and 256; unsupported
+sizes fail when FP8 is selected. Attention follows the prefill dtype directly.
+Qwen3 Q/K normalization and full-head RoPE use a warp preparation kernel.
+Qwen3 batches below 64 tokens use primary and residual E4M3 operands to preserve
+attention precision, with all products still computed by FP8 MMA.
+Qwen3.5 preserves partial RoPE and its sigmoid attention output gate. Its linear
+attention uses FP8 QKV, Z, output, and MLP projections; recurrent state updates,
+small alpha/beta projections, convolution, and gated normalization retain their
+existing arithmetic. Qwen3.5 currently requires 128-wide linear key heads.
+KV storage and decode remain BF16, and normalization and softmax reductions
+remain FP32. The vocabulary projection and single-token calls retain their
+existing arithmetic. Mixed checkpoints retain BF16 execution for unquantized
+projection matrices. FP8 cannot be combined with `--no-wmma-prefill`, GGUF, HIP,
+MoE, or image inputs. The extra native weights increase GPU memory usage because
+both formats are retained.
+
+For a Qwen3.5 checkpoint with dynamic blockwise FP8 weights:
+
+```bash
+CATENA_GPU_DIALECT=cuda cargo run -r -- \
+  --model surogate/Qwen3.5-0.8B-FP8 --prefill-dtype fp8 --prompt 'Gravity is'
+```
+
 The Qwen CLI and server enable matrix-core prefill by default for Qwen3 dense
 and Qwen3.5/3.6. Use `--no-wmma-prefill` to select SIMT explicitly. Qwen3 uses
 matrix cores for batched projections and causal attention, and retains its
@@ -77,8 +116,10 @@ component ablations. The model graph and reduction loops share Hex code; small
 CUDA/HIP Hex helpers select native fragment loads, MMA operations, and output coordinates.
 `CATENA_WMMA_EMULATE=1` remains a HIP arithmetic diagnostic.
 
-All GPU model exponentials use the shared `stdlib.models.math.exp` Hex implementation,
-including DeltaNet decay and online attention. It uses fixed F32 arithmetic,
+GPU model exponentials outside fused FP8 attention use the shared
+`stdlib.models.math.exp` Hex implementation,
+including DeltaNet decay and BF16 online attention. FP8 attention uses CUDA’s
+fast FP32 exponential for softmax. The shared implementation uses fixed F32 arithmetic,
 nearest-even subnormal rounding, and canonical F32 NaNs; its accuracy target is
 at most 1 ULP with round-to-nearest arithmetic and FMA contraction disabled.
 This changes results previously produced by native `expf` or the older Hex
