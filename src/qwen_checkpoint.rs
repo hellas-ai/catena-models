@@ -83,7 +83,7 @@ fn parse_config(mut root: Value, repo: &str) -> Result<ModelConfig> {
     let qwen35 = architecture != ModelArchitecture::Qwen3Dense;
     let moe = architecture == ModelArchitecture::Qwen35Moe;
     let tied = root["tie_word_embeddings"].as_bool();
-    fp8_block_size(&root["quantization_config"], architecture)?;
+    quantization_config(&root["quantization_config"], architecture)?;
     let text = if qwen35 && !root["text_config"].is_null() {
         let text = root["text_config"].take();
         ensure!(
@@ -96,7 +96,7 @@ fn parse_config(mut root: Value, repo: &str) -> Result<ModelConfig> {
     };
     let hf: TextConfig = serde_json::from_value(text)?;
     if qwen35 && let Some(quantization) = &hf.quantization_config {
-        fp8_block_size(quantization, architecture)?;
+        quantization_config(quantization, architecture)?;
     }
     ensure!(
         !hf.attention_bias && !hf.use_sliding_window,
@@ -236,6 +236,47 @@ fn parse_config(mut root: Value, repo: &str) -> Result<ModelConfig> {
     Ok(config)
 }
 
+#[derive(Clone, Copy)]
+enum Quantization {
+    BlockFp8([usize; 2]),
+    CompressedTensors,
+}
+
+fn quantization_config(
+    quantization: &Value,
+    architecture: ModelArchitecture,
+) -> Result<Option<Quantization>> {
+    if quantization["quant_method"] != "compressed-tensors" {
+        return Ok(fp8_block_size(quantization, architecture)?.map(Quantization::BlockFp8));
+    }
+    let groups = quantization["config_groups"]
+        .as_object()
+        .filter(|groups| !groups.is_empty())
+        .context("compressed-tensors requires config_groups")?;
+    for (name, group) in groups {
+        let weight = &group["weights"];
+        let format = group["format"].as_str().or(quantization["format"].as_str());
+        ensure!(
+            weight["type"] == "float"
+                && weight["symmetric"] == true
+                && weight["dynamic"] == false
+                && match format {
+                    Some("nvfp4-pack-quantized") => {
+                        weight["num_bits"] == 4
+                            && weight["strategy"] == "tensor_group"
+                            && weight["group_size"] == NVFP4_GROUP_SIZE
+                    }
+                    Some("float-quantized") => {
+                        weight["num_bits"] == 8 && weight["strategy"] == "channel"
+                    }
+                    _ => false,
+                },
+            "unsupported compressed-tensors weight scheme in {name}"
+        );
+    }
+    Ok(Some(Quantization::CompressedTensors))
+}
+
 fn fp8_block_size(
     quantization: &Value,
     architecture: ModelArchitecture,
@@ -270,6 +311,7 @@ pub(crate) struct QwenWeights {
     weights: Weights,
     bindings: Vec<Binding>,
     moe: bool,
+    compressed_tensors: bool,
     prefill: Vec<usize>,
     prefill_buffers: Vec<MemOwn>,
 }
@@ -278,7 +320,7 @@ struct Binding {
     name: String,
     dtype: WeightDtype,
     transform: Transform,
-    fp8: Option<Fp8Weight>,
+    quantized: Option<QuantizedWeight>,
     experts: Option<ExpertSource>,
     prepared_expert: Option<ExpertMemory>,
     elements: usize,
@@ -291,13 +333,13 @@ enum ExpertSource {
 
 struct ExpertMatrix {
     name: String,
-    fp8: Option<Fp8Weight>,
+    quantized: Option<QuantizedWeight>,
 }
 
 impl ExpertMatrix {
     fn to_bf16(&self, weights: &Weights) -> Result<Vec<u16>> {
-        match &self.fp8 {
-            Some(fp8) => fp8.to_bf16(weights, &self.name),
+        match &self.quantized {
+            Some(quantized) => quantized.to_bf16(weights, &self.name),
             None => weights.host_bf16(&self.name),
         }
     }
@@ -308,12 +350,112 @@ enum ExpertMemory {
     Mapped(MappedWeight),
 }
 
+enum QuantizedWeight {
+    Fp8(Fp8Weight),
+    Nvfp4(Nvfp4Weight),
+}
+
+impl QuantizedWeight {
+    fn to_bf16(&self, weights: &Weights, name: &str) -> Result<Vec<u16>> {
+        match self {
+            Self::Fp8(fp8) => fp8.to_bf16(weights, name),
+            Self::Nvfp4(nvfp4) => nvfp4.to_bf16(weights, name),
+        }
+    }
+}
+
+const NVFP4_GROUP_SIZE: usize = 16;
+
+struct Nvfp4Weight {
+    scale: String,
+    global_scale: String,
+}
+
+impl Nvfp4Weight {
+    fn new(weights: &Weights, name: &str, packed: &str, shape: &[usize]) -> Result<Self> {
+        let [rows, cols] = *shape else {
+            anyhow::bail!("{name}: expected an NVFP4 matrix, got {shape:?}");
+        };
+        ensure!(
+            cols > 0 && cols.is_multiple_of(NVFP4_GROUP_SIZE),
+            "{name}: NVFP4 columns must be a positive multiple of {NVFP4_GROUP_SIZE}"
+        );
+        ensure!(
+            weights.validate_shape(packed, &[rows, cols / 2])?.dtype == Dtype::U8,
+            "{packed}: expected U8"
+        );
+        let scale = format!("{name}_scale");
+        ensure!(
+            weights
+                .validate_shape(&scale, &[rows, cols / NVFP4_GROUP_SIZE])?
+                .dtype
+                == Dtype::F8_E4M3,
+            "{scale}: expected FP8 E4M3"
+        );
+        let global_scale = format!("{name}_global_scale");
+        ensure!(
+            weights.validate_shape(&global_scale, &[1])?.dtype == Dtype::F32,
+            "{global_scale}: expected F32"
+        );
+        Ok(Self {
+            scale,
+            global_scale,
+        })
+    }
+
+    fn to_bf16(&self, weights: &Weights, packed: &str) -> Result<Vec<u16>> {
+        let bytes = weights.raw_bytes(packed)?;
+        let scales = weights.raw_bytes(&self.scale)?;
+        let global = weights.host_f32(&self.global_scale)?[0];
+        ensure!(
+            global.is_finite() && global > 0.0,
+            "{}: NVFP4 global scale must be finite and positive",
+            self.global_scale
+        );
+        const E2M1: [f32; 16] = [
+            0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+        ];
+        // Compressed-tensors stores the global scale as a divisor.
+        let decoded: [Option<[u16; 16]>; 256] = std::array::from_fn(|bits| {
+            let scale = e4m3fn_to_f32(bits as u8) / global;
+            (scale.is_finite() && scale >= 0.0)
+                .then(|| E2M1.map(|value| f32_to_bf16(value * scale)))
+        });
+        let mut bf16 = Vec::with_capacity(bytes.len() * 2);
+        for (group, &bits) in bytes.chunks_exact(NVFP4_GROUP_SIZE / 2).zip(scales) {
+            let values = decoded[usize::from(bits)].as_ref().with_context(|| {
+                format!(
+                    "{}: NVFP4 group scales must be finite and nonnegative",
+                    self.scale
+                )
+            })?;
+            for &byte in group {
+                bf16.push(values[usize::from(byte & 0x0f)]);
+                bf16.push(values[usize::from(byte >> 4)]);
+            }
+        }
+        Ok(bf16)
+    }
+}
+
 struct Fp8Weight {
     scale: String,
     block: [usize; 2],
 }
 
 impl Fp8Weight {
+    fn channel(weights: &Weights, name: &str, shape: &[usize]) -> Result<Self> {
+        let [rows, cols] = *shape else {
+            anyhow::bail!("{name}: expected a matrix for per-channel FP8, got {shape:?}");
+        };
+        let scale = format!("{name}_scale");
+        weights.validate(&scale, &[rows, 1])?;
+        Ok(Self {
+            scale,
+            block: [1, cols],
+        })
+    }
+
     fn new(weights: &Weights, name: &str, shape: &[usize], block: [usize; 2]) -> Result<Self> {
         let [rows, cols] = *shape else {
             anyhow::bail!("{name}: expected a matrix for FP8 weights, got {shape:?}");
@@ -531,7 +673,7 @@ impl Transform {
     }
 }
 
-/// Checkpoint names selected by a text configuration, including FP8 scales.
+/// Checkpoint names selected by a text configuration, including quantization tensors.
 /// Canonicalization matches the loader's supported nested language_model wrappers.
 pub(crate) struct TensorSelection(std::collections::BTreeSet<String>);
 impl TensorSelection {
@@ -545,7 +687,6 @@ impl TensorSelection {
             {
                 for source in &spec.sources {
                     names.insert(source.name.clone());
-                    names.insert(format!("{}_scale_inv", source.name));
                 }
                 match projection {
                     "gate_proj.weight" | "up_proj.weight" => {
@@ -562,12 +703,15 @@ impl TensorSelection {
             } else {
                 spec.name
             };
-            names.insert(format!("{name}_scale_inv"));
             names.insert(name);
         }
         Ok(Self(names))
     }
     pub(crate) fn contains(&self, name: &str) -> bool {
+        let name = ["_global_scale", "_scale_inv", "_scale", "_packed"]
+            .iter()
+            .find_map(|suffix| name.strip_suffix(suffix))
+            .unwrap_or(name);
         if let Some(mut suffix) = name.strip_prefix("model.") {
             while let Some(nested) = suffix.strip_prefix("language_model.") {
                 suffix = nested;
@@ -602,31 +746,58 @@ impl QwenWeights {
             }
         }
         let mut bindings = Vec::with_capacity(specs.len());
-        let block_size = if weights.tensors.values().any(|t| t.dtype == Dtype::F8_E4M3) {
+        let quantization = if weights.tensors.iter().any(|(name, tensor)| {
+            tensor.dtype == Dtype::F8_E4M3 || name.ends_with(".weight_packed")
+        }) {
             let directory = path.parent().context("missing checkpoint directory")?;
             let root: Value = read_json(directory.join("config.json"))?;
             let quantization = root
                 .get("quantization_config")
                 .filter(|q| !q.is_null())
                 .unwrap_or(&root["text_config"]["quantization_config"]);
-            fp8_block_size(quantization, config.architecture)?
+            quantization_config(quantization, config.architecture)?
         } else {
             None
         };
-        let validate = |name: &str, shape: &[usize], dtype| -> Result<Option<Fp8Weight>> {
-            let tensor = weights.validate_shape(name, shape)?;
-            if tensor.dtype == Dtype::F8_E4M3 {
+        let compressed_tensors = matches!(quantization, Some(Quantization::CompressedTensors));
+        let validate = |name: String,
+                        shape: &[usize],
+                        dtype|
+         -> Result<(String, Option<QuantizedWeight>)> {
+            let packed = format!("{name}_packed");
+            if name.ends_with(".weight") && weights.tensors.contains_key(&packed) {
+                ensure!(
+                    compressed_tensors && dtype == WeightDtype::Bf16,
+                    "{name}: NVFP4 requires compressed-tensors metadata and a BF16 weight matrix"
+                );
+                ensure!(
+                    !weights.tensors.contains_key(&name),
+                    "{name}: both packed and unpacked weights exist"
+                );
+                let nvfp4 = Nvfp4Weight::new(&weights, &name, &packed, shape)?;
+                return Ok((packed, Some(QuantizedWeight::Nvfp4(nvfp4))));
+            }
+            let tensor = weights.validate_shape(&name, shape)?;
+            let quantized = if tensor.dtype == Dtype::F8_E4M3 {
                 ensure!(
                     dtype == WeightDtype::Bf16 && name.ends_with(".weight"),
                     "{name}: FP8 requires a BF16 weight matrix"
                 );
-                let block = block_size
-                    .with_context(|| format!("{name}: missing FP8 quantization_config"))?;
-                Ok(Some(Fp8Weight::new(&weights, name, shape, block)?))
+                let fp8 = match quantization {
+                    Some(Quantization::BlockFp8(block)) => {
+                        Fp8Weight::new(&weights, &name, shape, block)?
+                    }
+                    Some(Quantization::CompressedTensors) => {
+                        Fp8Weight::channel(&weights, &name, shape)?
+                    }
+                    None => anyhow::bail!("{name}: missing FP8 quantization_config"),
+                };
+                Some(QuantizedWeight::Fp8(fp8))
             } else {
-                weights.validate(name, shape)?;
-                Ok(None)
-            }
+                weights.validate(&name, shape)?;
+                None
+            };
+            Ok((name, quantized))
         };
         let checkpoint_name = |name: &str| -> String {
             match name.strip_prefix("model.") {
@@ -647,14 +818,16 @@ impl QwenWeights {
                 && let Some((prefix, projection)) = name.rsplit_once(".mlp.experts.")
             {
                 let first = checkpoint_name(&spec.sources[0].name);
-                if weights.tensors.contains_key(&first) {
+                if weights.tensors.contains_key(&first)
+                    || weights.tensors.contains_key(&format!("{first}_packed"))
+                {
                     let matrices = spec
                         .sources
                         .iter()
                         .map(|source| {
-                            let name = checkpoint_name(&source.name);
-                            let fp8 = validate(&name, &source.shape, spec.dtype)?;
-                            Ok(ExpertMatrix { name, fp8 })
+                            let (name, quantized) =
+                                validate(checkpoint_name(&source.name), &source.shape, spec.dtype)?;
+                            Ok(ExpertMatrix { name, quantized })
                         })
                         .collect::<Result<_>>()?;
                     experts = Some(ExpertSource::Separate(matrices));
@@ -680,19 +853,19 @@ impl QwenWeights {
             {
                 shape.insert(1, 1);
             }
-            let fp8 = match experts {
-                Some(ExpertSource::Separate(_)) => None,
+            let (name, quantized) = match experts {
+                Some(ExpertSource::Separate(_)) => (name, None),
                 Some(ExpertSource::FusedHalf(_)) => {
                     weights.validate(&name, &shape)?;
-                    None
+                    (name, None)
                 }
-                None => validate(&name, &shape, spec.dtype)?,
+                None => validate(name, &shape, spec.dtype)?,
             };
             bindings.push(Binding {
                 name,
                 dtype: spec.dtype,
                 transform: Transform::for_tensor(config, &spec.name),
-                fp8,
+                quantized,
                 experts,
                 prepared_expert: None,
                 elements: spec.element_count(),
@@ -702,12 +875,17 @@ impl QwenWeights {
             weights,
             bindings,
             moe: config.architecture == ModelArchitecture::Qwen35Moe,
+            compressed_tensors,
             prefill: Vec::new(),
             prefill_buffers: Vec::new(),
         })
     }
 
     pub(crate) fn enable_fp8_prefill(&mut self, config: &ModelConfig) -> Result<()> {
+        ensure!(
+            !self.compressed_tensors,
+            "compressed-tensors checkpoints require BF16 prefill"
+        );
         let mut native_count = 0;
         let mut cursor = 1;
         for layer in 0..config.num_layers {
@@ -718,7 +896,7 @@ impl QwenWeights {
                     .bindings
                     .get(index)
                     .context("missing Qwen projection")?;
-                if let Some(fp8) = &binding.fp8 {
+                if let Some(QuantizedWeight::Fp8(fp8)) = &binding.quantized {
                     ensure!(
                         fp8.block == [128, 128],
                         "FP8 prefill requires 128x128 weight blocks: {}",
@@ -811,7 +989,7 @@ impl Binding {
         weights: &Weights,
         quantize_unconverted: bool,
     ) -> Result<Option<(Vec<u8>, Vec<f32>)>> {
-        if let Some(fp8) = &self.fp8 {
+        if let Some(QuantizedWeight::Fp8(fp8)) = &self.quantized {
             ensure!(
                 fp8.block == [128, 128],
                 "FP8 prefill requires 128x128 blocks: {}",
@@ -831,7 +1009,8 @@ impl Binding {
         match &self.experts {
             Some(ExpertSource::Separate(matrices)) => {
                 for matrix in matrices {
-                    let (bytes, blocks) = if let Some(fp8) = &matrix.fp8 {
+                    let (bytes, blocks) = if let Some(QuantizedWeight::Fp8(fp8)) = &matrix.quantized
+                    {
                         ensure!(
                             fp8.block == [128, 128],
                             "expert FP8 prefill requires 128x128 blocks"
@@ -957,10 +1136,12 @@ impl Binding {
             self.prepared_expert = Some(ExpertMemory::Device(runtime.mem_u16(&values)?));
             return Ok(());
         }
-        if let Some(fp8) = &self.fp8 {
-            let values = fp8.to_bf16(weights, name)?;
+        if let Some(quantized) = &self.quantized {
+            let values = quantized.to_bf16(weights, name)?;
             let values = match self.transform.permutation {
-                Some(order) => order.reorder(&values, weights.tensors[name].shape[1]),
+                Some(order) => {
+                    order.reorder(&values, values.len() / weights.tensors[name].shape[0])
+                }
                 None => values,
             };
             return weights.insert_prepared(name, runtime.mem_u16(&values)?);
@@ -1115,19 +1296,19 @@ mod tests {
                 name: name.into(),
                 dtype: WeightDtype::Bf16,
                 transform: Transform::default(),
-                fp8: None,
+                quantized: None,
                 experts,
                 prepared_expert: None,
                 elements: 2 * rows * cols,
             };
             let expert = ExpertMatrix {
                 name: "expert".into(),
-                fp8: Some(Fp8Weight::new(
+                quantized: Some(QuantizedWeight::Fp8(Fp8Weight::new(
                     &weights,
                     "expert",
                     &[rows, cols],
                     [128, 128],
-                )?),
+                )?)),
             };
             let b = binding("expert", Some(ExpertSource::Separate(vec![expert])));
             let (bytes, scales) = b.native_prefill(&weights, true)?.unwrap();
@@ -1340,9 +1521,9 @@ mod tests {
                     continue;
                 }
                 let weights = opened?;
-                assert!(weights.bindings[0].fp8.is_none());
+                assert!(weights.bindings[0].quantized.is_none());
                 let fp8 = weights.bindings[1]
-                    .fp8
+                    .quantized
                     .as_ref()
                     .context("missing FP8 binding")?;
                 let actual = fp8.to_bf16(&weights.weights, weight)?;
@@ -1380,7 +1561,7 @@ mod tests {
             weights
                 .bindings
                 .iter()
-                .filter(|binding| binding.fp8.is_some())
+                .filter(|binding| binding.quantized.is_some())
                 .count(),
             196
         );
@@ -1401,7 +1582,7 @@ mod tests {
                 .find(|binding| binding.name == name)
                 .context("missing reference tensor")?;
             let values = binding
-                .fp8
+                .quantized
                 .as_ref()
                 .context("reference tensor is not FP8")?
                 .to_bf16(&weights.weights, name)?;
@@ -1545,7 +1726,7 @@ mod tests {
             name: "A_log".into(),
             dtype: WeightDtype::F32,
             transform,
-            fp8: None,
+            quantized: None,
             experts: None,
             prepared_expert: None,
             elements: 4,
@@ -1771,6 +1952,80 @@ mod tests {
                     .map(|(row, col)| values[row * cols + col]),
                 expected,
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the Unsloth Qwen3.6-35B-A3B-NVFP4-Fast checkpoint"]
+    fn resolves_and_converts_qwen36_moe_nvfp4_safetensors() -> Result<()> {
+        let checkpoint = download_model("unsloth/Qwen3.6-35B-A3B-NVFP4-Fast")?;
+        let HubCheckpoint::Safetensors { path, config } = &checkpoint else {
+            anyhow::bail!("expected Qwen3.6 MoE compressed-tensors safetensors");
+        };
+        let weights = QwenWeights::open(path, config, &weight_specs(config)?)?;
+        assert_eq!(
+            weights
+                .bindings
+                .iter()
+                .filter(|b| matches!(b.experts, Some(ExpertSource::Separate(_))))
+                .count(),
+            3 * config.num_layers,
+        );
+        let binding = |name: &str| {
+            weights
+                .bindings
+                .iter()
+                .find(|b| b.name == name)
+                .with_context(|| format!("missing binding for {name}"))
+        };
+        // Independently decoded samples cover both nibble positions and a scale boundary.
+        let samples =
+            |values: &[u16], cols| [0, 1, 15, 16, cols, values.len() - 1].map(|i| values[i]);
+        for (projection, expert, cols, expected) in [
+            (
+                "gate_proj",
+                0,
+                2048,
+                [0x3b98, 0x3c18, 0xbb18, 0x3c0b, 0x8000, 0],
+            ),
+            (
+                "down_proj",
+                255,
+                512,
+                [0x3ba8, 0x8000, 0, 0, 0x3c58, 0x8000],
+            ),
+        ] {
+            let name = format!("model.language_model.layers.0.mlp.experts.{projection}.weight");
+            let Some(ExpertSource::Separate(matrices)) = &binding(&name)?.experts else {
+                anyhow::bail!("expected separate expert matrices");
+            };
+            assert_eq!(matrices.len(), config.num_experts);
+            assert_eq!(
+                samples(&matrices[expert].to_bf16(&weights.weights)?, cols),
+                expected
+            );
+        }
+        for (name, expected) in [
+            (
+                "model.language_model.layers.0.mlp.shared_expert.up_proj.weight_packed",
+                [0x3adb, 0x3c24, 0xbb5b, 0x8000, 0x3c95, 0x3b01],
+            ),
+            (
+                "model.language_model.layers.0.linear_attn.in_proj_qkv.weight",
+                [0xbc98, 0x3c5b, 0x3c6c, 0x3c98, 0xbca9, 0x3b97],
+            ),
+            (
+                "lm_head.weight",
+                [0xbbb5, 0xbb11, 0x3c41, 0xbcd9, 0xbc73, 0x3bdc],
+            ),
+        ] {
+            let values = binding(name)?
+                .quantized
+                .as_ref()
+                .context("missing quantized weight")?
+                .to_bf16(&weights.weights, name)?;
+            assert_eq!(samples(&values, config.hidden_size), expected, "{name}");
         }
         Ok(())
     }
