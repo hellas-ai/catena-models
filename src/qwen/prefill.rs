@@ -53,6 +53,8 @@ pub(super) fn emit(
     };
     let moe_ffn = if wmma.fp8 {
         "stdlib.qwen35.fp8.moe.ffn"
+    } else if wmma.nvfp4 {
+        "stdlib.qwen35.nvfp4.moe.ffn"
     } else if wmma.safe_experts {
         "stdlib.qwen35.wmma.moe.ffn-safe"
     } else if wmma.exact_gate {

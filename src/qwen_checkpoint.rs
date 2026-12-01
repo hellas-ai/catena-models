@@ -312,6 +312,7 @@ pub(crate) struct QwenWeights {
     bindings: Vec<Binding>,
     moe: bool,
     compressed_tensors: bool,
+    native_nvfp4: bool,
     prefill: Vec<usize>,
     prefill_buffers: Vec<MemOwn>,
 }
@@ -435,6 +436,34 @@ impl Nvfp4Weight {
             }
         }
         Ok(bf16)
+    }
+
+    fn append_native(&self, weights: &Weights, packed: &str, output: &mut Vec<u8>) -> Result<()> {
+        let packed_cols = weights.tensors[packed].shape[1];
+        let global = weights.host_f32(&self.global_scale)?[0];
+        let outer = global.recip();
+        ensure!(
+            outer.is_finite() && outer > 0.0,
+            "{}: invalid NVFP4 global scale",
+            self.global_scale
+        );
+        let scales = weights.raw_bytes(&self.scale)?;
+        ensure!(
+            scales.iter().all(|&bits| bits < 0x7f),
+            "{}: expected finite unsigned E4M3 scales",
+            self.scale
+        );
+        // The Hex kernels use one row record with packed data, group scales and an F32 multiplier.
+        for (row, scales) in weights
+            .raw_bytes(packed)?
+            .chunks_exact(packed_cols)
+            .zip(scales.chunks_exact(2 * packed_cols / NVFP4_GROUP_SIZE))
+        {
+            output.extend_from_slice(row);
+            output.extend_from_slice(scales);
+            output.extend_from_slice(&outer.to_le_bytes());
+        }
+        Ok(())
     }
 }
 
@@ -876,6 +905,7 @@ impl QwenWeights {
             bindings,
             moe: config.architecture == ModelArchitecture::Qwen35Moe,
             compressed_tensors,
+            native_nvfp4: false,
             prefill: Vec::new(),
             prefill_buffers: Vec::new(),
         })
@@ -920,6 +950,38 @@ impl QwenWeights {
         Ok(())
     }
 
+    pub(crate) fn enable_nvfp4(&mut self, config: &ModelConfig) -> Result<()> {
+        ensure!(
+            self.compressed_tensors,
+            "NVFP4 requires a compressed-tensors checkpoint"
+        );
+        let mut projections = 0;
+        for binding in &self.bindings {
+            if binding.name.contains(".mlp.experts.") {
+                ensure!(
+                    matches!(&binding.experts, Some(ExpertSource::Separate(matrices))
+                        if matrices.iter().all(|m| matches!(m.quantized, Some(QuantizedWeight::Nvfp4(_))))),
+                    "{}: expected separately packed NVFP4 experts",
+                    binding.name
+                );
+                projections += 1;
+            } else if binding.name.contains(".mlp.shared_expert.") {
+                ensure!(
+                    matches!(binding.quantized, Some(QuantizedWeight::Nvfp4(_))),
+                    "{}: expected a packed NVFP4 shared expert",
+                    binding.name
+                );
+                projections += 1;
+            }
+        }
+        ensure!(
+            projections == 6 * config.num_layers,
+            "expected six NVFP4 expert projections per layer"
+        );
+        self.native_nvfp4 = true;
+        Ok(())
+    }
+
     pub(crate) fn prepare(&mut self, runtime: &Runtime) -> Result<usize> {
         let start = std::time::Instant::now();
         let mut prepared = HashSet::new();
@@ -927,6 +989,12 @@ impl QwenWeights {
         let map_tensors = self.moe && runtime.dialect() == GpuDialect::Hip;
         for binding in &mut self.bindings {
             if binding.experts.is_none() && !prepared.insert(binding.name.clone()) {
+                continue;
+            }
+            if self.native_nvfp4
+                && let Some(size) = binding.prepare_nvfp4(runtime, &mut self.weights)?
+            {
+                bytes += size;
                 continue;
             }
             let f32_storage = binding.dtype == WeightDtype::F32;
@@ -984,6 +1052,29 @@ impl QwenWeights {
 }
 
 impl Binding {
+    fn prepare_nvfp4(&mut self, runtime: &Runtime, weights: &mut Weights) -> Result<Option<usize>> {
+        if let Some(ExpertSource::Separate(matrices)) = &self.experts {
+            let mut rows = Vec::new();
+            for matrix in matrices {
+                let Some(QuantizedWeight::Nvfp4(nvfp4)) = &matrix.quantized else {
+                    anyhow::bail!("{}: expected packed NVFP4", matrix.name);
+                };
+                nvfp4.append_native(weights, &matrix.name, &mut rows)?;
+            }
+            self.prepared_expert = Some(ExpertMemory::Device(runtime.mem_u8(&rows)?));
+            return Ok(Some(rows.len()));
+        }
+        if let Some(QuantizedWeight::Nvfp4(nvfp4)) = &self.quantized
+            && self.name.contains(".mlp.shared_expert.")
+        {
+            let mut rows = Vec::new();
+            nvfp4.append_native(weights, &self.name, &mut rows)?;
+            weights.insert_prepared(&self.name, runtime.mem_u8(&rows)?)?;
+            return Ok(Some(rows.len()));
+        }
+        Ok(None)
+    }
+
     fn native_prefill(
         &self,
         weights: &Weights,

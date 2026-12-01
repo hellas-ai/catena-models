@@ -49,6 +49,16 @@ cargo run -r -- --model unsloth/Qwen3.5-0.8B-GGUF:BF16 \
   --image photo.jpg --prompt 'Describe this image.'
 ```
 
+On NVIDIA SM120 with CUDA 12.8 or later, select NVFP4 for routed and shared
+expert projections in both prefill and decode. The loader keeps expert weights
+packed, and the kernels quantize their inputs to NVFP4 on the GPU. Attention
+and other nonexpert projections use BF16.
+
+```bash
+CATENA_GPU_DIALECT=cuda cargo run -r -- \
+  --model unsloth/Qwen3.6-35B-A3B-NVFP4-Fast --prefill-dtype nvfp4 --prompt 'Gravity is'
+```
+
 Use `--serve` to keep a Qwen model loaded and expose text Chat Completions and
 Responses APIs, including streaming, reasoning output, and client-executed tools:
 

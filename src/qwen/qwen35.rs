@@ -20,6 +20,7 @@ pub(super) struct WmmaStages {
     pub safe_experts: bool,
     pub safe_scores: bool,
     pub fp8: bool,
+    pub nvfp4: bool,
 }
 
 fn finish(s: &mut String) {
@@ -74,6 +75,7 @@ fn emit_moe(
     wmma: bool,
     exact: bool,
     safe: bool,
+    nvfp4: bool,
 ) -> Result<()> {
     let active = c0.experts_per_token * c0.intermediate_size;
     let shared = c0.shared_expert_intermediate_size.unwrap();
@@ -85,6 +87,9 @@ fn emit_moe(
     .join("\n");
     if wmma {
         hex.push_str(include_str!("../catena/qwen35_wmma_moe.hex"));
+    }
+    if nvfp4 {
+        hex.push_str(include_str!("../catena/qwen35_nvfp4_moe.hex"));
     }
     if exact {
         hex.push_str(include_str!("../catena/qwen35_exact_moe.hex"));
@@ -123,8 +128,8 @@ fn emit_moe(
             &format!("(unit.intro stdlib.qwen35.layout.{operation})"),
         );
     }
-    ensure!(!hex.contains("{{"), "unresolved MoE kernel constant");
-    s.push_str(&hex);
+    ensure!(!hex.contains("0x{{"), "unresolved MoE kernel constant");
+    super::fused::append_hex(s, &hex);
     let weights = [
         "router",
         "gate",
@@ -138,6 +143,16 @@ fn emit_moe(
     let mut args = vec![("input", OWN), ("residual", OWN), ("scratch", OWN)];
     args.extend(weights.iter().map(|w| (*w, REF)));
     header(s, "qwen35.moe.ffn", &args, &format!("({{{OWN} {OWN}}} *)"));
+    if nvfp4 {
+        let inputs = ["input", "residual"]
+            .into_iter()
+            .chain(weights)
+            .collect::<Vec<_>>();
+        call(s, &inputs, "stdlib.qwen35.nvfp4.moe.ffn", "result");
+        s.push_str("  ([.result] meta.master.complete-own [completed phase.])\n  ({[.scratch] [.phase]} meta.master.after-own [scratch-ready.])\n  ({[.scratch-ready] [.completed]} *.intro)");
+        finish(s);
+        return Ok(());
+    }
     call(
         s,
         &["input", "router", "shared-router", "scratch"],
@@ -491,6 +506,7 @@ pub(super) fn wmma_stages(config: &ModelConfig, scope: &str) -> Result<WmmaStage
     );
     Ok(WmmaStages {
         fp8: false,
+        nvfp4: false,
         projections: scope == "all",
         experts: matches!(
             scope,
@@ -524,6 +540,8 @@ fn source_with_scope(
 ) -> Result<String> {
     let mut wmma = wmma_stages(config, scope)?;
     wmma.fp8 = options.prefill_dtype == crate::catena::PrefillDtype::Fp8;
+    wmma.nvfp4 = options.prefill_dtype == crate::catena::PrefillDtype::Nvfp4;
+    wmma.experts |= wmma.nvfp4;
     if wmma.fp8 {
         wmma.projections = true;
         wmma.experts = config.architecture == ModelArchitecture::Qwen35Moe;
@@ -824,6 +842,7 @@ fn source_with_scope(
             wmma.experts,
             wmma.exact_gate,
             wmma.safe_experts,
+            wmma.nvfp4,
         )?;
         emit_attention_branches(&mut s);
         replace_moe_decoder(&mut s, "qwen3.decoder-layer", false)?;
