@@ -19,6 +19,7 @@ pub(super) struct WmmaStages {
     pub exact_context: bool,
     pub safe_experts: bool,
     pub safe_scores: bool,
+    pub fp8: bool,
 }
 
 fn finish(s: &mut String) {
@@ -42,6 +43,9 @@ fn fold_prefix(s: &mut String) {
     s.push_str("  ([.pair] *.elim [index rest.])\n  ([.rest] *.elim [state proofs.])\n  ([.proofs] *.elim [less truth.])\n  ([.less] unsafe.discard unit.elim)\n  ([.index] :.forget [index-value.])\n");
 }
 fn selector(s: &mut String, layers: &[usize], group: &str, tree: &str, kind: &str) {
+    if layers.is_empty() {
+        return;
+    }
     let mut selector = String::new();
     emit_layer_selector(&mut selector, layers.len(), group, tree);
     // Select by absolute cache layer index, even though weight groups are compact.
@@ -486,6 +490,7 @@ pub(super) fn wmma_stages(config: &ModelConfig, scope: &str) -> Result<WmmaStage
         "expert-only WMMA components require a Qwen3.5 MoE model"
     );
     Ok(WmmaStages {
+        fp8: false,
         projections: scope == "all",
         experts: matches!(
             scope,
@@ -517,17 +522,28 @@ fn source_with_scope(
     options: InferenceOptions,
     scope: &str,
 ) -> Result<String> {
-    let wmma = wmma_stages(config, scope)?;
+    let mut wmma = wmma_stages(config, scope)?;
+    wmma.fp8 = options.prefill_dtype == crate::catena::PrefillDtype::Fp8;
+    if wmma.fp8 {
+        wmma.projections = true;
+        wmma.experts = config.architecture == ModelArchitecture::Qwen35Moe;
+        wmma.attention = true;
+        wmma.safe_scores = false;
+        wmma.exact_context = false;
+    }
     let full = (0..config.num_layers)
         .filter(|&l| config.layer_type(l) == LayerType::FullAttention)
         .collect::<Vec<_>>();
     let linear = (0..config.num_layers)
         .filter(|&l| config.layer_type(l) == LayerType::LinearAttention)
         .collect::<Vec<_>>();
-    ensure!(
-        !full.is_empty() && !linear.is_empty(),
-        "Qwen3.5 requires both full and linear layers"
-    );
+    let sole_kind = if full.is_empty() {
+        Some("linear")
+    } else if linear.is_empty() {
+        Some("full")
+    } else {
+        None
+    };
     ensure!(
         config.linear_conv_kernel == Some(4),
         "Qwen3.5 requires four convolution taps"
@@ -537,7 +553,12 @@ fn source_with_scope(
     base.num_experts = 0;
     base.experts_per_token = 0;
     base.shared_expert_intermediate_size = None;
-    let mut s = super::fused::source(&base, options.with_wmma_prefill(false))?;
+    let mut s = super::fused::source(
+        &base,
+        options
+            .with_wmma_prefill(false)
+            .with_prefill_dtype(crate::catena::PrefillDtype::Bf16),
+    )?;
     let cut = s
         .find("(def program stdlib.qwen3.select-layer.yes")
         .unwrap();
@@ -649,7 +670,7 @@ fn source_with_scope(
     if config.architecture == ModelArchitecture::Qwen35Moe {
         kernels.push_str(include_str!("../catena/qwen35_full_prepare.hex"));
     }
-    if config.architecture == ModelArchitecture::Qwen35Dense && wmma.projections {
+    if (config.architecture == ModelArchitecture::Qwen35Dense && wmma.projections) || wmma.fp8 {
         kernels.push_str(include_str!("../catena/lfm3_wmma.hex"));
         kernels.push_str(include_str!("../catena/qwen35_dense.hex"));
     }
@@ -822,8 +843,18 @@ fn source_with_scope(
     if !moe && key_dim == 128 {
         s = s.replace("} qwen35.delta [", "} qwen35.fused-delta [");
     }
-    let full_count = if moe { 16 } else { 11 };
-    let linear_count = if moe { 19 } else { 14 };
+    let full_count = (if moe { 16 } else { 11 })
+        + if wmma.fp8 {
+            2 * super::fp8_projection_indices(moe, false).len()
+        } else {
+            0
+        };
+    let linear_count = (if moe { 19 } else { 14 })
+        + if wmma.fp8 {
+            2 * super::fp8_projection_indices(moe, true).len()
+        } else {
+            0
+        };
     let full_group = nested_product(&vec![REF.to_owned(); full_count]);
     let linear_group = nested_product(&vec![REF.to_owned(); linear_count]);
     let full_tree = nested_product(&vec![full_group.clone(); full.len()]);
@@ -843,7 +874,14 @@ fn source_with_scope(
             "(({(master.predicate prop.IsTrue)} stdlib.prelude.prop.Not) |-)",
         ),
     ] {
-        let pair = format!("({{{TRIPLE} ({{{proof} 1}} *)}} *)");
+        if (kind == "full" && full.is_empty()) || (kind == "linear" && linear.is_empty()) {
+            continue;
+        }
+        let pair = if sole_kind.is_some() {
+            TRIPLE.to_owned()
+        } else {
+            format!("({{{TRIPLE} ({{{proof} 1}} *)}} *)")
+        };
         let mut branch_args = vec![
             ("weights", group),
             ("rope", OWN),
@@ -859,11 +897,22 @@ fn source_with_scope(
 
         header(
             &mut s,
-            &format!("stdlib.qwen35.branch-{kind}"),
+            &format!(
+                "stdlib.qwen35.{}-{kind}",
+                if sole_kind.is_some() {
+                    "apply"
+                } else {
+                    "branch"
+                }
+            ),
             &branch_args,
             TRIPLE,
         );
-        s.push_str("  ([.pair] *.elim [state proofs.])\n  ([.proofs] *.elim [proof unit.])\n  ([.proof] unsafe.discard unit.elim)\n  ([.unit] unit.elim)\n");
+        if sole_kind.is_some() {
+            s.push_str("  ([.pair] [state.])\n");
+        } else {
+            s.push_str("  ([.pair] *.elim [state proofs.])\n  ([.proofs] *.elim [proof unit.])\n  ([.proof] unsafe.discard unit.elim)\n  ([.unit] unit.elim)\n");
+        }
         unpack(&mut s, "state", &names(&["cache", "shadow", "hidden"]));
         let ws = (0..if kind == "full" {
             full_count
@@ -881,7 +930,17 @@ fn source_with_scope(
             args.push("sequence");
             args.extend(SCRATCH);
         }
-        args.extend(ws.iter().map(String::as_str));
+        args.extend(
+            ws[..if kind == "full" {
+                if moe { 16 } else { 11 }
+            } else if moe {
+                19
+            } else {
+                14
+            }]
+                .iter()
+                .map(String::as_str),
+        );
         call(
             &mut s,
             &args,
@@ -925,76 +984,99 @@ fn source_with_scope(
         &format!("({{{TRIPLE} (prop.Truth |-)}} *)"),
     );
     fold_prefix(&mut s);
-    call(
-        &mut s,
-        &["full-weights", "index-value"],
-        "stdlib.qwen35.full-weights",
-        "full-selected",
-    );
-    call(
-        &mut s,
-        &["linear-weights", "index-value"],
-        "stdlib.qwen35.linear-weights",
-        "linear-selected",
-    );
-    s.push_str("  ([.index-value] stdlib.models.memory.u32.to-u64 [layer.])\n");
-    // Count membership through scalar equality and select; no layout assumptions.
-    let mut previous = "(const.u32.0x00000000)".to_owned();
-    for (i, &l) in full.iter().enumerate() {
+    if let Some(kind) = sole_kind {
         call(
             &mut s,
-            &["index-value", &format!("(const.u32.0x{l:08X})")],
+            &[&format!("{kind}-weights"), "index-value"],
+            &format!("stdlib.qwen35.{kind}-weights"),
+            "selected",
+        );
+        s.push_str("  ([.index-value] stdlib.models.memory.u32.to-u64 [layer.])\n");
+        let mut args = vec![
+            "selected", "rope", "capacity", "position", "layer", "sequence",
+        ];
+        if moe {
+            args.extend(SCRATCH);
+        }
+        args.push("state");
+        call(
+            &mut s,
+            &args,
+            &format!("stdlib.qwen35.apply-{kind}"),
+            "result",
+        );
+    } else {
+        call(
+            &mut s,
+            &["full-weights", "index-value"],
+            "stdlib.qwen35.full-weights",
+            "full-selected",
+        );
+        call(
+            &mut s,
+            &["linear-weights", "index-value"],
+            "stdlib.qwen35.linear-weights",
+            "linear-selected",
+        );
+        s.push_str("  ([.index-value] stdlib.models.memory.u32.to-u64 [layer.])\n");
+        // Count membership through scalar equality and select; no layout assumptions.
+        let mut previous = "(const.u32.0x00000000)".to_owned();
+        for (i, &l) in full.iter().enumerate() {
+            call(
+                &mut s,
+                &["index-value", &format!("(const.u32.0x{l:08X})")],
+                "stdlib.models.memory.u32.equal",
+                &format!("is-full{i}"),
+            );
+            call(
+                &mut s,
+                &[&format!("is-full{i}"), "(const.u32.0x00000001)", &previous],
+                "stdlib.models.memory.select-u32",
+                &format!("full-flag{i}"),
+            );
+            previous = format!("full-flag{i}");
+        }
+        call(
+            &mut s,
+            &[&previous, "(const.u32.0x00000001)"],
             "stdlib.models.memory.u32.equal",
-            &format!("is-full{i}"),
+            "is-full",
         );
-        call(
-            &mut s,
-            &[&format!("is-full{i}"), "(const.u32.0x00000001)", &previous],
-            "stdlib.models.memory.select-u32",
-            &format!("full-flag{i}"),
-        );
-        previous = format!("full-flag{i}");
-    }
-    call(
-        &mut s,
-        &[&previous, "(const.u32.0x00000001)"],
-        "stdlib.models.memory.u32.equal",
-        "is-full",
-    );
-    s.push_str("  ({[.is-full] (unit.intro meta.master.predicate)} smolcat.value.named_at :.forget [condition.])\n");
-    for kind in ["full", "linear"] {
+        s.push_str("  ({[.is-full] (unit.intro meta.master.predicate)} smolcat.value.named_at :.forget [condition.])\n");
+        for kind in ["full", "linear"] {
+            call(
+                &mut s,
+                &[
+                    &format!("{kind}-selected"),
+                    "rope",
+                    "capacity",
+                    "position",
+                    "layer",
+                    "sequence",
+                ]
+                .into_iter()
+                .chain(if moe { SCRATCH.to_vec() } else { vec![] })
+                .collect::<Vec<_>>(),
+                &format!(
+                    "partial.stdlib.qwen35.branch-{kind}.{}",
+                    if moe { 13 } else { 6 }
+                ),
+                &format!("{kind}-branch"),
+            );
+        }
         call(
             &mut s,
             &[
-                &format!("{kind}-selected"),
-                "rope",
-                "capacity",
-                "position",
-                "layer",
-                "sequence",
-            ]
-            .into_iter()
-            .chain(if moe { SCRATCH.to_vec() } else { vec![] })
-            .collect::<Vec<_>>(),
-            &format!(
-                "partial.stdlib.qwen35.branch-{kind}.{}",
-                if moe { 13 } else { 6 }
-            ),
-            &format!("{kind}-branch"),
+                "condition",
+                "state",
+                "full-branch",
+                "linear-branch",
+                "(unit.intro)",
+            ],
+            "core.if",
+            "result",
         );
     }
-    call(
-        &mut s,
-        &[
-            "condition",
-            "state",
-            "full-branch",
-            "linear-branch",
-            "(unit.intro)",
-        ],
-        "core.if",
-        "result",
-    );
     s.push_str("  ({[.result] [.truth]} *.intro)");
     finish(&mut s);
     emit_entry(
@@ -1005,6 +1087,7 @@ fn source_with_scope(
         &full_tree,
         &linear_tree,
         recurrent,
+        wmma.fp8,
     )?;
     // Normalization's column count is the hidden or full-attention head width.
     for (width, float, rows) in [
@@ -1077,6 +1160,9 @@ fn source_with_scope(
         prefill::emit(&mut batch, config, &full_tree, &linear_tree, wmma);
         let entry = s.rfind("(def program qwen3 :").unwrap();
         s.insert_str(entry, &batch);
+    }
+    if wmma.fp8 {
+        super::fp8_prefill::append(&mut s, config, options);
     }
     crate::session_graph::append_layout(&mut s, config, options);
     // Cover inherited decode/head helpers, SIMT prefill, and exact/safe experts.
@@ -1380,6 +1466,7 @@ fn emit_entry(
     full_tree: &str,
     linear_tree: &str,
     _recurrent: usize,
+    fp8: bool,
 ) -> Result<()> {
     let moe = config.architecture == ModelArchitecture::Qwen35Moe;
     let mut captures = vec![
@@ -1465,7 +1552,14 @@ fn emit_entry(
     s.push_str("  ({[.result] [.truth]} *.intro)");
     finish(s);
     let specs = weight_specs(config)?;
-    let ws = (0..specs.len())
+    let native_count = if fp8 {
+        (0..config.num_layers)
+            .map(|l| 2 * super::fp8_projection_indices(moe, !full.contains(&l)).len())
+            .sum()
+    } else {
+        0
+    };
+    let ws = (0..specs.len() + native_count)
         .map(|i| format!("w{i}"))
         .collect::<Vec<_>>();
     let mut inputs = vec![
@@ -1486,6 +1580,7 @@ fn emit_entry(
         &format!("{{{}}}", vec![OWN; if moe { 11 } else { 4 }].join(" ")),
     );
     let mut cursor = 1;
+    let mut native_cursor = specs.len();
     for layer in 0..config.num_layers {
         let count = match (
             config.architecture == ModelArchitecture::Qwen35Moe,
@@ -1496,7 +1591,13 @@ fn emit_entry(
             (false, true) => 11,
             (false, false) => 14,
         };
-        pack(s, &ws[cursor..cursor + count], &format!("group{layer}"));
+        let mut group = ws[cursor..cursor + count].to_vec();
+        if fp8 {
+            let native = 2 * super::fp8_projection_indices(moe, !full.contains(&layer)).len();
+            group.extend_from_slice(&ws[native_cursor..native_cursor + native]);
+            native_cursor += native;
+        }
+        pack(s, &group, &format!("group{layer}"));
         cursor += count;
     }
     for (kind, layers) in [("full", full), ("linear", linear)] {
@@ -1609,7 +1710,7 @@ fn emit_entry(
         s,
         &[
             "hidden-final",
-            &ws[ws.len() - 2],
+            &ws[specs.len() - 2],
             &c(config.hidden_size),
             &floats(config.hidden_size),
             &c(1),
@@ -1622,7 +1723,7 @@ fn emit_entry(
         s,
         &[
             "normalized-final",
-            &ws[ws.len() - 1],
+            &ws[specs.len() - 1],
             &c(config.hidden_size),
             &c(config.vocabulary_size),
         ],
@@ -1652,6 +1753,10 @@ fn emit_entry(
 
 /// Reuse the hybrid layer fold with supplied embeddings and independent MRoPE.
 pub(crate) fn multimodal_source(config: &ModelConfig, options: InferenceOptions) -> Result<String> {
+    ensure!(
+        options.prefill_dtype == crate::catena::PrefillDtype::Bf16,
+        "FP8 Qwen3.5 currently supports text prefill only"
+    );
     let half = config.rope_dimension_count / 2;
     let sections = config.mrope_sections;
     ensure!(

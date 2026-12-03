@@ -40,8 +40,9 @@ pub(super) fn emit(
     linear_tree: &str,
     wmma: WmmaStages,
 ) {
+    let source_start = s.len();
     let moe = cfg.architecture == ModelArchitecture::Qwen35Moe;
-    let dense_blocks = !moe && wmma.projections;
+    let dense_blocks = (!moe || wmma.fp8) && wmma.projections;
     let dense_scan = dense_blocks && cfg.linear_inner_size.unwrap().is_multiple_of(16);
     let project = if dense_blocks {
         "stdlib.qwen35.dense.project"
@@ -50,7 +51,9 @@ pub(super) fn emit(
     } else {
         "stdlib.qwen35.batch.project"
     };
-    let moe_ffn = if wmma.safe_experts {
+    let moe_ffn = if wmma.fp8 {
+        "stdlib.qwen35.fp8.moe.ffn"
+    } else if wmma.safe_experts {
         "stdlib.qwen35.wmma.moe.ffn-safe"
     } else if wmma.exact_gate {
         "stdlib.qwen35.wmma.moe.ffn-exact"
@@ -68,8 +71,18 @@ pub(super) fn emit(
     } else {
         "stdlib.qwen35.batch.staged"
     };
-    let fcount = if moe { 16 } else { 11 };
-    let lcount = if moe { 19 } else { 14 };
+    let fcount = (if moe { 16 } else { 11 })
+        + if wmma.fp8 {
+            2 * super::super::fp8_projection_indices(moe, false).len()
+        } else {
+            0
+        };
+    let lcount = (if moe { 19 } else { 14 })
+        + if wmma.fp8 {
+            2 * super::super::fp8_projection_indices(moe, true).len()
+        } else {
+            0
+        };
     let fg = nested_product(&vec![REF.to_owned(); fcount]);
     let lg = nested_product(&vec![REF.to_owned(); lcount]);
     s.push_str(
@@ -206,7 +219,10 @@ pub(super) fn emit(
     batch_norm(s, "attention-ready", "w7", "ffn-input", cfg);
     if moe {
         let mut args = names(&["ffn-input", "attention-ready"]);
-        args.extend(fw[8..].iter().cloned());
+        args.extend(fw[8..16].iter().cloned());
+        if wmma.fp8 {
+            args.extend(fw[24..].iter().cloned());
+        }
         let refs = args.iter().map(String::as_str).collect::<Vec<_>>();
         call(s, &refs, moe_ffn, "final-hidden");
     } else {
@@ -266,7 +282,11 @@ pub(super) fn emit(
         call(
             s,
             &["normalized", w, &c(cfg.hidden_size), &c(size)],
-            project,
+            if wmma.fp8 && cfg.hidden_size < 16 && matches!(out, "alpha" | "beta") {
+                "stdlib.qwen35.batch.project"
+            } else {
+                project
+            },
             out,
         );
     }
@@ -375,7 +395,10 @@ pub(super) fn emit(
     batch_norm(s, "attention-ready", "w10", "ffn-input", cfg);
     if moe {
         let mut args = names(&["ffn-input", "attention-ready"]);
-        args.extend(lw[11..].iter().cloned());
+        args.extend(lw[11..19].iter().cloned());
+        if wmma.fp8 {
+            args.extend(lw[25..].iter().cloned());
+        }
         let refs = args.iter().map(String::as_str).collect::<Vec<_>>();
         call(s, &refs, moe_ffn, "final-hidden");
         finish_state(s, "history-ready", "shadow", "final-hidden");
@@ -428,6 +451,11 @@ pub(super) fn emit(
             "(({(master.predicate prop.IsTrue)} stdlib.prelude.prop.Not) |-)",
         ),
     ] {
+        let present = (0..cfg.num_layers)
+            .any(|l| (cfg.layer_type(l) == LayerType::FullAttention) == (kind == "full"));
+        if !present {
+            continue;
+        }
         let pair = format!("({{{TRIPLE} ({{{proof} 1}} *)}} *)");
         let mut args = vec![("weights", group)];
         args.extend(common.clone());
@@ -470,68 +498,87 @@ pub(super) fn emit(
         &format!("({{{TRIPLE} (prop.Truth |-)}} *)"),
     );
     fold_prefix(s);
-    call(
-        s,
-        &["full-weights", "index-value"],
-        "stdlib.qwen35.full-weights",
-        "full-selected",
-    );
-    call(
-        s,
-        &["linear-weights", "index-value"],
-        "stdlib.qwen35.linear-weights",
-        "linear-selected",
-    );
-    s.push_str("  ([.index-value] stdlib.models.memory.u32.to-u64 [layer.])\n");
-    let mut previous = "(const.u32.0x00000000)".to_owned();
-    for (i, layer) in (0..cfg.num_layers)
-        .filter(|&l| cfg.layer_type(l) == LayerType::FullAttention)
-        .enumerate()
-    {
+    let has_full = (0..cfg.num_layers).any(|l| cfg.layer_type(l) == LayerType::FullAttention);
+    let has_linear = (0..cfg.num_layers).any(|l| cfg.layer_type(l) == LayerType::LinearAttention);
+    if !has_full || !has_linear {
+        let kind = if has_full { "full" } else { "linear" };
         call(
             s,
-            &["index-value", &format!("(const.u32.0x{layer:08X})")],
+            &[&format!("{kind}-weights"), "index-value"],
+            &format!("stdlib.qwen35.{kind}-weights"),
+            "selected",
+        );
+        s.push_str("  ([.index-value] stdlib.models.memory.u32.to-u64 [layer.])\n");
+        let args = ["selected"]
+            .into_iter()
+            .chain(cn.iter().copied())
+            .chain(["state"])
+            .collect::<Vec<_>>();
+        call(s, &args, &format!("stdlib.qwen35.batch.{kind}"), "result");
+    } else {
+        call(
+            s,
+            &["full-weights", "index-value"],
+            "stdlib.qwen35.full-weights",
+            "full-selected",
+        );
+        call(
+            s,
+            &["linear-weights", "index-value"],
+            "stdlib.qwen35.linear-weights",
+            "linear-selected",
+        );
+        s.push_str("  ([.index-value] stdlib.models.memory.u32.to-u64 [layer.])\n");
+        let mut previous = "(const.u32.0x00000000)".to_owned();
+        for (i, layer) in (0..cfg.num_layers)
+            .filter(|&l| cfg.layer_type(l) == LayerType::FullAttention)
+            .enumerate()
+        {
+            call(
+                s,
+                &["index-value", &format!("(const.u32.0x{layer:08X})")],
+                "stdlib.models.memory.u32.equal",
+                &format!("eq{i}"),
+            );
+            call(
+                s,
+                &[&format!("eq{i}"), "(const.u32.0x00000001)", &previous],
+                "stdlib.models.memory.select-u32",
+                &format!("flag{i}"),
+            );
+            previous = format!("flag{i}");
+        }
+        call(
+            s,
+            &[&previous, "(const.u32.0x00000001)"],
             "stdlib.models.memory.u32.equal",
-            &format!("eq{i}"),
+            "is-full",
         );
+        s.push_str("  ({[.is-full] (unit.intro meta.master.predicate)} smolcat.value.named_at :.forget [condition.])\n");
+        for kind in ["full", "linear"] {
+            call(
+                s,
+                &[format!("{kind}-selected").as_str()]
+                    .into_iter()
+                    .chain(cn.iter().copied())
+                    .collect::<Vec<_>>(),
+                &format!("partial.stdlib.qwen35.batch.branch-{kind}.{}", cn.len() + 1),
+                &format!("{kind}-branch"),
+            );
+        }
         call(
             s,
-            &[&format!("eq{i}"), "(const.u32.0x00000001)", &previous],
-            "stdlib.models.memory.select-u32",
-            &format!("flag{i}"),
-        );
-        previous = format!("flag{i}");
-    }
-    call(
-        s,
-        &[&previous, "(const.u32.0x00000001)"],
-        "stdlib.models.memory.u32.equal",
-        "is-full",
-    );
-    s.push_str("  ({[.is-full] (unit.intro meta.master.predicate)} smolcat.value.named_at :.forget [condition.])\n");
-    for kind in ["full", "linear"] {
-        call(
-            s,
-            &[format!("{kind}-selected").as_str()]
-                .into_iter()
-                .chain(cn.iter().copied())
-                .collect::<Vec<_>>(),
-            &format!("partial.stdlib.qwen35.batch.branch-{kind}.{}", cn.len() + 1),
-            &format!("{kind}-branch"),
+            &[
+                "condition",
+                "state",
+                "full-branch",
+                "linear-branch",
+                "(unit.intro)",
+            ],
+            "core.if",
+            "result",
         );
     }
-    call(
-        s,
-        &[
-            "condition",
-            "state",
-            "full-branch",
-            "linear-branch",
-            "(unit.intro)",
-        ],
-        "core.if",
-        "result",
-    );
     fold_result(s);
     let mut common = vec![
         ("tokens", REF),
@@ -646,4 +693,182 @@ pub(super) fn emit(
     );
     s.push_str("  [.result]");
     finish(s);
+    if wmma.fp8 {
+        let graph = s.split_off(source_start);
+        s.push_str(&fp8_graph(&graph, moe));
+    }
+}
+
+/// Replace only batched projection calls; decode keeps the original operands.
+fn fp8_graph(graph: &str, moe: bool) -> String {
+    let mut out = String::new();
+    let mut linear = false;
+    for line in graph.lines() {
+        if line.starts_with("(def program stdlib.qwen35.batch.full :") {
+            linear = false;
+        }
+        if line.starts_with("(def program stdlib.qwen35.batch.linear :") {
+            linear = true;
+        }
+        let projection = line.contains("} stdlib.qwen35.dense.project [")
+            || line.contains("} stdlib.qwen35.dense.projection.residual [")
+            || line.contains("} stdlib.qwen35.dense.projection.gate [");
+        if !projection {
+            out.push_str(&line.replace(
+                "stdlib.qwen35.wmma.attention.run [context.]",
+                "stdlib.qwen3.fp8.attention.run [context.]",
+            ));
+            out.push('\n');
+            continue;
+        }
+        let (args, result) = line.trim().split_once("} ").unwrap();
+        let args = args.strip_prefix("({").unwrap();
+        let args: Vec<_> = args.split_whitespace().collect();
+        let weight: usize = args[1]
+            .strip_prefix("[.w")
+            .unwrap()
+            .strip_suffix(']')
+            .unwrap()
+            .parse()
+            .unwrap();
+        let indices = super::super::fp8_projection_indices(moe, linear);
+        let Some(index) = indices.iter().position(|&w| w == weight) else {
+            // The small alpha/beta projections stay in checkpoint precision.
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        };
+        let base = if linear {
+            if moe { 19 } else { 14 }
+        } else if moe {
+            16
+        } else {
+            11
+        };
+        let native = format!("w{}", base + index * 2);
+        let scale = format!("w{}", base + index * 2 + 1);
+        let input = args[0]
+            .strip_prefix("[.")
+            .unwrap()
+            .strip_suffix(']')
+            .unwrap();
+        let bf16 = format!("w{weight}");
+        let output = result
+            .split_once(" [")
+            .unwrap()
+            .1
+            .strip_suffix(".])")
+            .unwrap();
+        let shared_input = input == "normalized";
+        let quant_name = if shared_input {
+            "projection-input"
+        } else {
+            output
+        };
+        let quant = format!("quant-{quant_name}");
+        let bytes = format!("bytes-{quant_name}");
+        let scales = format!("scales-{quant_name}");
+        if !shared_input || index == 0 {
+            if moe {
+                call(
+                    &mut out,
+                    &[input, args[2]],
+                    "stdlib.qwen35.fp8.quantize-matrix",
+                    &quant,
+                );
+            } else {
+                call(&mut out, &[input], "stdlib.qwen3.fp8.quantize", &quant);
+            }
+            unpack(&mut out, &quant, &names(&[&bytes, &scales]));
+        }
+        let mut operands = vec![
+            input, &bytes, &scales, &bf16, &native, &scale, args[2], args[3],
+        ];
+        let up = format!("w{}", weight + 1);
+        let up_native = format!("w{}", base + (index + 1) * 2);
+        let up_scale = format!("w{}", base + (index + 1) * 2 + 1);
+        let operation = if result.starts_with("stdlib.qwen35.dense.projection.residual") {
+            operands.push(
+                args[4]
+                    .strip_prefix("[.")
+                    .unwrap()
+                    .strip_suffix(']')
+                    .unwrap(),
+            );
+            "project-residual"
+        } else if result.starts_with("stdlib.qwen35.dense.projection.gate") {
+            operands.extend([up.as_str(), up_native.as_str(), up_scale.as_str()]);
+            call(
+                &mut out,
+                &operands,
+                "stdlib.qwen3.fp8.project-gate",
+                &format!("raw-{output}"),
+            );
+            operands.truncate(8);
+            ""
+        } else {
+            "project"
+        };
+        if !operation.is_empty() && moe {
+            let rows = format!("rows-{output}");
+            call(
+                &mut out,
+                &[input],
+                "stdlib.models.memory.own-count-bf16",
+                &format!("elements-{output}"),
+            );
+            call(
+                &mut out,
+                &[&format!("elements-{output}"), args[2]],
+                "stdlib.models.memory.u64.div",
+                &rows,
+            );
+            let mut native_args = vec![
+                bytes.as_str(),
+                native.as_str(),
+                scales.as_str(),
+                scale.as_str(),
+                rows.as_str(),
+                args[2],
+                args[3],
+            ];
+            if operation == "project-residual" {
+                native_args.push(operands[8]);
+            }
+            call(
+                &mut out,
+                &native_args,
+                if operation == "project-residual" {
+                    "stdlib.qwen35.fp8.tail.project-residual"
+                } else {
+                    "stdlib.qwen35.fp8.tail.project"
+                },
+                &format!("raw-{output}"),
+            );
+        } else if !operation.is_empty() {
+            call(
+                &mut out,
+                &operands,
+                &format!("stdlib.qwen3.fp8.{operation}"),
+                &format!("raw-{output}"),
+            );
+        }
+        if shared_input && weight != if linear { 2 } else { 3 } {
+            writeln!(out, "  ([.raw-{output}] [{output}.])").unwrap();
+        } else {
+            call(
+                &mut out,
+                &[&bytes, &format!("raw-{output}")],
+                "stdlib.models.resources.free-f32-before",
+                &format!("freed-{output}"),
+            );
+            call(
+                &mut out,
+                &[&scales, &format!("freed-{output}")],
+                "stdlib.models.resources.free-f32-before",
+                output,
+            );
+        }
+    }
+    out
 }

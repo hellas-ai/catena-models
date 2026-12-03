@@ -12,8 +12,11 @@ when the repository has no model GGUF. Safetensors
 checkpoints can be a single file or an indexed set of shards. LLM image inputs
 require a GGUF model and companion projector. BF16 and F32 GGUF weights retain
 their native storage.
-Dynamic FP8 safetensors for dense Qwen3 and Qwen3.5 MoE are dequantized to
-BF16 at load time.
+Qwen3/3.5 dynamic FP8 safetensors use BF16 by default. On CUDA SM89+ GPUs,
+`--prefill-dtype fp8` additionally retains native E4M3 weights and block scales
+for prefill projections and attention. Decode keeps its BF16 weights.
+Qwen3.5/3.6 MoE also supports FP8 prefill for routed and shared experts; BF16
+MoE checkpoints are quantized to E4M3 at load time when FP8 is selected.
 
 ## GPU selection
 
@@ -55,6 +58,53 @@ See [serving and coding-client setup](SERVING.md) for remote binding,
 authentication, request limits, tool calls, protocol logging with
 `RUST_LOG=catena_models::server::protocol=debug`, and the supported API subset.
 
+Select FP8 prefill explicitly on supported NVIDIA hardware:
+
+```bash
+CATENA_GPU_DIALECT=cuda cargo run -r -- \
+  --model unsloth/Qwen3-0.6B-FP8 --prefill-dtype fp8 --prompt 'Gravity is'
+```
+
+`--prefill-dtype bf16` selects the existing kernels and is the default. FP8
+supports Qwen3 dense and Qwen3.5/3.6 dense or MoE safetensors with dynamic
+activation quantization, E4M3 weights, and 128×128 weight blocks with `weight_scale_inv`. An explicit
+`quant_type: "float"` is accepted. Dense projection widths must be divisible by
+128; MoE projections pad partial tiles.
+The option assumes a suitable CUDA toolkit and SM89+ hardware; it does not query
+hardware capabilities. FP8 modules compile for SM89 with forward-compatible PTX.
+All batched prefill uses fused FP8 QK and probability–value attention with FP32
+online softmax. Supported attention head sizes are 32, 64, 128, and 256; unsupported
+sizes fail when FP8 is selected. Attention follows the prefill dtype directly.
+Qwen3 Q/K normalization and full-head RoPE use a warp preparation kernel.
+Qwen3 batches below 64 tokens use primary and residual E4M3 operands to preserve
+attention precision, with all products still computed by FP8 MMA.
+Qwen3.5 preserves partial RoPE and its sigmoid attention output gate. Its linear
+attention uses FP8 QKV, Z, output, and MLP projections; recurrent state updates,
+small alpha/beta projections, convolution, and gated normalization retain their
+existing arithmetic. Qwen3.5 currently requires 128-wide linear key heads.
+KV storage and decode remain BF16, and normalization and softmax reductions
+remain FP32. The vocabulary projection and single-token calls retain their
+existing arithmetic. Dense mixed checkpoints retain BF16 execution for unquantized
+projection matrices. MoE quantizes these matrices once at load time, uses grouped
+FP8 MMA for routed and shared gate/up/down projections, and retains the existing
+FP32 router, top-k selection, and expert combine arithmetic. FP8 cannot be combined
+with `--no-wmma-prefill`, GGUF, HIP, or image inputs. The extra native weights increase GPU memory usage because
+both formats are retained.
+
+The small BF16 MoE checkpoint can exercise this path without loading the 35B model:
+
+```bash
+CATENA_GPU_DIALECT=cuda cargo run -r -- \
+  --model tiny-random/qwen3.6-moe --prefill-dtype fp8 --prompt 'Gravity is'
+```
+
+For a Qwen3.5 checkpoint with dynamic blockwise FP8 weights:
+
+```bash
+CATENA_GPU_DIALECT=cuda cargo run -r -- \
+  --model surogate/Qwen3.5-0.8B-FP8 --prefill-dtype fp8 --prompt 'Gravity is'
+```
+
 The Qwen CLI and server enable matrix-core prefill by default for Qwen3 dense
 and Qwen3.5/3.6. Use `--no-wmma-prefill` to select SIMT explicitly. Qwen3 uses
 matrix cores for batched projections and causal attention, and retains its
@@ -77,8 +127,10 @@ component ablations. The model graph and reduction loops share Hex code; small
 CUDA/HIP Hex helpers select native fragment loads, MMA operations, and output coordinates.
 `CATENA_WMMA_EMULATE=1` remains a HIP arithmetic diagnostic.
 
-All GPU model exponentials use the shared `stdlib.models.math.exp` Hex implementation,
-including DeltaNet decay and online attention. It uses fixed F32 arithmetic,
+GPU model exponentials outside fused FP8 attention use the shared
+`stdlib.models.math.exp` Hex implementation,
+including DeltaNet decay and BF16 online attention. FP8 attention uses CUDA’s
+fast FP32 exponential for softmax. The shared implementation uses fixed F32 arithmetic,
 nearest-even subnormal rounding, and canonical F32 NaNs; its accuracy target is
 at most 1 ULP with round-to-nearest arithmetic and FMA contraction disabled.
 This changes results previously produced by native `expf` or the older Hex
@@ -152,6 +204,49 @@ cached BF16 file and run `cargo test -r --test lfm3 -- --ignored --nocapture`.
 cargo run -r -- --model unsloth/Qwen3.6-35B-A3B-GGUF:BF16 \
   --bench --pp 0 --tg 128 --tg-context 32 --bench-runs 5
 cargo test --all-targets
+```
+
+For prefix-only testing on a small GPU, `--num-layers N` retains the first N
+transformer layers of a **Qwen3.5 dense or MoE safetensors** checkpoint. The original
+embedding, final normalization, and output head stay in place. For example,
+Qwen3.5-0.8B has 24 layers:
+
+```bash
+CATENA_GPU_DIALECT=cuda cargo run -r -- \
+  --model Qwen/Qwen3.5-0.8B --num-layers 4 --bench --pp 128 --tg 8
+CATENA_GPU_DIALECT=cuda cargo run -r -- \
+  --model Qwen/Qwen3.5-0.8B --num-layers 1 --prompt 'Gravity is'
+CATENA_GPU_DIALECT=cuda cargo run -r -- \
+  --model surogate/Qwen3.5-0.8B-FP8 --num-layers 4 --prefill-dtype fp8 \
+  --bench --pp 128 --tg 8
+CATENA_GPU_DIALECT=cuda cargo run -r -- \
+  --model Qwen/Qwen3.6-35B-A3B-FP8 --num-layers 4 --bench
+```
+
+Counts 1 through the model’s full layer count work, including prefixes with only
+linear attention. Omit the option for the full model. The limit also applies to `--generate-entrypoint`
+and text serving. Benchmark tables report the effective layer count, weight
+bytes, and parameter count. The option currently excludes GGUF, images,
+and System One. Dense FP8 still requires a compatible native FP8 checkpoint.
+The default BF16 execution path expands FP8 checkpoint weights to BF16. For
+Qwen3.6-35B-A3B-FP8, four layers exceed an 8 GiB GPU's memory during weight
+preparation; use three layers on that GPU.
+
+Indexed checkpoints fetch and open only shards containing retained tensors.
+Unused layers are never converted, quantized, GPU-pinned, or uploaded. Shared
+shards and single-file checkpoints download in full; only their metadata and
+retained tensor payloads are accessed by the loader. OS reads and mappings work
+at page granularity. Cached configuration/index files remain unchanged, so a
+later full-model load downloads any missing shards normally. Embedding/head
+memory remains a fixed cost, and generated text from a shortened model is not
+expected to be meaningful.
+
+The layer-prefix CUDA checks compare the selected model with independently
+cropped safetensors checkpoints, including prefill, chunking, and forced decode:
+
+```bash
+CATENA_GPU_DIALECT=cuda cargo test -r --test qwen35_layer_limit \
+  -- --ignored --nocapture --test-threads=1
 ```
 
 The default tests need no GPU or model downloads. Run the example applications

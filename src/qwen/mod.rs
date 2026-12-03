@@ -6,6 +6,7 @@ use crate::{
 use anyhow::{Result, ensure};
 use std::fmt::Write;
 
+mod fp8_prefill;
 #[path = "fused.rs"]
 pub(crate) mod fused;
 #[path = "qwen35.rs"]
@@ -30,13 +31,61 @@ const REF: &str = "((cap.ref mem) val)";
 const U64: &str = "(u64 val)";
 const STATE: &str = "({((cap.own mem) val) ((cap.own mem) val)} *)";
 
+/// Native projection tail order shared by the loader and generated layer ABI.
+pub(crate) fn fp8_projection_indices(moe: bool, linear: bool) -> &'static [usize] {
+    match (moe, linear) {
+        (false, false) => &[1, 2, 3, 4, 8, 9, 10],
+        (false, true) => &[1, 2, 8, 11, 12, 13],
+        (true, false) => &[1, 2, 3, 4, 9, 10, 11, 13, 14, 15],
+        (true, true) => &[1, 2, 8, 12, 13, 14, 16, 17, 18],
+    }
+}
+
 pub(crate) fn validate(config: &ModelConfig, options: InferenceOptions) -> Result<()> {
+    if options.prefill_dtype == crate::catena::PrefillDtype::Fp8 {
+        ensure!(
+            matches!(
+                config.architecture,
+                ModelArchitecture::Qwen3Dense
+                    | ModelArchitecture::Qwen35Dense
+                    | ModelArchitecture::Qwen35Moe
+            ) && options.wmma_prefill,
+            "FP8 prefill requires Qwen3 or Qwen3.5 dense/MoE and matrix-core prefill; remove --no-wmma-prefill"
+        );
+        if config.is_qwen35() {
+            ensure!(
+                config.linear_state_size == Some(128)
+                    && config.linear_inner_size.unwrap().is_multiple_of(128)
+                    && config.linear_qkv_size().unwrap().is_multiple_of(128),
+                "FP8 Qwen3.5 prefill requires 128-wide linear key heads and projection widths divisible by 128"
+            );
+        }
+        ensure!(
+            fp8_prefill::supported_attention(config),
+            "FP8 attention requires head dimensions 32, 64, 128, or 256"
+        );
+        if config.architecture != ModelArchitecture::Qwen35Moe {
+            ensure!(
+                [
+                    config.hidden_size,
+                    config.intermediate_size,
+                    config.query_size(),
+                    config.key_value_size()
+                ]
+                .iter()
+                .all(|n| n.is_multiple_of(128)),
+                "FP8 prefill requires projection widths divisible by 128"
+            );
+        }
+    }
     if config.architecture == ModelArchitecture::Lfm3 {
         return crate::lfm3::validate(config, options);
     }
     if options.wmma_prefill {
         ensure!(
-            config.hidden_size.is_multiple_of(16),
+            config.hidden_size.is_multiple_of(16)
+                || (config.architecture == ModelArchitecture::Qwen35Moe
+                    && options.prefill_dtype == crate::catena::PrefillDtype::Fp8),
             "WMMA prefill requires a hidden size divisible by 16"
         );
         ensure!(
@@ -192,12 +241,19 @@ pub(crate) fn header(s: &mut String, name: &str, inputs: &[(&str, &str)], output
 }
 
 pub(crate) fn nested_product(types: &[String]) -> String {
+    if types.is_empty() {
+        return "1".to_owned();
+    }
     if types.len() == 1 {
         return types[0].clone();
     }
     format!("({{{} {}}} *)", types[0], nested_product(&types[1..]))
 }
 pub(crate) fn pack(s: &mut String, names: &[String], output: &str) {
+    if names.is_empty() {
+        writeln!(s, "  (unit.intro [{output}.])").unwrap();
+        return;
+    }
     if names.len() == 1 {
         writeln!(s, "  ([.{}] [{}.] )", names[0], output).unwrap();
         return;
@@ -288,7 +344,7 @@ pub(crate) fn source(config: &ModelConfig, options: InferenceOptions) -> Result<
     if config.architecture == ModelArchitecture::Qwen3Dense {
         s = simt::specialize(s, options.kernels);
         if options.wmma_prefill {
-            wmma_prefill::append(&mut s, config, options.kernels);
+            wmma_prefill::append(&mut s, config, options);
         }
     }
     crate::session_graph::append(&mut s, config, options);
@@ -374,7 +430,9 @@ pub(crate) fn graph_source(config: &ModelConfig, options: InferenceOptions) -> R
     let names = (0..specs.len())
         .map(|i| format!("w{i}"))
         .collect::<Vec<_>>();
-    let group_type = nested_product(&vec![REF.to_owned(); 11]);
+    let fp8 = options.prefill_dtype == crate::catena::PrefillDtype::Fp8;
+    let layer_width = if fp8 { 25 } else { 11 };
+    let group_type = nested_product(&vec![REF.to_owned(); layer_width]);
     let weights_type = nested_product(&vec![group_type.clone(); config.num_layers]);
     emit_layer_selector(&mut s, config.num_layers, &group_type, &weights_type);
     let folded_state = "({({master.index32 u32} :) ({({((cap.own mem) val) ((cap.own mem) val)} *) ({(({master.index32 master.end32} prop.Less) |-) (prop.Truth |-)} *)} *)} *)";
@@ -397,10 +455,12 @@ pub(crate) fn graph_source(config: &ModelConfig, options: InferenceOptions) -> R
         "stdlib.qwen3.layer-weights",
         "selected",
     );
-    let layer_names = (0..11).map(|i| format!("layer-w{i}")).collect::<Vec<_>>();
+    let layer_names = (0..layer_width)
+        .map(|i| format!("layer-w{i}"))
+        .collect::<Vec<_>>();
     unpack(&mut s, "selected", &layer_names);
     let mut args = vec!["hidden", "cache", "rope", "capacity", "position", "layer"];
-    args.extend(layer_names.iter().map(String::as_str));
+    args.extend(layer_names[..11].iter().map(String::as_str));
     call(&mut s, &args, "qwen3.decoder-layer", "decoded");
     s.push_str("  ({[.decoded] [.truth]} *.intro)\n ))\n");
 
@@ -488,6 +548,10 @@ pub(crate) fn graph_source(config: &ModelConfig, options: InferenceOptions) -> R
         ("start", U64),
     ];
     inputs.extend(names.iter().map(|n| (n.as_str(), REF)));
+    let fp8_names = (0..if fp8 { config.num_layers * 14 } else { 0 })
+        .map(|i| format!("fp8-w{i}"))
+        .collect::<Vec<_>>();
+    inputs.extend(fp8_names.iter().map(|n| (n.as_str(), REF)));
     header(
         &mut s,
         "qwen3",
@@ -495,11 +559,11 @@ pub(crate) fn graph_source(config: &ModelConfig, options: InferenceOptions) -> R
         "{((cap.own mem) val) ((cap.own mem) val) ((cap.own mem) val)}",
     );
     for layer in 0..config.num_layers {
-        pack(
-            &mut s,
-            &names[1 + layer * 11..1 + (layer + 1) * 11],
-            &format!("group{layer}"),
-        );
+        let mut layer_weights = names[1 + layer * 11..1 + (layer + 1) * 11].to_vec();
+        if fp8 {
+            layer_weights.extend_from_slice(&fp8_names[layer * 14..(layer + 1) * 14]);
+        }
+        pack(&mut s, &layer_weights, &format!("group{layer}"));
     }
     let groups = (0..config.num_layers)
         .map(|i| format!("group{i}"))

@@ -7,8 +7,8 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use catena_models::{
-    catena::{InferenceOptions, KernelKind, generated_model_source_for_options},
-    hfhub::{HubCheckpoint, download_mmproj, download_model},
+    catena::{InferenceOptions, KernelKind, PrefillDtype, generated_model_source_for_options},
+    hfhub::{HubCheckpoint, download_mmproj, download_model_with_layer_limit},
     model::Model,
     vision::{PreparedMultimodalPrompt, VisionModel},
 };
@@ -32,6 +32,14 @@ struct Args {
     /// Use native matrix-core prefill on HIP or CUDA (enabled by default).
     #[arg(long, default_value_t = true, action = clap::ArgAction::SetTrue, conflicts_with = "no_wmma_prefill")]
     wmma_prefill: bool,
+
+    /// Qwen3 dense and Qwen3.5 dense/MoE prefill arithmetic; FP8 assumes CUDA SM89+.
+    #[arg(long, value_enum, default_value_t = PrefillDtype::Bf16)]
+    prefill_dtype: PrefillDtype,
+
+    /// Load only the first N transformer layers (Qwen3.5 dense or MoE safetensors).
+    #[arg(long, value_parser = parse_positive_usize, conflicts_with_all = ["image", "systemone"])]
+    num_layers: Option<usize>,
 
     /// Use SIMT prefill instead of WMMA.
     #[arg(long, conflicts_with = "wmma_prefill")]
@@ -105,9 +113,14 @@ impl Args {
 }
 
 fn inference_options(args: &Args) -> Result<InferenceOptions> {
+    ensure!(
+        args.prefill_dtype != PrefillDtype::Fp8 || args.wmma_prefill_enabled(),
+        "FP8 prefill requires matrix-core prefill; remove --no-wmma-prefill"
+    );
     Ok(InferenceOptions::default()
         .with_kernels(args.kernels)
-        .with_wmma_prefill(args.wmma_prefill_enabled()))
+        .with_wmma_prefill(args.wmma_prefill_enabled())
+        .with_prefill_dtype(args.prefill_dtype))
 }
 
 fn main() -> Result<()> {
@@ -121,10 +134,14 @@ fn main() -> Result<()> {
     let matches = Args::command().get_matches();
     let args = Args::from_arg_matches(&matches)?;
     let options = inference_options(&args)?;
+    ensure!(
+        args.num_layers.is_none() || !args.server.tts_only(),
+        "--num-layers requires an LLM"
+    );
     if args.server.tts_only() {
         return server::run(args.server, None, options);
     }
-    let checkpoint = download_model(&args.model)?;
+    let checkpoint = download_model_with_layer_limit(&args.model, args.num_layers)?;
     match &checkpoint {
         HubCheckpoint::Gguf(gguf) => eprintln!(
             "selected {} GGUF file(s) from the Hugging Face cache",
@@ -479,7 +496,12 @@ fn tokens_per_second_stats(samples: &[(usize, Duration)]) -> (f64, Option<f64>) 
 }
 
 fn print_benchmark_table(model: &Model, rows: &[BenchRow]) {
-    let model_width = 40_usize.max(model.display_name().chars().count());
+    let name = format!(
+        "{} (layers: {})",
+        model.display_name(),
+        model.config().num_layers
+    );
+    let model_width = 40_usize.max(name.chars().count());
     println!(
         "| {:model_width$} | {:10} | {:10} | {:>15} | {:>20} |",
         "model", "size", "params", "test", "t/s"
@@ -501,11 +523,7 @@ fn print_benchmark_table(model: &Model, rows: &[BenchRow]) {
         );
         println!(
             "| {:model_width$} | {:>10} | {:>10} | {:>15} | {:>20} |",
-            model.display_name(),
-            size,
-            params,
-            row.test,
-            rate
+            name, size, params, row.test, rate
         );
     }
 }
@@ -532,6 +550,43 @@ fn format_parameter_count(parameters: usize) -> String {
 mod cli_tests {
     use super::*;
     #[test]
+    fn layer_count_cli_is_optional_positive_and_text_only() {
+        assert!(
+            Args::try_parse_from(["app", "--prompt", "hi"])
+                .unwrap()
+                .num_layers
+                .is_none()
+        );
+        assert_eq!(
+            Args::try_parse_from(["app", "--prompt", "hi", "--num-layers", "4"])
+                .unwrap()
+                .num_layers,
+            Some(4)
+        );
+        for n in ["0", "-1", "abc"] {
+            assert!(Args::try_parse_from(["app", "--prompt", "hi", "--num-layers", n]).is_err());
+        }
+        assert!(
+            Args::try_parse_from([
+                "app",
+                "--prompt",
+                "hi",
+                "--num-layers",
+                "4",
+                "--image",
+                "a.png"
+            ])
+            .is_err()
+        );
+        assert!(
+            Args::try_parse_from(["app", "--systemone", "a.json", "--num-layers", "4"]).is_err()
+        );
+        for mode in ["--bench", "--generate-entrypoint", "--serve"] {
+            assert!(Args::try_parse_from(["app", mode, "--num-layers", "4"]).is_ok());
+        }
+    }
+
+    #[test]
     fn default_model_in_cli_and_server() {
         for args in [vec!["app", "--prompt", "hi"], vec!["app", "--serve"]] {
             let args = Args::try_parse_from(args).unwrap();
@@ -545,6 +600,44 @@ mod cli_tests {
             "custom"
         );
     }
+    #[test]
+    fn prefill_dtype_is_explicit_and_defaults_to_bf16() {
+        let default = Args::try_parse_from(["app", "--prompt", "hi"]).unwrap();
+        assert_eq!(
+            inference_options(&default).unwrap().prefill_dtype,
+            PrefillDtype::Bf16
+        );
+        for (name, dtype) in [("bf16", PrefillDtype::Bf16), ("fp8", PrefillDtype::Fp8)] {
+            let args =
+                Args::try_parse_from(["app", "--prompt", "hi", "--prefill-dtype", name]).unwrap();
+            assert_eq!(inference_options(&args).unwrap().prefill_dtype, dtype);
+        }
+        assert!(
+            Args::try_parse_from(["app", "--prompt", "hi", "--prefill-dtype", "fp16"]).is_err()
+        );
+        assert!(
+            Args::try_parse_from([
+                "app",
+                "--prompt",
+                "hi",
+                "--prefill-dtype",
+                "fp8",
+                "--no-fp8-attention"
+            ])
+            .is_err()
+        );
+        let incompatible = Args::try_parse_from([
+            "app",
+            "--prompt",
+            "hi",
+            "--prefill-dtype",
+            "fp8",
+            "--no-wmma-prefill",
+        ])
+        .unwrap();
+        assert!(inference_options(&incompatible).is_err());
+    }
+
     #[test]
     fn wmma_prefill_can_be_explicitly_enabled_or_disabled() {
         for mode in [vec!["--prompt", "hi"], vec!["--serve"]] {
