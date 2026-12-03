@@ -114,8 +114,10 @@ impl Model {
             HubCheckpoint::Safetensors { path, config } => {
                 crate::qwen::validate(config, options)?;
                 let mut weights = QwenWeights::open(path, config, &weight_specs(config)?)?;
-                if options.prefill_dtype == PrefillDtype::Fp8 {
-                    weights.enable_fp8_prefill(config)?;
+                match options.prefill_dtype {
+                    PrefillDtype::Bf16 => {}
+                    PrefillDtype::Fp8 => weights.enable_fp8_prefill(config)?,
+                    PrefillDtype::Nvfp4 => weights.enable_nvfp4(config)?,
                 }
                 Self::load_impl(
                     config.as_ref().clone(),
@@ -177,8 +179,8 @@ impl Model {
         multimodal: bool,
     ) -> Result<Self> {
         ensure!(
-            options.prefill_dtype != PrefillDtype::Fp8,
-            "FP8 prefill requires a Qwen3 dense or Qwen3.5 dense/MoE safetensors checkpoint"
+            options.prefill_dtype == PrefillDtype::Bf16,
+            "FP8 and NVFP4 require a Qwen safetensors checkpoint"
         );
         Self::load_impl(
             read_gguf_model_config(path)?,
@@ -201,8 +203,8 @@ impl Model {
         ) -> Result<(ModelWeights, usize)>,
     ) -> Result<Self> {
         ensure!(
-            options.prefill_dtype != PrefillDtype::Fp8 || dialect == GpuDialect::Cuda,
-            "FP8 prefill requires CUDA"
+            options.prefill_dtype == PrefillDtype::Bf16 || dialect == GpuDialect::Cuda,
+            "FP8 and NVFP4 require CUDA"
         );
         crate::qwen::validate(&config, options)?;
         let specs = weight_specs(&config)?;

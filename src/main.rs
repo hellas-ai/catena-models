@@ -33,7 +33,7 @@ struct Args {
     #[arg(long, default_value_t = true, action = clap::ArgAction::SetTrue, conflicts_with = "no_wmma_prefill")]
     wmma_prefill: bool,
 
-    /// Qwen3 dense and Qwen3.5 dense/MoE prefill arithmetic; FP8 assumes CUDA SM89+.
+    /// Qwen prefill arithmetic. NVFP4 also accelerates expert decode on CUDA SM120.
     #[arg(long, value_enum, default_value_t = PrefillDtype::Bf16)]
     prefill_dtype: PrefillDtype,
 
@@ -114,8 +114,8 @@ impl Args {
 
 fn inference_options(args: &Args) -> Result<InferenceOptions> {
     ensure!(
-        args.prefill_dtype != PrefillDtype::Fp8 || args.wmma_prefill_enabled(),
-        "FP8 prefill requires matrix-core prefill; remove --no-wmma-prefill"
+        args.prefill_dtype == PrefillDtype::Bf16 || args.wmma_prefill_enabled(),
+        "FP8 and NVFP4 require matrix-core prefill; remove --no-wmma-prefill"
     );
     Ok(InferenceOptions::default()
         .with_kernels(args.kernels)
@@ -607,7 +607,11 @@ mod cli_tests {
             inference_options(&default).unwrap().prefill_dtype,
             PrefillDtype::Bf16
         );
-        for (name, dtype) in [("bf16", PrefillDtype::Bf16), ("fp8", PrefillDtype::Fp8)] {
+        for (name, dtype) in [
+            ("bf16", PrefillDtype::Bf16),
+            ("fp8", PrefillDtype::Fp8),
+            ("nvfp4", PrefillDtype::Nvfp4),
+        ] {
             let args =
                 Args::try_parse_from(["app", "--prompt", "hi", "--prefill-dtype", name]).unwrap();
             assert_eq!(inference_options(&args).unwrap().prefill_dtype, dtype);

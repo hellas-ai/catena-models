@@ -9,12 +9,13 @@ pub enum KernelKind {
     #[default]
     Fused,
 }
-/// Arithmetic for dense Qwen3/3.5 prefill projections and attention.
+/// Qwen prefill arithmetic and the weight representation used by NVFP4 experts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
 pub enum PrefillDtype {
     #[default]
     Bf16,
     Fp8,
+    Nvfp4,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InferenceOptions {

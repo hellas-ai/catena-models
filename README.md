@@ -17,6 +17,8 @@ Qwen3/3.5 dynamic FP8 safetensors use BF16 by default. On CUDA SM89+ GPUs,
 for prefill projections and attention. Decode keeps its BF16 weights.
 Qwen3.5/3.6 MoE also supports FP8 prefill for routed and shared experts; BF16
 MoE checkpoints are quantized to E4M3 at load time when FP8 is selected.
+Compressed-tensors checkpoints with NVFP4 group scales and per-channel FP8
+weights are converted at load time for BF16 inference.
 
 ## GPU selection
 
@@ -42,8 +44,19 @@ cargo run -r -- --model unsloth/Qwen3-0.6B-FP8 --prompt 'Gravity is'
 cargo run -r -- --model unsloth/Qwen3.6-35B-A3B-GGUF:BF16 --prompt 'Gravity is'
 cargo run -r -- --model Qwen/Qwen3.6-35B-A3B --prompt 'Gravity is'
 cargo run -r -- --model Qwen/Qwen3.6-35B-A3B-FP8 --prompt 'Gravity is'
+cargo run -r -- --model unsloth/Qwen3.6-35B-A3B-NVFP4-Fast --prompt 'Gravity is'
 cargo run -r -- --model unsloth/Qwen3.5-0.8B-GGUF:BF16 \
   --image photo.jpg --prompt 'Describe this image.'
+```
+
+On NVIDIA SM120 with CUDA 12.8 or later, select NVFP4 for routed and shared
+expert projections in both prefill and decode. The loader keeps expert weights
+packed, and the kernels quantize their inputs to NVFP4 on the GPU. Attention
+and other nonexpert projections use BF16.
+
+```bash
+CATENA_GPU_DIALECT=cuda cargo run -r -- \
+  --model unsloth/Qwen3.6-35B-A3B-NVFP4-Fast --prefill-dtype nvfp4 --prompt 'Gravity is'
 ```
 
 Use `--serve` to keep a Qwen model loaded and expose text Chat Completions and

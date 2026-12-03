@@ -42,6 +42,17 @@ pub(crate) fn fp8_projection_indices(moe: bool, linear: bool) -> &'static [usize
 }
 
 pub(crate) fn validate(config: &ModelConfig, options: InferenceOptions) -> Result<()> {
+    if options.prefill_dtype == crate::catena::PrefillDtype::Nvfp4 {
+        ensure!(
+            config.architecture == ModelArchitecture::Qwen35Moe
+                && options.wmma_prefill
+                && config.hidden_size.is_multiple_of(64)
+                && config.intermediate_size.is_multiple_of(64)
+                && config.shared_expert_intermediate_size == Some(config.intermediate_size)
+                && config.linear_state_size == Some(128),
+            "NVFP4 requires Qwen3.5 MoE, matrix-core prefill, 128-wide linear key heads, and equal expert widths divisible by 64"
+        );
+    }
     if options.prefill_dtype == crate::catena::PrefillDtype::Fp8 {
         ensure!(
             matches!(
