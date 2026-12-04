@@ -1,10 +1,13 @@
 //! Waveform transforms at the boundaries of the Hex model.
 use anyhow::{Result, ensure};
-use rustfft::{FftPlanner, num_complex::Complex32};
+use rustfft::{Fft, FftPlanner, num_complex::Complex32};
+use std::{
+    path::Path,
+    sync::{Arc, OnceLock},
+};
 
 pub const INPUT_RATE: u32 = 16_000;
 pub const OUTPUT_RATE: u32 = 24_000;
-pub const MAX_SAMPLES: usize = 30 * INPUT_RATE as usize;
 pub const MELS: usize = 128;
 pub const SPECTRUM: usize = 1282;
 pub const SAMPLES_PER_CODE: usize = 1920;
@@ -13,51 +16,80 @@ fn hann(i: usize, n: usize) -> f32 {
     0.5 - 0.5 * (std::f64::consts::TAU * i as f64 / n as f64).cos() as f32
 }
 
+const MEL_FFT: usize = 400;
+const MEL_HOP: usize = 160;
+
+struct MelFrontend {
+    fft: Arc<dyn Fft<f32>>,
+    window: Vec<f32>,
+    filters: Vec<Vec<f32>>,
+}
+
+impl MelFrontend {
+    fn new() -> Self {
+        let edges: Vec<_> = (0..MELS + 2)
+            .map(|i| {
+                let max_mel = 15.0 + 8.0_f64.ln() / (6.4_f64.ln() / 27.0);
+                let mel = max_mel * i as f64 / (MELS + 1) as f64;
+                if mel < 15.0 {
+                    mel * (200.0 / 3.0)
+                } else {
+                    1000.0 * ((6.4_f64.ln() / 27.0) * (mel - 15.0)).exp()
+                }
+            })
+            .collect();
+        let filters: Vec<_> = edges
+            .windows(3)
+            .map(|w| {
+                (0..=MEL_FFT / 2)
+                    .map(|bin| {
+                        let hz = bin as f64 * 40.0;
+                        let peak = ((hz - w[0]) / (w[1] - w[0]))
+                            .min((w[2] - hz) / (w[2] - w[1]))
+                            .max(0.0);
+                        (peak * 2.0 / (w[2] - w[0])) as f32
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let fft = FftPlanner::new().plan_fft_forward(MEL_FFT);
+        Self {
+            fft,
+            window: (0..MEL_FFT).map(|i| hann(i, MEL_FFT)).collect(),
+            filters,
+        }
+    }
+}
+
+/// Load a 16 kHz WAV file and downmix stereo input to mono.
+pub fn read_wav(path: &Path) -> Result<Vec<f32>> {
+    crate::wav::read_mono_16khz(path, None)
+}
+
+pub(super) fn mel_frame_count(samples: usize) -> usize {
+    1 + samples.saturating_sub(MEL_FFT).div_ceil(MEL_HOP)
+}
+
 pub fn log_mel(samples: &[f32]) -> Result<Vec<f32>> {
     ensure!(
-        !samples.is_empty()
-            && samples.len() <= MAX_SAMPLES
-            && samples.iter().all(|v| v.is_finite()),
-        "expected up to 30 seconds of finite mono 16 kHz audio"
+        !samples.is_empty() && samples.iter().all(|v| v.is_finite()),
+        "expected nonempty finite mono 16 kHz audio"
     );
-    const FFT: usize = 400;
-    const HOP: usize = 160;
-    let frames = 1 + samples.len().saturating_sub(FFT).div_ceil(HOP);
-    let edges: Vec<_> = (0..MELS + 2)
-        .map(|i| {
-            let max_mel = 15.0 + 8.0_f64.ln() / (6.4_f64.ln() / 27.0);
-            let mel = max_mel * i as f64 / (MELS + 1) as f64;
-            if mel < 15.0 {
-                mel * (200.0 / 3.0)
-            } else {
-                1000.0 * ((6.4_f64.ln() / 27.0) * (mel - 15.0)).exp()
-            }
-        })
-        .collect();
-    let filters: Vec<_> = edges
-        .windows(3)
-        .map(|w| {
-            (0..=FFT / 2)
-                .map(|bin| {
-                    let hz = bin as f64 * 40.0;
-                    let peak = ((hz - w[0]) / (w[1] - w[0]))
-                        .min((w[2] - hz) / (w[2] - w[1]))
-                        .max(0.0);
-                    (peak * 2.0 / (w[2] - w[0])) as f32
-                })
-                .collect::<Vec<_>>()
-        })
-        .collect();
-    let fft = FftPlanner::new().plan_fft_forward(FFT);
+    static FRONTEND: OnceLock<MelFrontend> = OnceLock::new();
+    let MelFrontend {
+        fft,
+        window,
+        filters,
+    } = FRONTEND.get_or_init(MelFrontend::new);
+    let frames = mel_frame_count(samples.len());
     let mut scratch = vec![Complex32::default(); fft.get_inplace_scratch_len()];
-    let window: Vec<_> = (0..FFT).map(|i| hann(i, FFT)).collect();
-    let mut buf = vec![Complex32::default(); FFT];
-    let mut power = [0.0; FFT / 2 + 1];
+    let mut buf = vec![Complex32::default(); MEL_FFT];
+    let mut power = [0.0; MEL_FFT / 2 + 1];
     let mut result = Vec::with_capacity(frames * MELS);
     for frame in 0..frames {
         for (i, (&w, bin)) in window.iter().zip(&mut buf).enumerate() {
             *bin = Complex32::new(
-                samples.get(frame * HOP + i).copied().unwrap_or(0.0) * w,
+                samples.get(frame * MEL_HOP + i).copied().unwrap_or(0.0) * w,
                 0.0,
             );
         }
@@ -65,7 +97,7 @@ pub fn log_mel(samples: &[f32]) -> Result<Vec<f32>> {
         for (p, bin) in power.iter_mut().zip(&buf) {
             *p = bin.norm_sqr();
         }
-        for filter in &filters {
+        for filter in filters {
             let energy: f32 = power.iter().zip(filter).map(|(p, w)| p * w).sum();
             result.push((energy.log10().max(-12.0) + 4.0) / 4.0);
         }

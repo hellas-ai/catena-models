@@ -469,7 +469,7 @@ saved short fixed-seed baseline.
 `CodegenKind::Default` backend and `core_sources()` standard library helpers;
 applications have no backend choice.
 
-## LFM3-Audio voice chat
+## LFM3-Audio voice chat, synthesis, and transcription
 
 Use the BF16 example on Linux with PipeWire, a microphone, and speakers.
 
@@ -483,13 +483,40 @@ Press Enter to start and stop recording. The example prints the
 assistant's text and plays the complete speech reply before accepting another
 turn. Use `/reset` to clear the conversation or `/quit` to exit. Install the
 PipeWire command-line tools `pw-record` and `pw-play` for interactive mode.
-The example supports English and records at most 30 seconds per turn.
+Voice chat supports English and records at most 30 seconds per turn.
 
 For a headless run, pass a 16 kHz WAV file. Repeat `--input-wav` to send
 multiple turns through one session. `--output-wav` saves the last reply at
-24 kHz. Set `CATENA_GPU_DIALECT=cuda` to select CUDA.
+24 kHz. WAV input length is governed by the model's 8,192-position context
+and the space reserved for the reply. Set `CATENA_GPU_DIALECT=cuda` to select CUDA.
 
 ```bash
 cargo run --release --example lfm3-audio -- \
   --input-wav question.wav --output-wav reply.wav --seed 42
+```
+
+Pass `--timings` in chat mode to report reused context positions, newly
+prefilled rows, and time spent in the audio encoder, backbone, generation,
+and speech decoder. Timed runs synchronize at the inference stage boundaries.
+HIP uses online BF16 WMMA attention for audio encoding and full backbone
+attention when prefill has at least 125 rows. Four-slot generation batches
+limit work after the reply ends.
+
+Use `--tts` to synthesize text directly to a mono 24 kHz WAV file. The
+defaults are American English and a female voice. Use `--language` with a
+language or locale supported by the checkpoint and `--voice male` to change
+the voice.
+
+```bash
+cargo run --release --example lfm3-audio -- \
+  --tts "The quick brown fox jumps over the lazy dog." --output-wav speech.wav
+```
+
+Use `--asr` to print the transcription of a 16 kHz WAV file.
+The checkpoint detects the language by default. Pass `--language English`
+or another supported language to specify it. Repeated inputs are transcribed
+independently.
+
+```bash
+cargo run --release --example lfm3-audio -- --asr --input-wav recording.wav
 ```

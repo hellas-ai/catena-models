@@ -16,5 +16,6 @@ pub mod systemone;
 pub mod tokenizer;
 pub mod tts;
 pub mod vision;
+mod wav;
 pub mod weights;
 pub mod whisper;

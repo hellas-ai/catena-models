@@ -7,6 +7,7 @@ mod checkpoint_tests;
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -244,6 +245,31 @@ struct Prompt {
     suffix: Vec<u64>,
 }
 
+fn render_prompt(tokenizer: &QwenTokenizer, messages: &[Json]) -> Result<String> {
+    let mut env = minijinja::Environment::new();
+    env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
+    let source = tokenizer
+        .chat_template()
+        .context("missing LFM3-Audio chat template")?;
+    let source = source
+        .replace("{%- generation -%}", "")
+        .replace("{%- endgeneration -%}", "");
+    env.add_template("voice", &source)?;
+    let template = env.get_template("voice")?;
+    Ok(template.render(minijinja::context! {
+        messages, tools => Vec::<Json>::new(), add_generation_prompt => true,
+        bos_token => tokenizer.bos_token(), eos_token => tokenizer.eos_token(),
+    })?)
+}
+
+#[repr(u64)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Task {
+    Chat = 0,
+    Asr = 1,
+    Tts = 2,
+}
+
 impl Prompt {
     fn new(tokenizer: &QwenTokenizer) -> Result<Self> {
         for (token, expected) in [
@@ -259,27 +285,11 @@ impl Prompt {
                 "unexpected token ID for {token}"
             );
         }
-        let mut env = minijinja::Environment::new();
-        env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
-        let source = tokenizer
-            .chat_template()
-            .context("missing LFM3-Audio chat template")?;
-        let source = source
-            .replace("{%- generation -%}", "")
-            .replace("{%- endgeneration -%}", "");
-        env.add_template("voice", &source)?;
-        let template = env.get_template("voice")?;
-        let render = |messages: &[Json]| -> Result<String> {
-            Ok(template.render(minijinja::context! {
-                messages, tools => Vec::<Json>::new(), add_generation_prompt => true,
-                bos_token => tokenizer.bos_token(), eos_token => tokenizer.eos_token(),
-            })?)
-        };
         let system = json!({"role":"system","content":"Respond with interleaved text and audio."});
         let user = json!({"role":"user","content":[{"type":"audio"}]});
-        let first = render(&[system.clone(), user.clone()])?;
+        let first = render_prompt(tokenizer, &[system.clone(), user.clone()])?;
         let old_reply = json!({"role":"assistant","content":"VOICE_CONTINUATION_BOUNDARY"});
-        let next = render(&[system, user.clone(), old_reply, user])?;
+        let next = render_prompt(tokenizer, &[system, user.clone(), old_reply, user])?;
         let (_, next) = next
             .split_once("VOICE_CONTINUATION_BOUNDARY<|im_end|>")
             .context("chat template did not close the assistant turn")?;
@@ -363,10 +373,11 @@ impl Assets {
         })
     }
 
-    fn source(&self) -> Result<String> {
+    fn source(&self, dialect: GpuDialect) -> Result<String> {
         let mut source = crate::lfm3::audio_backbone(
             &self.config,
             InferenceOptions::default().with_wmma_prefill(true),
+            dialect == GpuDialect::Hip,
         )?;
         append_hex(
             &mut source,
@@ -386,7 +397,24 @@ impl Assets {
             &mut source,
             &catena::definitions(include_str!("../catena/tts_model.hex"), &["tts.xor"]),
         );
-        append_hex(&mut source, include_str!("../catena/lfm3_audio.hex"));
+        append_hex(
+            &mut source,
+            include_str!("../catena/lfm3_audio_online_attention.hex"),
+        );
+        let min_rows = if dialect == GpuDialect::Hip {
+            125
+        } else {
+            u64::MAX
+        };
+        let mut graph = include_str!("../catena/lfm3_audio.hex")
+            .replace("{{ENCODER_WMMA_MIN_ROWS}}", &format!("{min_rows:016X}"));
+        if dialect == GpuDialect::Hip {
+            append_hex(&mut source, include_str!("../catena/lfm3_audio_vocab.hex"));
+            graph = graph
+                .replace("{[.hidden] [.lm-head]", "{[.progress] [.hidden] [.lm-head]")
+                .replace("} lfm3.project.fast ", "} stdlib.lfm3-audio.vocab ");
+        }
+        append_hex(&mut source, &graph);
         Ok(source)
     }
 }
@@ -403,7 +431,7 @@ impl Checkpoint {
     }
 
     pub fn compile(&self, dialect: GpuDialect) -> Result<catena_lang::runtime::RuntimeModule> {
-        let source = self.0.source()?;
+        let source = self.0.source(dialect)?;
         catena::compile_sources(catena::runtime_sources(&source), dialect)
     }
 
@@ -448,6 +476,12 @@ impl Checkpoint {
                 })
                 .collect::<Vec<_>>(),
         )?;
+        let embeddings = main.gpu_ref(&backbone[0].0)?;
+        let chat_embeddings = PromptEmbeddings {
+            first_prefix: embed_tokens(&runtime, &artifact, embeddings, &prompt.first_prefix)?,
+            later_prefix: embed_tokens(&runtime, &artifact, embeddings, &prompt.later_prefix)?,
+            suffix: embed_tokens(&runtime, &artifact, embeddings, &prompt.suffix)?,
+        };
         Ok(VoiceModel {
             runtime,
             artifact,
@@ -456,11 +490,50 @@ impl Checkpoint {
             backbone,
             bindings,
             rope,
+            chat_embeddings,
             tokenizer,
             prompt,
             window,
         })
     }
+}
+
+fn one_buffer(output: Vec<Value<'static>>) -> Result<MemOwn> {
+    match <[Value; 1]>::try_from(output) {
+        Ok([Value::MemOwn(buffer)]) => Ok(buffer),
+        _ => bail!("invalid LFM3-Audio buffer output"),
+    }
+}
+
+fn embed_tokens(
+    runtime: &Runtime,
+    artifact: &Artifact,
+    table: MemRef<'_>,
+    tokens: &[u64],
+) -> Result<MemOwn> {
+    let ids = runtime.mem_u64(tokens)?;
+    one_buffer(artifact.exec_values(
+        "lfm3-audio.prompt-text",
+        vec![ids.as_ref().into(), table.into()],
+    )?)
+}
+
+struct PromptEmbeddings {
+    first_prefix: MemOwn,
+    later_prefix: MemOwn,
+    suffix: MemOwn,
+}
+
+#[derive(Default)]
+pub struct ReplyTimings {
+    pub reused_positions: u64,
+    pub prefill_rows: u64,
+    pub log_mel: Duration,
+    pub audio_encoder: Duration,
+    pub backbone_prefill: Duration,
+    pub generation: Duration,
+    pub speech_decode: Duration,
+    pub total: Duration,
 }
 
 pub struct VoiceModel {
@@ -471,6 +544,7 @@ pub struct VoiceModel {
     backbone: Vec<Binding>,
     bindings: Bindings,
     rope: MemOwn,
+    chat_embeddings: PromptEmbeddings,
     tokenizer: QwenTokenizer,
     prompt: Prompt,
     window: Vec<f32>,
@@ -486,6 +560,8 @@ pub struct VoiceSession<'a> {
     state: Option<(MemOwn, MemOwn)>,
     position: u64,
     seed: u64,
+    budget: u64,
+    slots_per_call: u64,
 }
 
 impl VoiceModel {
@@ -495,7 +571,64 @@ impl VoiceModel {
             state: None,
             position: 0,
             seed,
+            budget: REPLY_BUDGET,
+            slots_per_call: 4,
         }
+    }
+
+    pub fn transcribe(&self, waveform: &[f32], language: Option<&str>) -> Result<String> {
+        let instruction = match language {
+            Some(language) if !language.eq_ignore_ascii_case("auto") => {
+                format!("Perform ASR in {language}.")
+            }
+            _ => "Perform ASR.".to_owned(),
+        };
+        let prompt = render_prompt(
+            &self.tokenizer,
+            &[
+                json!({"role":"system","content":instruction}),
+                json!({"role":"user","content":[{"type":"audio"}]}),
+            ],
+        )?;
+        let (prefix, suffix) = prompt
+            .split_once("<|audio|>")
+            .context("missing ASR audio placeholder")?;
+        let prefix = self.tokenizer.encode_without_special_tokens(prefix)?;
+        let suffix = self.tokenizer.encode_without_special_tokens(suffix)?;
+        let reply = self
+            .session(0)
+            .generate(&prefix, &suffix, Some(waveform), Task::Asr, None)?;
+        Ok(reply.text)
+    }
+
+    pub fn synthesize(
+        &self,
+        text: &str,
+        language: &str,
+        voice: &str,
+        seed: u64,
+    ) -> Result<Vec<f32>> {
+        ensure!(!text.trim().is_empty(), "expected text to synthesize");
+        ensure!(
+            matches!(voice, "female" | "male"),
+            "expected a female or male voice"
+        );
+        let instruction = format!("Perform TTS in {language} using a {voice} voice.");
+        let prompt = render_prompt(
+            &self.tokenizer,
+            &[
+                json!({"role":"system","content":instruction}),
+                json!({"role":"user","content":text}),
+            ],
+        )?;
+        let prompt = self
+            .tokenizer
+            .encode_without_special_tokens(&format!("{prompt}<|audio_start|>"))?;
+        let reply = self
+            .session(seed)
+            .generate(&prompt, &[], None, Task::Tts, None)?;
+        ensure!(!reply.samples.is_empty(), "TTS returned no speech");
+        Ok(reply.samples)
     }
 
     fn main_ref(&self, binding: &Binding) -> Result<MemRef<'_>> {
@@ -514,34 +647,104 @@ impl VoiceSession<'_> {
     }
 
     pub fn reply(&mut self, waveform: &[f32]) -> Result<VoiceReply> {
-        let model = self.model;
-        let mel = audio::log_mel(waveform)?;
-        let frames = (mel.len() / audio::MELS) as u64;
+        self.chat(waveform, None)
+    }
+
+    pub fn reply_timed(&mut self, waveform: &[f32]) -> Result<(VoiceReply, ReplyTimings)> {
+        let start = Instant::now();
+        let mut timings = ReplyTimings::default();
+        let reply = self.chat(waveform, Some(&mut timings))?;
+        timings.total = start.elapsed();
+        Ok((reply, timings))
+    }
+
+    fn chat(&mut self, waveform: &[f32], timings: Option<&mut ReplyTimings>) -> Result<VoiceReply> {
+        let prompt = &self.model.prompt;
         let prefix = if self.position == 0 {
-            &model.prompt.first_prefix
+            &prompt.first_prefix
         } else {
-            &model.prompt.later_prefix
+            &prompt.later_prefix
         };
-        let prompt_len =
-            prefix.len() as u64 + frames.div_ceil(8) + model.prompt.suffix.len() as u64;
+        self.generate(prefix, &prompt.suffix, Some(waveform), Task::Chat, timings)
+    }
+
+    fn generate(
+        &mut self,
+        prefix: &[u64],
+        suffix: &[u64],
+        waveform: Option<&[f32]>,
+        task: Task,
+        mut timings: Option<&mut ReplyTimings>,
+    ) -> Result<VoiceReply> {
+        let model = self.model;
+        let frames = waveform.map_or(0, |wave| audio::mel_frame_count(wave.len()) as u64);
+        let prompt_len = prefix.len() as u64 + frames.div_ceil(8) + suffix.len() as u64;
         ensure!(
-            self.position + prompt_len + REPLY_BUDGET + 1 <= CAPACITY,
-            "conversation context is full, use /reset to start a new conversation"
+            self.position + prompt_len + self.budget + 1 <= CAPACITY,
+            "prompt and reply budget exceed the context limit"
         );
-        let prefix = model.runtime.mem_u64(prefix)?;
-        let suffix = model.runtime.mem_u64(&model.prompt.suffix)?;
-        let mel = model.runtime.mem_f32(&mel)?;
+        let mel_started = Instant::now();
+        let mel = waveform.map(audio::log_mel).transpose()?;
+        if let Some(timings) = timings.as_mut() {
+            timings.log_mel = mel_started.elapsed();
+        }
+        // A tiny result read on the default stream measures completed GPU work
+        // at the stage boundary. Normal inference does not read this buffer.
+        let timing_probe = timings
+            .as_ref()
+            .map(|_| model.runtime.mem_u64(&[0]))
+            .transpose()?;
+        let sync = || -> Result<()> {
+            if let Some(probe) = &timing_probe {
+                probe.try_to_u64_vec()?;
+            }
+            Ok(())
+        };
+
         let backbone = model
             .backbone
             .iter()
             .map(|b| model.main_ref(b))
             .collect::<Result<Vec<_>>>()?;
-        let encoder = model
-            .bindings
-            .encode
-            .iter()
-            .map(|b| model.main_ref(b))
-            .collect::<Result<Vec<_>>>()?;
+        let embeddings = backbone[0];
+        let prompt = if let Some(mel) = &mel {
+            let mel = model.runtime.mem_f32(mel)?;
+            let mut args = vec![mel.into(), frames.into()];
+            for binding in &model.bindings.encode {
+                args.push(model.main_ref(binding)?.into());
+            }
+            let start = Instant::now();
+            let audio = one_buffer(
+                model
+                    .artifact
+                    .exec_values("lfm3-audio.encode-input", args)?,
+            )
+            .context("encoding LFM3-Audio input")?;
+            sync()?;
+            if let Some(timings) = timings.as_mut() {
+                timings.audio_encoder = start.elapsed();
+            }
+            let (front, end);
+            let (prefix, suffix) = if task == Task::Chat {
+                let cached = &model.chat_embeddings;
+                let prefix = if self.position == 0 {
+                    &cached.first_prefix
+                } else {
+                    &cached.later_prefix
+                };
+                (prefix.as_ref(), cached.suffix.as_ref())
+            } else {
+                front = embed_tokens(&model.runtime, &model.artifact, embeddings, prefix)?;
+                end = embed_tokens(&model.runtime, &model.artifact, embeddings, suffix)?;
+                (front.as_ref(), end.as_ref())
+            };
+            one_buffer(model.artifact.exec_values(
+                "lfm3-audio.prompt-audio",
+                vec![prefix.into(), audio.into(), suffix.into()],
+            )?)?
+        } else {
+            embed_tokens(&model.runtime, &model.artifact, embeddings, prefix)?
+        };
         let generation = model
             .bindings
             .depth
@@ -549,6 +752,7 @@ impl VoiceSession<'_> {
             .chain(&model.bindings.turn)
             .map(|b| model.main_ref(b))
             .collect::<Result<Vec<_>>>()?;
+        let prefill_started = Instant::now();
         let (cache, history) = match self.state.take() {
             Some(state) => state,
             None => {
@@ -567,17 +771,15 @@ impl VoiceSession<'_> {
         // Any GPU failure after moving the state invalidates the session.
         let start = std::mem::take(&mut self.position);
         let mut args = vec![
-            prefix.as_ref().into(),
-            suffix.as_ref().into(),
-            mel.into(),
-            frames.into(),
+            prompt.into(),
             cache.into(),
             history.into(),
             start.into(),
             CAPACITY.into(),
-            REPLY_BUDGET.into(),
+            self.budget.into(),
+            (task as u64).into(),
         ];
-        args.extend(backbone.iter().chain(&encoder).copied().map(Value::from));
+        args.extend(backbone.iter().copied().map(Value::from));
         let mut state = model
             .artifact
             .exec_values("lfm3-audio.prepare", args)
@@ -590,17 +792,24 @@ impl VoiceSession<'_> {
             "invalid LFM3-Audio prefill length"
         );
 
+        sync()?;
+        if let Some(timings) = timings.as_mut() {
+            timings.reused_positions = start;
+            timings.prefill_rows = prompt_len;
+            timings.backbone_prefill = prefill_started.elapsed();
+        }
+        let generation_started = Instant::now();
+
         // Submit bounded batches, as in Qwen3-TTS. Hex updates the schedule,
         // output lengths, and cache position in the device-owned descriptor.
-        const SLOTS_PER_CALL: u64 = 12;
         let mut offset = 0;
         let (texts, frames, position) = loop {
-            let steps = SLOTS_PER_CALL.min(REPLY_BUDGET + 1 - offset);
+            let steps = self.slots_per_call.min(self.budget + 1 - offset);
             let mut args = vec![
                 reply_start.into(),
                 offset.into(),
                 steps.into(),
-                REPLY_BUDGET.into(),
+                self.budget.into(),
                 CAPACITY.into(),
                 self.seed.into(),
             ];
@@ -619,8 +828,8 @@ impl VoiceSession<'_> {
             };
             offset += steps;
             ensure!(
-                *texts <= REPLY_BUDGET
-                    && *frames <= REPLY_BUDGET - *texts
+                *texts <= self.budget
+                    && *frames <= self.budget - *texts
                     && *position > reply_start
                     && *position <= reply_start + offset
                     && *done <= 1,
@@ -630,7 +839,7 @@ impl VoiceSession<'_> {
                 break (*texts, *frames, *position);
             }
             ensure!(
-                offset <= REPLY_BUDGET && *position == reply_start + offset,
+                offset <= self.budget && *position == reply_start + offset,
                 "LFM3-Audio turn failed to close"
             );
         };
@@ -648,11 +857,23 @@ impl VoiceSession<'_> {
         else {
             bail!("invalid LFM3-Audio generation outputs");
         };
-        let text = text.try_to_u64_vec()?;
-        let tokens = text
-            .get(..texts as usize)
-            .context("invalid LFM3-Audio text buffer length")?;
-        let text = model.tokenizer.decode(tokens, true)?;
+        ensure!(
+            task != Task::Asr || frames == 0,
+            "ASR returned unexpected speech"
+        );
+        let text = if texts == 0 {
+            String::new()
+        } else {
+            let text = text.try_to_u64_vec()?;
+            let tokens = text
+                .get(..texts as usize)
+                .context("invalid LFM3-Audio text buffer length")?;
+            model.tokenizer.decode(tokens, true)?
+        };
+        if let Some(timings) = timings.as_mut() {
+            timings.generation = generation_started.elapsed();
+        }
+        let decode_started = Instant::now();
         let samples = if frames == 0 {
             Vec::new()
         } else {
@@ -674,6 +895,9 @@ impl VoiceSession<'_> {
             );
             pcm
         };
+        if let Some(timings) = timings {
+            timings.speech_decode = decode_started.elapsed();
+        }
         self.state = Some((cache, history));
         self.position = position;
         Ok(VoiceReply { text, samples })

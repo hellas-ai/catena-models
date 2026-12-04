@@ -121,14 +121,23 @@ fn float(x: f32) -> String {
 }
 
 pub(crate) fn source(cfg: &ModelConfig, options: InferenceOptions) -> Result<String> {
-    source_impl(cfg, options, false)
+    source_impl(cfg, options, false, false)
 }
 
-pub(crate) fn audio_backbone(cfg: &ModelConfig, options: InferenceOptions) -> Result<String> {
-    source_impl(cfg, options, true)
+pub(crate) fn audio_backbone(
+    cfg: &ModelConfig,
+    options: InferenceOptions,
+    online_prefill: bool,
+) -> Result<String> {
+    source_impl(cfg, options, true, online_prefill)
 }
 
-fn source_impl(cfg: &ModelConfig, options: InferenceOptions, embeddings: bool) -> Result<String> {
+fn source_impl(
+    cfg: &ModelConfig,
+    options: InferenceOptions,
+    embeddings: bool,
+    online_prefill: bool,
+) -> Result<String> {
     validate(cfg, options)?;
     let l = cfg.lfm3.as_ref().unwrap();
     let mut s = [
@@ -202,7 +211,7 @@ fn source_impl(cfg: &ModelConfig, options: InferenceOptions, embeddings: bool) -
     s.push_str(include_str!("catena/session_copy.hex"));
     s.push_str(include_str!("catena/fused_argmax.hex"));
     s.push_str(include_str!("catena/lfm3.hex"));
-    if !l.causal_attention && options.wmma_prefill {
+    if (!l.causal_attention || online_prefill) && options.wmma_prefill {
         s.push_str(include_str!("catena/lfm3_online_attention.hex"));
     }
     let attn = include_str!("catena/qwen35_wmma_attention.hex");
@@ -301,7 +310,7 @@ fn source_impl(cfg: &ModelConfig, options: InferenceOptions, embeddings: bool) -
     s.push_str(&fast);
     s.push_str(&wide);
     s.push_str(&wide64);
-    emit_attention_dispatch(&mut s, cfg, options.wmma_prefill);
+    emit_attention_dispatch(&mut s, cfg, options.wmma_prefill, online_prefill);
     emit_convolution(&mut s, cfg, options.wmma_prefill);
     emit_gate(&mut s, cfg, options.wmma_prefill);
     emit_qkvg(&mut s, cfg, options.wmma_prefill);
@@ -698,7 +707,7 @@ fn emit_projection(s: &mut String, wmma: bool) {
     }
 }
 
-fn emit_attention_dispatch(s: &mut String, cfg: &ModelConfig, wmma: bool) {
+fn emit_attention_dispatch(s: &mut String, cfg: &ModelConfig, wmma: bool, online_prefill: bool) {
     let decision = !cfg.lfm3.as_ref().unwrap().causal_attention && wmma;
     let args = [
         ("query", OWN),
@@ -779,7 +788,13 @@ fn emit_attention_dispatch(s: &mut String, cfg: &ModelConfig, wmma: bool) {
             );
             s.push_str("  [.result]\n ))\n");
         }
-        header(s, &format!("lfm3.attention.{kind}"), &args, OWN);
+        let use_online = online_prefill && wmma && kind == "full";
+        let current = if use_online {
+            "stdlib.lfm3.attention.full.current".to_owned()
+        } else {
+            format!("lfm3.attention.{kind}")
+        };
+        header(s, &current, &args, OWN);
         if wmma {
             s.push_str("  ([.query] stdlib.models.memory.own-count-bf16 [count.])\n");
             call(
@@ -811,7 +826,105 @@ fn emit_attention_dispatch(s: &mut String, cfg: &ModelConfig, wmma: bool) {
             );
             s.push_str("  [.result]\n ))\n");
         }
+        if use_online {
+            emit_causal_online_dispatch(s, cfg, &args, &values, &current);
+        }
     }
+}
+
+// Short suffixes still benefit from the existing causal kernel. Select the
+// online kernel only for the measured multirow regime at any cache offset.
+fn emit_causal_online_dispatch(
+    s: &mut String,
+    cfg: &ModelConfig,
+    args: &[(&str, &str)],
+    values: &[&str],
+    current: &str,
+) {
+    const PREFIX: &str = "stdlib.lfm3.attention.full";
+    for (branch, proof) in [
+        ("online", "((master.predicate prop.IsTrue) |-)"),
+        (
+            "ordinary",
+            "(({(master.predicate prop.IsTrue)} stdlib.prelude.prop.Not) |-)",
+        ),
+    ] {
+        let pair = format!("({{{U} ({{{proof} 1}} *)}} *)");
+        let mut inputs = args.to_vec();
+        inputs.push(("pair", &pair));
+        header(s, &format!("{PREFIX}.{branch}"), &inputs, OWN);
+        s.push_str(
+            "  ([.pair] *.elim [rows proofs.])
+  ([.proofs] *.elim [proof unit.])
+  ([.proof] unsafe.discard unit.elim)
+  ([.unit] unit.elim)
+",
+        );
+        if branch == "online" {
+            call(
+                s,
+                &["start", "rows"],
+                "stdlib.models.memory.u64.add",
+                "keys",
+            );
+            call(
+                s,
+                &[
+                    "query",
+                    "cache",
+                    "cache",
+                    "rows",
+                    "keys",
+                    &c(cfg.num_attention_heads),
+                    &c(cfg.num_key_value_heads),
+                    &float((cfg.head_dim as f32).sqrt().recip()),
+                    &c(1),
+                    &c(0),
+                    "gate",
+                    "start",
+                    "keybase",
+                    "valuebase",
+                ],
+                "stdlib.lfm3.online.text.d128.run",
+                "result",
+            );
+        } else {
+            call(s, values, current, "result");
+        }
+        s.push_str(
+            "  [.result]
+ ))
+",
+        );
+    }
+    header(s, "lfm3.attention.full", args, OWN);
+    call(
+        s,
+        &["query"],
+        "stdlib.models.memory.own-count-bf16",
+        "count",
+    );
+    call(
+        s,
+        &["count", &c(cfg.query_size())],
+        "stdlib.models.memory.u64.div",
+        "rows",
+    );
+    call(
+        s,
+        &[&c(125), "rows"],
+        "stdlib.models.memory.u64.less_equal",
+        "tiled",
+    );
+    s.push_str("  ({[.tiled] (unit.intro meta.master.predicate)} smolcat.value.named_at :.forget [condition.])
+");
+    call(s, values, &format!("partial.{PREFIX}.online.6"), "yes");
+    call(s, values, &format!("partial.{PREFIX}.ordinary.6"), "no");
+    s.push_str(
+        "  ({[.condition] [.rows] [.yes] [.no] unit.intro} core.if)
+ ))
+",
+    );
 }
 
 fn emit_convolution(s: &mut String, cfg: &ModelConfig, fast: bool) {
