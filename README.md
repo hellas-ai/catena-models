@@ -468,3 +468,28 @@ saved short fixed-seed baseline.
 `src/catena.rs` contains the sole compiler adapter. It uses the compiler's
 `CodegenKind::Default` backend and `core_sources()` standard library helpers;
 applications have no backend choice.
+
+## LFM3-Audio voice chat
+
+Use the BF16 example on Linux with PipeWire, a microphone, and speakers.
+
+```bash
+cargo run --release --example lfm3-audio
+```
+
+This loads `LiquidAI/LFM3-Audio-2B` and its bundled LiquidCodec through Hugging
+Face. The first run downloads the checkpoint and compiles the GPU graph.
+Press Enter to start and stop recording. The example prints the
+assistant's text and plays the complete speech reply before accepting another
+turn. Use `/reset` to clear the conversation or `/quit` to exit. Install the
+PipeWire command-line tools `pw-record` and `pw-play` for interactive mode.
+The example supports English and records at most 30 seconds per turn.
+
+For a headless run, pass a 16 kHz WAV file. Repeat `--input-wav` to send
+multiple turns through one session. `--output-wav` saves the last reply at
+24 kHz. Set `CATENA_GPU_DIALECT=cuda` to select CUDA.
+
+```bash
+cargo run --release --example lfm3-audio -- \
+  --input-wav question.wav --output-wav reply.wav --seed 42
+```

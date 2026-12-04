@@ -1,0 +1,681 @@
+//! BF16 LFM3-Audio-2B inference with a Hex-owned mixed-generation loop.
+pub mod audio;
+
+#[cfg(test)]
+mod checkpoint_tests;
+
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use catena_lang::{
+    codegen::GpuDialect,
+    runtime::{Artifact, MemOwn, MemRef, Runtime, Value},
+};
+use serde::Deserialize;
+use serde_json::{Value as Json, json};
+
+use crate::{
+    catena::{self, InferenceOptions},
+    hfhub::{read_json, resolve_model_files},
+    qwen::fused::append_hex,
+    spec::{Lfm3Config, ModelArchitecture, ModelConfig, WeightDtype, weight_specs},
+    tokenizer::QwenTokenizer,
+    weights::Weights,
+};
+
+pub const REPO: &str = "LiquidAI/LFM3-Audio-2B";
+pub const CAPACITY: u64 = 8192;
+pub const REPLY_BUDGET: u64 = 1024;
+const FILES: &[&str] = &[
+    "config.json",
+    "generation_config.json",
+    "model.safetensors",
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "chat_template.jinja",
+    "audio_tokenizer/config.json",
+    "audio_tokenizer/model.safetensors",
+];
+
+#[derive(Deserialize)]
+struct Binding(String, Vec<usize>, bool);
+
+#[derive(Deserialize)]
+struct Bindings {
+    encode: Vec<Binding>,
+    depth: Vec<Binding>,
+    turn: Vec<Binding>,
+    decode: Vec<Binding>,
+}
+
+struct Assets {
+    root: PathBuf,
+    config: ModelConfig,
+    backbone: Vec<Binding>,
+    bindings: Bindings,
+    main: Weights,
+    codec: Weights,
+    tokenizer: QwenTokenizer,
+    prompt: Prompt,
+    window: Vec<f32>,
+}
+
+fn require_fields(actual: &Json, expected: &Json, path: &str) -> Result<()> {
+    if let Some(fields) = expected.as_object() {
+        for (key, value) in fields {
+            require_fields(&actual[key], value, &format!("{path}.{key}"))?;
+        }
+    } else {
+        ensure!(
+            actual == expected,
+            "{path}: expected {expected}, found {actual}"
+        );
+    }
+    Ok(())
+}
+
+fn config(root: &Path) -> Result<ModelConfig> {
+    let model: Json = read_json(root.join("config.json"))?;
+    let layers = [
+        "conv",
+        "conv",
+        "full_attention",
+        "conv",
+        "sliding_attention",
+        "conv",
+        "full_attention",
+        "conv",
+        "sliding_attention",
+        "conv",
+        "full_attention",
+        "conv",
+        "sliding_attention",
+        "conv",
+        "full_attention",
+        "conv",
+        "sliding_attention",
+        "conv",
+        "full_attention",
+        "conv",
+        "sliding_attention",
+        "conv",
+        "full_attention",
+        "conv",
+    ];
+    require_fields(
+        &model,
+        &json!({
+            "model_type":"lfm3_audio", "format_version":1,
+            "codebooks":12, "audio_vocab_size":2017, "maskgit_steps":3,
+            "interleaved_n_text":6, "interleaved_n_audio":12,
+            "lfm":{
+                "model_type":"lfm3","vocab_size":128000,"hidden_size":2048,
+                "intermediate_size":7680,"num_hidden_layers":24,
+                "num_attention_heads":16,"num_key_value_heads":4,"head_dim":128,
+                "norm_eps":1e-5,"use_sandwich_norm":true,"tie_word_embeddings":true,
+                "conv_L_cache":7,"conv_bias":false,"sliding_window":256,"layer_types":layers,
+                "rope_parameters":{
+                    "full_attention":{"rope_theta":1000000.0,"rope_type":"default","partial_rotary_factor":0.5},
+                    "sliding_attention":{"rope_theta":10000,"rope_type":"default"}
+                },
+            },
+            "encoder":{"dim_in":128,"dim_conv":256,"dim_out":768,"sliding_window":32,
+                "lfm":{"num_hidden_layers":17,"num_attention_heads":8,"num_key_value_heads":4,
+                    "conv_L_cache":3,"norm_eps":1e-5, "rope_parameters":{"rope_theta":1000000.0}}
+            },
+            "depthformer":{"hidden_size":1024,"intermediate_size":2816,"num_hidden_layers":3,
+                "num_attention_heads":32,"num_key_value_heads":8,"head_dim":32,
+                "is_causal":false,"use_sandwich_norm":false,"norm_eps":1e-5,
+                "rope_parameters":{"full_attention":{"rope_theta":1000000.0,"partial_rotary_factor":1.0}}},
+            "preprocessor":{"sample_rate":16000,"n_mels":128,"n_fft":400,"hop_length":160,
+                "win_length":400,"window":"hann","window_periodic":true,"center":false,
+                "power":2.0,"mel_scale":"slaney","mel_norm":"slaney","log_base":10,"logmel_floor":-12.0,
+                "normalization":{"offset":4.0,"divisor":4.0},
+                "padding":{"side":"right","minimum_samples":400,"length_alignment_offset":400,"length_alignment_multiple":160}}
+        }),
+        "config",
+    )?;
+    let codec = read_json(root.join("audio_tokenizer/config.json"))?;
+    require_fields(
+        &codec,
+        &json!({
+            "model_type":"liquid_codec","n_q":12,"fsq_levels":[8,7,6,6],"quantizer_dim":256,
+            "encoder_dim":512,"decoder_window":30,"sampling_rate":24000,"frame_samples":1920,
+            "stft_n_fft":1280,"stft_win_length":1280,"stft_hop_length":320,"stft_frame_stack":6
+        }),
+        "codec",
+    )?;
+    let generation = read_json(root.join("generation_config.json"))?;
+    require_fields(
+        &generation,
+        &json!({
+            "eos_token_id":[124900,125014],"do_sample":false,
+            "audio_temperature":1.0,"audio_top_k":128,"audio_repetition_penalty":1.1,
+            "audio_repetition_window":4096
+        }),
+        "generation",
+    )?;
+
+    let mut cfg = ModelConfig::qwen3_0_6b();
+    cfg.architecture = ModelArchitecture::Lfm3;
+    cfg.model_name = Some(REPO.into());
+    cfg.lfm3 = Some(Lfm3Config {
+        causal_attention: true,
+        kv_heads: layers
+            .iter()
+            .map(|t| if *t == "conv" { 0 } else { 4 })
+            .collect(),
+        sliding_layers: layers.iter().map(|t| *t == "sliding_attention").collect(),
+        sliding_window: 256,
+        sliding_rope_theta: 10_000.0,
+        conv_kernel: 7,
+    });
+    cfg.vocabulary_size = 128000;
+    cfg.hidden_size = 2048;
+    cfg.intermediate_size = 7680;
+    cfg.num_layers = layers.len();
+    cfg.num_attention_heads = 16;
+    cfg.num_key_value_heads = 4;
+    cfg.head_dim = 128;
+    cfg.rms_norm_eps = 1e-5;
+    cfg.rope_theta = 1_000_000.0;
+    cfg.rope_dimension_count = 128;
+    cfg.max_position_embeddings = 128000;
+    cfg.output_weight_tied = true;
+    cfg.eos_token_id = Some(124900);
+    cfg.validate()?;
+    Ok(cfg)
+}
+
+fn backbone_bindings(config: &ModelConfig) -> Result<Vec<Binding>> {
+    weight_specs(config)?
+        .into_iter()
+        .map(|spec| {
+            let name = match spec.gguf_name.as_str() {
+                "token_embd.weight" => "lfm.model.embed_tokens.weight".to_owned(),
+                "output_norm.weight" => "lfm.model.embedding_norm.weight".to_owned(),
+                "rope_freqs.weight" => return Ok(Binding(String::new(), spec.shape, true)),
+                other => {
+                    let (layer, op) = other
+                        .strip_prefix("blk.")
+                        .and_then(|s| s.split_once('.'))
+                        .context("unknown LFM3 backbone weight")?;
+                    let op = op
+                        .strip_suffix(".weight")
+                        .context("invalid LFM3 weight name")?;
+                    let op = match op {
+                        "attn_norm" => "operator_norm",
+                        "post_attention_norm" => "post_operator_norm",
+                        "ffn_norm" => "ffn_norm",
+                        "post_ffw_norm" => "post_ffn_norm",
+                        "attn_q" => "self_attn.q_proj",
+                        "attn_k" => "self_attn.k_proj",
+                        "attn_v" => "self_attn.v_proj",
+                        "attn_gate" => "self_attn.gate_proj",
+                        "attn_output" => "self_attn.o_proj",
+                        "attn_q_norm" => "self_attn.q_norm",
+                        "attn_k_norm" => "self_attn.k_norm",
+                        "shortconv.in_proj" => "conv.in_proj",
+                        "shortconv.out_proj" => "conv.out_proj",
+                        "shortconv.conv" => "conv.conv",
+                        "ffn_gate" => "feed_forward.w1",
+                        "ffn_down" => "feed_forward.w2",
+                        "ffn_up" => "feed_forward.w3",
+                        _ => bail!("unknown LFM3 weight {op}"),
+                    };
+                    format!("lfm.model.layers.{layer}.{op}.weight")
+                }
+            };
+            let mut shape = spec.shape;
+            if name.ends_with(".conv.conv.weight") {
+                shape.insert(1, 1);
+            }
+            Ok(Binding(name, shape, spec.dtype == WeightDtype::F32))
+        })
+        .collect()
+}
+
+struct Prompt {
+    first_prefix: Vec<u64>,
+    later_prefix: Vec<u64>,
+    suffix: Vec<u64>,
+}
+
+impl Prompt {
+    fn new(tokenizer: &QwenTokenizer) -> Result<Self> {
+        for (token, expected) in [
+            ("<|im_end|>", 124900),
+            ("<|audio_start|>", 125012),
+            ("<|text_end|>", 125014),
+            ("<|mixed_start|>", 125015),
+            ("<|audio|>", 125031),
+            ("<|audio_out|>", 125032),
+        ] {
+            ensure!(
+                tokenizer.special_token_id(token)? == expected,
+                "unexpected token ID for {token}"
+            );
+        }
+        let mut env = minijinja::Environment::new();
+        env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
+        let source = tokenizer
+            .chat_template()
+            .context("missing LFM3-Audio chat template")?;
+        let source = source
+            .replace("{%- generation -%}", "")
+            .replace("{%- endgeneration -%}", "");
+        env.add_template("voice", &source)?;
+        let template = env.get_template("voice")?;
+        let render = |messages: &[Json]| -> Result<String> {
+            Ok(template.render(minijinja::context! {
+                messages, tools => Vec::<Json>::new(), add_generation_prompt => true,
+                bos_token => tokenizer.bos_token(), eos_token => tokenizer.eos_token(),
+            })?)
+        };
+        let system = json!({"role":"system","content":"Respond with interleaved text and audio."});
+        let user = json!({"role":"user","content":[{"type":"audio"}]});
+        let first = render(&[system.clone(), user.clone()])?;
+        let old_reply = json!({"role":"assistant","content":"VOICE_CONTINUATION_BOUNDARY"});
+        let next = render(&[system, user.clone(), old_reply, user])?;
+        let (_, next) = next
+            .split_once("VOICE_CONTINUATION_BOUNDARY<|im_end|>")
+            .context("chat template did not close the assistant turn")?;
+        let (first_prefix, first_suffix) = first
+            .split_once("<|audio|>")
+            .context("missing audio placeholder")?;
+        let (next_prefix, next_suffix) = next
+            .split_once("<|audio|>")
+            .context("missing next audio placeholder")?;
+        ensure!(
+            first_suffix == next_suffix,
+            "chat template changed the assistant prefix across turns"
+        );
+        let encode = |s: &str| tokenizer.encode_without_special_tokens(s);
+        Ok(Self {
+            first_prefix: encode(first_prefix)?,
+            later_prefix: encode(next_prefix)?,
+            suffix: encode(&format!("{first_suffix}<|mixed_start|>"))?,
+        })
+    }
+}
+
+impl Assets {
+    fn open(root: PathBuf) -> Result<Self> {
+        let config = config(&root)?;
+        let bindings: Bindings = serde_json::from_str(include_str!("weights.json"))?;
+        let backbone = backbone_bindings(&config)?;
+        // Mapping only the tensors handed to Hex also avoids pinning the unused codec encoder.
+        let main_names: BTreeSet<_> = backbone
+            .iter()
+            .chain(&bindings.encode)
+            .chain(&bindings.depth)
+            .chain(&bindings.turn)
+            .map(|b| b.0.as_str())
+            .collect();
+        let main = Weights::open_selected(&root.join("model.safetensors"), &|name| {
+            main_names.contains(name) || name.ends_with(".to_logits.weight")
+        })?;
+        let codec_names: BTreeSet<_> = bindings.decode.iter().map(|b| b.0.as_str()).collect();
+        let codec =
+            Weights::open_selected(&root.join("audio_tokenizer/model.safetensors"), &|name| {
+                codec_names.contains(name) || name == "decoder.istft.window"
+            })?;
+        for b in backbone
+            .iter()
+            .chain(&bindings.encode)
+            .chain(&bindings.depth)
+            .chain(&bindings.turn)
+        {
+            if !b.0.is_empty() {
+                main.validate(&b.0, &b.1)?;
+            }
+        }
+        for b in &bindings.decode {
+            codec.validate(&b.0, &b.1)?;
+        }
+        for book in 0..12 {
+            let prefix = format!("depth_embeddings.{book}");
+            let embedded = format!("{prefix}.embedding.weight");
+            let tied = format!("{prefix}.to_logits.weight");
+            main.validate(&tied, &[2017, 1024])?;
+            ensure!(
+                main.raw_bytes(&tied)? == main.raw_bytes(&embedded)?,
+                "{prefix} output head is untied"
+            );
+        }
+        codec.validate("decoder.istft.window", &[1280])?;
+        let window = codec.host_f32("decoder.istft.window")?;
+        let tokenizer = QwenTokenizer::from_hf_files(&root)?;
+        let prompt = Prompt::new(&tokenizer)?;
+        Ok(Self {
+            root,
+            config,
+            backbone,
+            bindings,
+            main,
+            codec,
+            tokenizer,
+            prompt,
+            window,
+        })
+    }
+
+    fn source(&self) -> Result<String> {
+        let mut source = crate::lfm3::audio_backbone(
+            &self.config,
+            InferenceOptions::default().with_wmma_prefill(true),
+        )?;
+        append_hex(
+            &mut source,
+            &catena::definitions(
+                include_str!("../catena/whisper.hex"),
+                &["stdlib.whisper.gelu", "stdlib.whisper.exp-nonpositive"],
+            ),
+        );
+        append_hex(
+            &mut source,
+            &catena::definitions(
+                include_str!("../catena/qwen3_tts.hex"),
+                &["stdlib.qwen-tts.score-key", "stdlib.qwen-tts.gumbel"],
+            ),
+        );
+        append_hex(
+            &mut source,
+            &catena::definitions(include_str!("../catena/tts_model.hex"), &["tts.xor"]),
+        );
+        append_hex(&mut source, include_str!("../catena/lfm3_audio.hex"));
+        Ok(source)
+    }
+}
+
+/// A resolved checkpoint suitable for validation, compilation or audio inference.
+pub struct Checkpoint(Assets);
+impl Checkpoint {
+    pub fn resolve() -> Result<Self> {
+        Ok(Self(Assets::open(resolve_model_files(REPO, FILES)?)?))
+    }
+
+    pub fn directory(&self) -> &Path {
+        &self.0.root
+    }
+
+    pub fn compile(&self, dialect: GpuDialect) -> Result<catena_lang::runtime::RuntimeModule> {
+        let source = self.0.source()?;
+        catena::compile_sources(catena::runtime_sources(&source), dialect)
+    }
+
+    pub fn load(self, dialect: GpuDialect) -> Result<VoiceModel> {
+        let module = self.compile(dialect)?;
+        let mut runtime = Runtime::new(dialect)?;
+        let artifact = runtime.load(module)?;
+        let Assets {
+            config,
+            backbone,
+            bindings,
+            mut main,
+            mut codec,
+            tokenizer,
+            prompt,
+            window,
+            ..
+        } = self.0;
+        let mut seen = BTreeSet::new();
+        for b in backbone
+            .iter()
+            .chain(&bindings.encode)
+            .chain(&bindings.depth)
+            .chain(&bindings.turn)
+        {
+            if !b.0.is_empty() && seen.insert(&b.0) {
+                main.prepare_tensor(&runtime, &b.0, b.2)?;
+            }
+        }
+        for b in &bindings.decode {
+            codec.prepare_tensor(&runtime, &b.0, b.2)?;
+        }
+        // The text graph divides full-attention frequencies by this shared mask.
+        let rope = runtime.mem_f32(
+            &(0..config.head_dim / 2)
+                .map(|pair| {
+                    if pair < config.head_dim / 4 {
+                        1.0
+                    } else {
+                        1e30
+                    }
+                })
+                .collect::<Vec<_>>(),
+        )?;
+        Ok(VoiceModel {
+            runtime,
+            artifact,
+            main,
+            codec,
+            backbone,
+            bindings,
+            rope,
+            tokenizer,
+            prompt,
+            window,
+        })
+    }
+}
+
+pub struct VoiceModel {
+    runtime: Runtime,
+    artifact: Artifact,
+    main: Weights,
+    codec: Weights,
+    backbone: Vec<Binding>,
+    bindings: Bindings,
+    rope: MemOwn,
+    tokenizer: QwenTokenizer,
+    prompt: Prompt,
+    window: Vec<f32>,
+}
+
+pub struct VoiceReply {
+    pub text: String,
+    pub samples: Vec<f32>,
+}
+
+pub struct VoiceSession<'a> {
+    model: &'a VoiceModel,
+    state: Option<(MemOwn, MemOwn)>,
+    position: u64,
+    seed: u64,
+}
+
+impl VoiceModel {
+    pub fn session(&self, seed: u64) -> VoiceSession<'_> {
+        VoiceSession {
+            model: self,
+            state: None,
+            position: 0,
+            seed,
+        }
+    }
+
+    fn main_ref(&self, binding: &Binding) -> Result<MemRef<'_>> {
+        if binding.0.is_empty() {
+            Ok(self.rope.as_ref())
+        } else {
+            self.main.gpu_ref(&binding.0)
+        }
+    }
+}
+
+impl VoiceSession<'_> {
+    pub fn reset(&mut self) {
+        self.state = None;
+        self.position = 0;
+    }
+
+    pub fn reply(&mut self, waveform: &[f32]) -> Result<VoiceReply> {
+        let model = self.model;
+        let mel = audio::log_mel(waveform)?;
+        let frames = (mel.len() / audio::MELS) as u64;
+        let prefix = if self.position == 0 {
+            &model.prompt.first_prefix
+        } else {
+            &model.prompt.later_prefix
+        };
+        let prompt_len =
+            prefix.len() as u64 + frames.div_ceil(8) + model.prompt.suffix.len() as u64;
+        ensure!(
+            self.position + prompt_len + REPLY_BUDGET + 1 <= CAPACITY,
+            "conversation context is full, use /reset to start a new conversation"
+        );
+        let prefix = model.runtime.mem_u64(prefix)?;
+        let suffix = model.runtime.mem_u64(&model.prompt.suffix)?;
+        let mel = model.runtime.mem_f32(&mel)?;
+        let backbone = model
+            .backbone
+            .iter()
+            .map(|b| model.main_ref(b))
+            .collect::<Result<Vec<_>>>()?;
+        let encoder = model
+            .bindings
+            .encode
+            .iter()
+            .map(|b| model.main_ref(b))
+            .collect::<Result<Vec<_>>>()?;
+        let generation = model
+            .bindings
+            .depth
+            .iter()
+            .chain(&model.bindings.turn)
+            .map(|b| model.main_ref(b))
+            .collect::<Result<Vec<_>>>()?;
+        let (cache, history) = match self.state.take() {
+            Some(state) => state,
+            None => {
+                let output = model
+                    .artifact
+                    .exec_values("qwen3.init", vec![CAPACITY.into()])?;
+                let [Value::MemOwn(cache), Value::MemOwn(history)]: [Value; 2] = output
+                    .try_into()
+                    .map_err(|_| anyhow::anyhow!("invalid LFM3-Audio init arity"))?
+                else {
+                    bail!("invalid LFM3-Audio init state");
+                };
+                (cache, history)
+            }
+        };
+        // Any GPU failure after moving the state invalidates the session.
+        let start = std::mem::take(&mut self.position);
+        let mut args = vec![
+            prefix.as_ref().into(),
+            suffix.as_ref().into(),
+            mel.into(),
+            frames.into(),
+            cache.into(),
+            history.into(),
+            start.into(),
+            CAPACITY.into(),
+            REPLY_BUDGET.into(),
+        ];
+        args.extend(backbone.iter().chain(&encoder).copied().map(Value::from));
+        let mut state = model
+            .artifact
+            .exec_values("lfm3-audio.prepare", args)
+            .context("prefilling voice conversation")?;
+        let Some(Value::U64(reply_start)) = state.pop() else {
+            bail!("invalid LFM3-Audio prefill position");
+        };
+        ensure!(
+            reply_start == start + prompt_len,
+            "invalid LFM3-Audio prefill length"
+        );
+
+        // Submit bounded batches, as in Qwen3-TTS. Hex updates the schedule,
+        // output lengths, and cache position in the device-owned descriptor.
+        const SLOTS_PER_CALL: u64 = 12;
+        let mut offset = 0;
+        let (texts, frames, position) = loop {
+            let steps = SLOTS_PER_CALL.min(REPLY_BUDGET + 1 - offset);
+            let mut args = vec![
+                reply_start.into(),
+                offset.into(),
+                steps.into(),
+                REPLY_BUDGET.into(),
+                CAPACITY.into(),
+                self.seed.into(),
+            ];
+            args.append(&mut state);
+            args.extend(backbone.iter().chain(&generation).copied().map(Value::from));
+            state = model
+                .artifact
+                .exec_values("lfm3-audio.advance", args)
+                .context("generating voice reply")?;
+            let [_, _, _, _, _, _, Value::MemOwn(progress)] = state.as_slice() else {
+                bail!("invalid LFM3-Audio generation state");
+            };
+            let progress = progress.try_to_u64_vec()?;
+            let [texts, frames, position, done, ..] = progress.as_slice() else {
+                bail!("invalid LFM3-Audio generation descriptor");
+            };
+            offset += steps;
+            ensure!(
+                *texts <= REPLY_BUDGET
+                    && *frames <= REPLY_BUDGET - *texts
+                    && *position > reply_start
+                    && *position <= reply_start + offset
+                    && *done <= 1,
+                "invalid LFM3-Audio turn lengths"
+            );
+            if *done == 1 {
+                break (*texts, *frames, *position);
+            }
+            ensure!(
+                offset <= REPLY_BUDGET && *position == reply_start + offset,
+                "LFM3-Audio turn failed to close"
+            );
+        };
+        let [
+            Value::MemOwn(cache),
+            Value::MemOwn(history),
+            _,
+            Value::MemOwn(text),
+            Value::MemOwn(codes),
+            _,
+            _,
+        ]: [Value; 7] = state
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("invalid LFM3-Audio generation arity"))?
+        else {
+            bail!("invalid LFM3-Audio generation outputs");
+        };
+        let text = text.try_to_u64_vec()?;
+        let tokens = text
+            .get(..texts as usize)
+            .context("invalid LFM3-Audio text buffer length")?;
+        let text = model.tokenizer.decode(tokens, true)?;
+        let samples = if frames == 0 {
+            Vec::new()
+        } else {
+            let mut args = vec![codes.into(), frames.into()];
+            for b in &model.bindings.decode {
+                args.push(model.codec.gpu_ref(&b.0)?.into());
+            }
+            let output = model
+                .artifact
+                .exec_values("lfm3-audio.decode", args)
+                .context("decoding LiquidCodec")?;
+            let [Value::MemOwn(spectra)] = output.as_slice() else {
+                bail!("invalid LiquidCodec spectrum output");
+            };
+            let pcm = audio::inverse_spectra(&spectra.try_to_f32_vec()?, &model.window)?;
+            ensure!(
+                pcm.len() == frames as usize * audio::SAMPLES_PER_CODE,
+                "invalid LiquidCodec PCM length"
+            );
+            pcm
+        };
+        self.state = Some((cache, history));
+        self.position = position;
+        Ok(VoiceReply { text, samples })
+    }
+}

@@ -121,6 +121,14 @@ fn float(x: f32) -> String {
 }
 
 pub(crate) fn source(cfg: &ModelConfig, options: InferenceOptions) -> Result<String> {
+    source_impl(cfg, options, false)
+}
+
+pub(crate) fn audio_backbone(cfg: &ModelConfig, options: InferenceOptions) -> Result<String> {
+    source_impl(cfg, options, true)
+}
+
+fn source_impl(cfg: &ModelConfig, options: InferenceOptions, embeddings: bool) -> Result<String> {
     validate(cfg, options)?;
     let l = cfg.lfm3.as_ref().unwrap();
     let mut s = [
@@ -331,7 +339,11 @@ pub(crate) fn source(cfg: &ModelConfig, options: InferenceOptions) -> Result<Str
         .map(|i| format!("w{i}"))
         .collect::<Vec<_>>();
     let mut args = vec![
-        ("tokens", REF),
+        if embeddings {
+            ("input", OWN)
+        } else {
+            ("tokens", REF)
+        },
         ("cache", OWN),
         ("history", OWN),
         ("capacity", U),
@@ -340,13 +352,34 @@ pub(crate) fn source(cfg: &ModelConfig, options: InferenceOptions) -> Result<Str
     args.extend(names.iter().map(|n| (n.as_str(), REF)));
     header(
         &mut s,
-        "qwen3",
+        if embeddings {
+            "stdlib.lfm3-audio.backbone"
+        } else {
+            "qwen3"
+        },
         &args,
-        &format!("{{{OWN} {OWN} {OWN} {OWN}}}"),
+        &if embeddings {
+            format!("({{{OWN} ({{{OWN} {OWN}}} *)}} *)")
+        } else {
+            format!("{{{OWN} {OWN} {OWN} {OWN}}}")
+        },
     );
     let mut e = Emit { s: &mut s, next: 0 };
-    let rows = e.op(&["tokens"], "stdlib.models.memory.ref-count-u64");
-    let mut hidden = e.op(&["tokens", "w0", &c(0)], "stdlib.qwen35.prefill.embed");
+    let (rows, mut hidden) = if embeddings {
+        let count = e.op(&["input"], "stdlib.models.memory.own-count-bf16");
+        (
+            e.op(
+                &[&count, &c(cfg.hidden_size)],
+                "stdlib.models.memory.u64.div",
+            ),
+            "input".into(),
+        )
+    } else {
+        (
+            e.op(&["tokens"], "stdlib.models.memory.ref-count-u64"),
+            e.op(&["tokens", "w0", &c(0)], "stdlib.qwen35.prefill.embed"),
+        )
+    };
     let mut cache = "cache".to_owned();
     let mut history = "history".to_owned();
     let mut ai = 0;
@@ -507,6 +540,16 @@ pub(crate) fn source(cfg: &ModelConfig, options: InferenceOptions) -> Result<Str
     let norm = e.op(&[&prepared, &last], "stdlib.qwen35.prefill.row");
     let norm = e.free(&prepared, &norm, "bf16");
     let norm = e.free(&hidden, &norm, "bf16");
+    if embeddings {
+        cache = e.after(&cache, &norm);
+        history = e.after(&history, &norm);
+        writeln!(
+            e.s,
+            "  {{[.{cache}] ({{[.{history}] [.{norm}]}} *.intro)}} *.intro\n ))"
+        )
+        .unwrap();
+        return Ok(s);
+    }
     let logits = e.project(
         &norm,
         names.last().unwrap(),
