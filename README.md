@@ -489,6 +489,18 @@ Select the llama.cpp BF16 GGUF pair with `--model LiquidAI/LFM3-Audio-2B-GGUF:BF
 The example downloads the matching audio companion through Hugging Face and
 uses the tokenizer and chat template embedded in the model GGUF.
 
+Select `--model LiquidAI/LFM3-Omni-2B-GGUF` to use the BF16 Omni checkpoint
+with the same voice chat, `--tts`, and `--asr` flags. The example resolves the
+language weights and the combined audio and vision companion through Hugging Face.
+Omni also accepts a still image and an optional text or WAV question. It prints
+a text answer by default. Pass `--output-wav` for an interleaved text and speech reply.
+
+```bash
+cargo run --release --example lfm3-audio -- \
+  --model LiquidAI/LFM3-Omni-2B-GGUF --image cats.jpg \
+  --prompt "What are the animals doing?"
+```
+
 For a headless run, pass a 16 kHz WAV file. Repeat `--input-wav` to send
 multiple turns through one session. `--output-wav` saves the last reply at
 24 kHz. WAV input length is governed by the model's 8,192-position context

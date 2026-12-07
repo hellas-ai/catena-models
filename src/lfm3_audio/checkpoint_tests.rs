@@ -53,6 +53,54 @@ fn device_schedule_handles_eos_and_the_reply_budget() -> Result<()> {
     Ok(())
 }
 
+#[test]
+#[ignore = "requires a GPU toolchain and GPU"]
+fn omni_speech_penalty_expires_only_the_oldest_occurrence() -> Result<()> {
+    let update = catena::definitions(
+        include_str!("../catena/lfm3_audio.hex"),
+        &["stdlib.lfm3-audio.remember."],
+    )
+    .replace("{{AUDIO_PENALTY_WINDOW}}", "0000000000000040")
+    .replace(
+        "(def program stdlib.lfm3-audio.remember.into :",
+        "(def program lfm3-audio.test-remember :",
+    );
+    let mut source = include_str!("../catena/memory.hex").to_owned();
+    append_hex(&mut source, &update);
+    let dialect = crate::model::configured_gpu_dialect()?;
+    let (runtime, artifact) = catena::load_runtime(catena::runtime_sources(&source), dialect)?;
+
+    let mut frame = [7; 12];
+    frame[1] = 3;
+    let mut codes = vec![0; 65 * 12];
+    codes[0..12].fill(3);
+    codes[61 * 12] = 3;
+    codes[64 * 12..].copy_from_slice(&frame);
+    let mut seen = vec![0.0; 12 * 2017];
+    for book in 0..12 {
+        seen[book * 2017 + 3] = 1.0;
+        seen[book * 2017] = 63.0;
+    }
+    seen[3] = 2.0;
+    seen[0] = 62.0;
+    let counts = one_buffer(artifact.exec_values(
+        "lfm3-audio.test-remember",
+        vec![
+            runtime.mem_u64(&frame)?.into(),
+            runtime.mem_u64(&[0, 65, 65, 0, 2, 0, 1, 0, 0])?.into(),
+            runtime.mem_u64(&codes)?.into(),
+            runtime.mem_f32(&seen)?.into(),
+            12_u64.into(),
+        ],
+    )?)?
+    .try_to_f32_vec()?;
+    assert_eq!(counts[3], 1.0);
+    assert_eq!(counts[7], 1.0);
+    assert_eq!(counts[2017 + 3], 1.0);
+    assert_eq!(counts[2 * 2017 + 3], 0.0);
+    Ok(())
+}
+
 /// Expose the encoder and depth scorer only in this test, so their outputs can
 /// be compared without sampling or compiling the full generation loop.
 #[test]

@@ -65,7 +65,12 @@ impl VisionModel {
         }
         config.validate()?;
         let specs = config.weight_specs(path)?;
-        let checkpoint = Checkpoint::open_inventory(path, &specs, None, dialect)
+        // Omni stores its audio encoder and codec alongside the LFM3 vision tensors.
+        let auxiliary: &[_] = match config.kind {
+            VisionKind::Lfm3 => &["a.", "mm.a."],
+            VisionKind::Qwen35 => &[],
+        };
+        let checkpoint = Checkpoint::open_inventory(path, &specs, None, auxiliary, dialect)
             .context("loading vision/projector GGUF (convert quantized projectors with --mmproj --outtype bf16)")?;
         let mut names: Vec<_> = specs.iter().map(|s| s.gguf_name.clone()).collect();
         names.push("__zero".into());

@@ -140,13 +140,14 @@ impl Checkpoint {
         dialect: GpuDialect,
     ) -> Result<Self> {
         let specs = weight_specs(config)?;
-        Self::open_inventory(path, &specs, Some(config), dialect)
+        Self::open_inventory(path, &specs, Some(config), &[], dialect)
     }
 
     pub(crate) fn open_inventory(
         path: impl AsRef<Path>,
         specs: &[TensorSpec],
         config: Option<&ModelConfig>,
+        auxiliary_prefixes: &[&str],
         dialect: GpuDialect,
     ) -> Result<Self> {
         let paths = resolve_gguf_paths(path.as_ref())?;
@@ -154,7 +155,7 @@ impl Checkpoint {
             .iter()
             .map(GgufFile::open)
             .collect::<Result<Vec<_>>>()?;
-        let tensor_files = validate_files(&files, specs, config)?;
+        let tensor_files = validate_files(&files, specs, config, auxiliary_prefixes)?;
         let gpu_files = files
             .into_iter()
             .map(|file| {
@@ -409,7 +410,7 @@ pub fn validate_gguf_tensors(path: impl AsRef<Path>, config: &ModelConfig) -> Re
         .iter()
         .map(GgufFile::open)
         .collect::<Result<Vec<_>>>()?;
-    validate_files(&files, &specs, Some(config))?;
+    validate_files(&files, &specs, Some(config), &[])?;
     Ok(())
 }
 
@@ -660,6 +661,7 @@ fn validate_files(
     files: &[GgufFile],
     specs: &[TensorSpec],
     config: Option<&ModelConfig>,
+    auxiliary_prefixes: &[&str],
 ) -> Result<HashMap<String, usize>> {
     let mut tensor_files = HashMap::with_capacity(specs.len());
     for (file_index, file) in files.iter().enumerate() {
@@ -680,7 +682,12 @@ fn validate_files(
         .collect::<BTreeSet<_>>();
     let actual_names = tensor_files
         .keys()
-        .filter(|name| !config.is_some_and(|config| is_auxiliary_nextn_tensor(name, config)))
+        .filter(|name| {
+            !config.is_some_and(|config| is_auxiliary_nextn_tensor(name, config))
+                && !auxiliary_prefixes
+                    .iter()
+                    .any(|prefix| name.starts_with(prefix))
+        })
         .map(String::as_str)
         .collect::<BTreeSet<_>>();
     if expected_names != actual_names {

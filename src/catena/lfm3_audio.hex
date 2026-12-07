@@ -3623,11 +3623,12 @@
   ({[.seen] [.element]} stdlib.models.memory.own-read-f32 [v2.])
   ({(const.u32.0x00000000 u32.bitcast-f32) [.v2]} stdlib.models.memory.f32.less [v3.])
   ({[.v1] (const.u32.0x00000000 u32.bitcast-f32)} stdlib.models.memory.f32.less [v4.])
-  ({[.v1] (const.u32.0x3F8CCCCD u32.bitcast-f32)} stdlib.models.memory.f32.mul [v5.])
-  ({[.v1] (const.u32.0x3F8CCCCD u32.bitcast-f32)} stdlib.models.memory.f32.div [v6.])
+  ({[.v1] (const.u32.0x{{AUDIO_PENALTY}} u32.bitcast-f32)} stdlib.models.memory.f32.mul [v5.])
+  ({[.v1] (const.u32.0x{{AUDIO_PENALTY}} u32.bitcast-f32)} stdlib.models.memory.f32.div [v6.])
   ({[.v4] [.v5] [.v6]} stdlib.models.memory.select-f32 [v7.])
   ({[.v3] [.v7] [.v1]} stdlib.models.memory.select-f32 [v8.])
-  ({[.out] [.element] [.v8]} stdlib.models.memory.write-f32 unit.elim)
+  ({[.v8] (const.u32.0x{{AUDIO_TEMP}} u32.bitcast-f32)} stdlib.models.memory.f32.div [v9.])
+  ({[.out] [.element] [.v9]} stdlib.models.memory.write-f32 unit.elim)
   (unit.intro)
  ))
 
@@ -3742,7 +3743,7 @@
   ({((const.u64.0x00000000000007E1) stdlib.models.memory.fold-count-u32) (unit.intro meta.master.end32)} smolcat.value.named_at [v4.])
   ({[.v4] (const.u64.0x0000000000000000) [.v3] core.truth} core.fold.bounded [rank proof-rank.])
   ([.proof-rank] unsafe.discard unit.elim)
-  ({(const.u64.0x0000000000000080) [.rank]} stdlib.models.memory.u64.less_equal [v5.])
+  ({(const.u64.0x{{AUDIO_TOP_K}}) [.rank]} stdlib.models.memory.u64.less_equal [v5.])
   ({[.v5] [.v2] [.acc]} stdlib.models.memory.select-u32 [v6.])
   ({[.v6] [.truth]} *.intro)
  ))
@@ -3775,16 +3776,22 @@
   ({[.element] (const.u64.0x000000000001E867)} stdlib.models.memory.u64.equal [v2.])
   ({[.element] (const.u64.0x000000000001E868)} stdlib.models.memory.u64.equal [v3.])
   ({[.v2] [.v3]} stdlib.boolean.or [v4.])
-  ({[.progress] (const.u64.0x0000000000000004)} stdlib.models.memory.own-read-u64 [v5.])
-  ({[.v5] (const.u64.0x0000000000000007)} stdlib.models.memory.u64.equal [v6.])
-  ({[.element] (const.u64.0x000000000001E854)} stdlib.models.memory.u64.equal [v7.])
-  ({[.element] (const.u64.0x000000000001E857)} stdlib.models.memory.u64.equal [v8.])
-  ({[.v7] [.v8]} stdlib.boolean.or [v9.])
-  ({[.v6] [.v9]} stdlib.boolean.and [v10.])
-  ({[.v4] [.v10]} stdlib.boolean.or [v11.])
-  ({[.v11] (const.u32.0xFF800000 u32.bitcast-f32) [.v1]} stdlib.models.memory.select-f32 [v12.])
-  ({[.v12]} f32.to-bf16 [v13.])
-  ({[.out] [.element] [.v13]} stdlib.models.memory.write-bf16 unit.elim)
+  ({(const.u64.0x{{OMNI}}) (const.u64.0x0000000000000001)} stdlib.models.memory.u64.equal [v5.])
+  ({[.element] (const.u64.0x000000000001E865)} stdlib.models.memory.u64.equal [v6.])
+  ({[.element] (const.u64.0x000000000001E866)} stdlib.models.memory.u64.equal [v7.])
+  ({[.v6] [.v7]} stdlib.boolean.or [v8.])
+  ({[.v5] [.v8]} stdlib.boolean.and [v9.])
+  ({[.v4] [.v9]} stdlib.boolean.or [v10.])
+  ({[.progress] (const.u64.0x0000000000000004)} stdlib.models.memory.own-read-u64 [v11.])
+  ({[.v11] (const.u64.0x0000000000000007)} stdlib.models.memory.u64.equal [v12.])
+  ({[.element] (const.u64.0x000000000001E854)} stdlib.models.memory.u64.equal [v13.])
+  ({[.element] (const.u64.0x000000000001E857)} stdlib.models.memory.u64.equal [v14.])
+  ({[.v13] [.v14]} stdlib.boolean.or [v15.])
+  ({[.v12] [.v15]} stdlib.boolean.and [v16.])
+  ({[.v10] [.v16]} stdlib.boolean.or [v17.])
+  ({[.v17] (const.u32.0xFF800000 u32.bitcast-f32) [.v1]} stdlib.models.memory.select-f32 [v18.])
+  ({[.v18]} f32.to-bf16 [v19.])
+  ({[.out] [.element] [.v19]} stdlib.models.memory.write-bf16 unit.elim)
   (unit.intro)
  ))
 
@@ -3869,17 +3876,19 @@
   ({[.v8] [.v9]} stdlib.boolean.or [v10.])
   ({[.v4] [.v10]} stdlib.boolean.and [v11.])
   ({[.element] (const.u64.0x00000000000007E1)} stdlib.models.memory.u64.mul [v12.])
-  ({[.v11] (const.u64.0x0000000000000020) (const.u64.0x0000000000000000)} stdlib.models.memory.select-u64 [v13.])
-  ({[.scores] [.v12]} partial.stdlib.lfm3-audio.rank-cutoff.2 [v14.])
-  ({([.v13] stdlib.models.memory.fold-count-u32) (unit.intro meta.master.end32)} smolcat.value.named_at [v15.])
-  ({[.v15] (const.u32.0x00000000) [.v14] core.truth} core.fold.bounded [cutoff proof-cutoff.])
+  ({(const.u64.0x0000000000000000) (const.u64.0x{{AUDIO_TOP_K}})} stdlib.models.memory.u64.less [v13.])
+  ({[.v11] [.v13]} stdlib.boolean.and [v14.])
+  ({[.v14] (const.u64.0x0000000000000020) (const.u64.0x0000000000000000)} stdlib.models.memory.select-u64 [v15.])
+  ({[.scores] [.v12]} partial.stdlib.lfm3-audio.rank-cutoff.2 [v16.])
+  ({([.v15] stdlib.models.memory.fold-count-u32) (unit.intro meta.master.end32)} smolcat.value.named_at [v17.])
+  ({[.v17] (const.u32.0x00000000) [.v16] core.truth} core.fold.bounded [cutoff proof-cutoff.])
   ([.proof-cutoff] unsafe.discard unit.elim)
-  ({[.codes] [.element]} stdlib.models.memory.own-read-u64 [v16.])
-  ({[.v16] (const.u32.0xFF800000 u32.bitcast-f32)} *.intro [v17.])
-  ({[.v11] (const.u64.0x00000000000007E1) (const.u64.0x0000000000000000)} stdlib.models.memory.select-u64 [v18.])
-  ({[.scores] [.v12] [.cutoff] [.seed] [.position] [.element]} partial.stdlib.lfm3-audio.categorical.6 [v19.])
-  ({([.v18] stdlib.models.memory.fold-count-u32) (unit.intro meta.master.end32)} smolcat.value.named_at [v20.])
-  ({[.v20] [.v17] [.v19] core.truth} core.fold.bounded [sample proof-sample.])
+  ({[.codes] [.element]} stdlib.models.memory.own-read-u64 [v18.])
+  ({[.v18] (const.u32.0xFF800000 u32.bitcast-f32)} *.intro [v19.])
+  ({[.v11] (const.u64.0x00000000000007E1) (const.u64.0x0000000000000000)} stdlib.models.memory.select-u64 [v20.])
+  ({[.scores] [.v12] [.cutoff] [.seed] [.position] [.element]} partial.stdlib.lfm3-audio.categorical.6 [v21.])
+  ({([.v20] stdlib.models.memory.fold-count-u32) (unit.intro meta.master.end32)} smolcat.value.named_at [v22.])
+  ({[.v22] [.v19] [.v21] core.truth} core.fold.bounded [sample proof-sample.])
   ([.proof-sample] unsafe.discard unit.elim)
   ([.sample] *.elim [token best.])
   ({[.out] [.element] [.token]} stdlib.models.memory.write-u64 unit.elim)
@@ -4508,34 +4517,54 @@
  [.result]
  ))
 
-(def program stdlib.lfm3-audio.remember.element : {((cap.own mem) val) ((cap.own mem) val) ((cap.own mem) val) (u64 val)} -> 1 =
- ([frame progress out element.]
+(def program stdlib.lfm3-audio.remember.element : {((cap.own mem) val) ((cap.own mem) val) ((cap.own mem) val) ((cap.own mem) val) (u64 val)} -> 1 =
+ ([frame progress codes out element.]
   ({[.frame] [.element]} stdlib.models.memory.own-read-u64 [v0.])
-  ({[.element] (const.u64.0x00000000000007E1)} stdlib.models.memory.u64.mul [v1.])
-  ({[.v1] [.v0]} stdlib.models.memory.u64.add [v2.])
-  ({[.out] [.v2] (const.u32.0x3F800000 u32.bitcast-f32)} stdlib.models.memory.write-f32 unit.elim)
+  ({[.progress] (const.u64.0x0000000000000001)} stdlib.models.memory.own-read-u64 [v1.])
+  ({[.v1] (const.u64.0x0000000000000001)} stdlib.models.memory.u64.sub [v2.])
+  ({(const.u64.0x{{AUDIO_PENALTY_WINDOW}}) [.v2]} stdlib.models.memory.u64.less_equal [v3.])
+  ({[.v3] (const.u64.0x{{AUDIO_PENALTY_WINDOW}}) (const.u64.0x0000000000000000)} stdlib.models.memory.select-u64 [v4.])
+  ({[.v2] [.v4]} stdlib.models.memory.u64.sub [v5.])
+  ({[.v5] (const.u64.0x000000000000000C)} stdlib.models.memory.u64.mul [v6.])
+  ({[.v6] [.element]} stdlib.models.memory.u64.add [v7.])
+  ({[.codes] [.v7]} stdlib.models.memory.own-read-u64 [v8.])
+  ({[.element] (const.u64.0x00000000000007E1)} stdlib.models.memory.u64.mul [v9.])
+  ({[.v9] [.v0]} stdlib.models.memory.u64.add [v10.])
+  ({[.element] (const.u64.0x00000000000007E1)} stdlib.models.memory.u64.mul [v11.])
+  ({[.v11] [.v8]} stdlib.models.memory.u64.add [v12.])
+  ({[.v0] [.v8]} stdlib.models.memory.u64.equal [v13.])
+  ({[.v3] (const.u32.0x3F800000 u32.bitcast-f32) (const.u32.0x00000000 u32.bitcast-f32)} stdlib.models.memory.select-f32 [v14.])
+  ({[.out] [.v12]} stdlib.models.memory.own-read-f32 [v15.])
+  ({[.v15] [.v14]} stdlib.models.memory.f32.sub [v16.])
+  ({[.out] [.v10]} stdlib.models.memory.own-read-f32 [v17.])
+  ({[.v17] (const.u32.0x3F800000 u32.bitcast-f32)} stdlib.models.memory.f32.add [v18.])
+  ({[.v18] [.v14]} stdlib.models.memory.f32.sub [v19.])
+  ({[.v13] [.v19] [.v18]} stdlib.models.memory.select-f32 [v20.])
+  ({[.v13] [.v20] [.v16]} stdlib.models.memory.select-f32 [v21.])
+  ({[.out] [.v12] [.v21]} stdlib.models.memory.write-f32 unit.elim)
+  ({[.out] [.v10] [.v20]} stdlib.models.memory.write-f32 unit.elim)
   (unit.intro)
  ))
 
-(def program stdlib.lfm3-audio.remember.yes : {((cap.own mem) val) ((cap.own mem) val) ((cap.own mem) val) ({(u64 val) ({((master.predicate prop.IsTrue) |-) 1} *)} *)} -> 1 =
- ([frame progress out pair.]
+(def program stdlib.lfm3-audio.remember.yes : {((cap.own mem) val) ((cap.own mem) val) ((cap.own mem) val) ((cap.own mem) val) ({(u64 val) ({((master.predicate prop.IsTrue) |-) 1} *)} *)} -> 1 =
+ ([frame progress codes out pair.]
  ([.pair] *.elim [element proofs.])
  ([.proofs] *.elim [proof unit.])
  ([.proof] unsafe.discard unit.elim)
  ([.unit] unit.elim)
- ({[.frame] [.progress] [.out] [.element]} stdlib.lfm3-audio.remember.element)
+ ({[.frame] [.progress] [.codes] [.out] [.element]} stdlib.lfm3-audio.remember.element)
  ))
 
-(def program stdlib.lfm3-audio.remember.no : {((cap.own mem) val) ((cap.own mem) val) ((cap.own mem) val) ({(u64 val) ({(({(master.predicate prop.IsTrue)} stdlib.prelude.prop.Not) |-) 1} *)} *)} -> 1 =
- ([frame progress out pair.]
+(def program stdlib.lfm3-audio.remember.no : {((cap.own mem) val) ((cap.own mem) val) ((cap.own mem) val) ((cap.own mem) val) ({(u64 val) ({(({(master.predicate prop.IsTrue)} stdlib.prelude.prop.Not) |-) 1} *)} *)} -> 1 =
+ ([frame progress codes out pair.]
  ([.pair] *.elim [element proofs.])
  ([.proofs] *.elim [proof unit.])
  ([.proof] unsafe.discard unit.elim)
  [.unit]
  ))
 
-(def program stdlib.lfm3-audio.remember.launch : {((cap.own mem) val) ((cap.own mem) val) ((cap.own mem) val) (u64 val) ({({master.block ({({master.blocks master.one} stdlib.gpu.geometry.sort.D2) ({master.threads master.one} stdlib.gpu.geometry.sort.D2) master.grid} stdlib.gpu.geometry.type.Block)} :) (({({master.blocks master.one} stdlib.gpu.geometry.sort.D2) ({master.threads master.one} stdlib.gpu.geometry.sort.D2) master.grid master.block} stdlib.gpu.geometry.type.Thread) val)} *)} -> 1 =
- ([frame progress out work thread.]
+(def program stdlib.lfm3-audio.remember.launch : {((cap.own mem) val) ((cap.own mem) val) ((cap.own mem) val) ((cap.own mem) val) (u64 val) ({({master.block ({({master.blocks master.one} stdlib.gpu.geometry.sort.D2) ({master.threads master.one} stdlib.gpu.geometry.sort.D2) master.grid} stdlib.gpu.geometry.type.Block)} :) (({({master.blocks master.one} stdlib.gpu.geometry.sort.D2) ({master.threads master.one} stdlib.gpu.geometry.sort.D2) master.grid master.block} stdlib.gpu.geometry.type.Thread) val)} *)} -> 1 =
+ ([frame progress codes out work thread.]
  ([.thread] stdlib.models.memory.thread-index [element.])
  ({[.element] [.work]} stdlib.models.memory.u64.less [in-bounds.])
   ({[.progress] (const.u64.0x0000000000000006)} stdlib.models.memory.own-read-u64 [v0.])
@@ -4545,42 +4574,42 @@
   ({[.v1] [.v3]} stdlib.boolean.and [v4.])
   ({[.in-bounds] [.v4]} stdlib.boolean.and [enabled.])
  ({[.enabled] (unit.intro meta.master.predicate)} smolcat.value.named_at :.forget [condition.])
- ({[.frame] [.progress] [.out]} partial.stdlib.lfm3-audio.remember.yes.3 [yes.])
- ({[.frame] [.progress] [.out]} partial.stdlib.lfm3-audio.remember.no.3 [no.])
+ ({[.frame] [.progress] [.codes] [.out]} partial.stdlib.lfm3-audio.remember.yes.4 [yes.])
+ ({[.frame] [.progress] [.codes] [.out]} partial.stdlib.lfm3-audio.remember.no.4 [no.])
  ({[.condition] [.element] [.yes] [.no] unit.intro} core.if)
  ))
 
-(def program stdlib.lfm3-audio.remember.host : {((cap.own mem) val) ((cap.own mem) val) ((cap.own mem) val) (u64 val) ({master.grid ({({master.blocks master.one} stdlib.gpu.geometry.sort.D2) ({master.threads master.one} stdlib.gpu.geometry.sort.D2)} stdlib.gpu.geometry.type.Grid)} :) ({({master.index u64} :) ({((cap.own mem) val) ({(({master.index master.end} prop.Less) |-) (prop.Truth |-)} *)} *)} *)} -> ({((cap.own mem) val) (prop.Truth |-)} *) =
- ([frame progress out work grid pair.]
+(def program stdlib.lfm3-audio.remember.host : {((cap.own mem) val) ((cap.own mem) val) ((cap.own mem) val) ((cap.own mem) val) (u64 val) ({master.grid ({({master.blocks master.one} stdlib.gpu.geometry.sort.D2) ({master.threads master.one} stdlib.gpu.geometry.sort.D2)} stdlib.gpu.geometry.type.Grid)} :) ({({master.index u64} :) ({((cap.own mem) val) ({(({master.index master.end} prop.Less) |-) (prop.Truth |-)} *)} *)} *)} -> ({((cap.own mem) val) (prop.Truth |-)} *) =
+ ([frame progress codes out work grid pair.]
  ([.pair] *.elim [step rest.])
  ([.rest] *.elim [value proofs.])
  ([.proofs] *.elim [less truth.])
  ([.less] unsafe.discard unit.elim)
- ({[.frame] [.progress] [.out] [.work]} partial.stdlib.lfm3-audio.remember.launch.4 [kernel.])
+ ({[.frame] [.progress] [.codes] [.out] [.work]} partial.stdlib.lfm3-audio.remember.launch.5 [kernel.])
  ({[.grid] [.kernel]} unsafe.launch)
  (unit.elim)
  ({[.value] [.truth]} *.intro)
  ))
 
-(def program stdlib.lfm3-audio.remember.run : {((cap.own mem) val) ((cap.own mem) val) (u64 val) (u64 val)} -> ((cap.own mem) val) =
- ([frame progress work elements.]
+(def program stdlib.lfm3-audio.remember.run : {((cap.own mem) val) ((cap.own mem) val) ((cap.own mem) val) (u64 val) (u64 val)} -> ((cap.own mem) val) =
+ ([frame progress codes work elements.]
  ([.elements] stdlib.models.memory.alloc-f32 [out.])
  ({[.work] (const.u64.0x00000000000000FF)} stdlib.models.memory.u64.add [padded.])
  ({[.padded] (const.u64.0x0000000000000100)} stdlib.models.memory.u64.div [blocks.])
  ({[.blocks]} stdlib.models.memory.grid [grid.])
- ({[.frame] [.progress] [.out] [.work] [.grid]} partial.stdlib.lfm3-audio.remember.host.5 [host.])
+ ({[.frame] [.progress] [.codes] [.out] [.work] [.grid]} partial.stdlib.lfm3-audio.remember.host.6 [host.])
  ({(const.u64.0x0000000000000001) (unit.intro meta.master.end)} smolcat.value.named_at [end.])
  ({[.end] [.out] [.host] core.truth} core.fold.bounded_u64 [result proof.])
  ([.proof] unsafe.discard unit.elim)
  [.result]
  ))
 
-(def program stdlib.lfm3-audio.remember.into : {((cap.own mem) val) ((cap.own mem) val) ((cap.own mem) val) (u64 val)} -> ((cap.own mem) val) =
- ([frame progress out work.]
+(def program stdlib.lfm3-audio.remember.into : {((cap.own mem) val) ((cap.own mem) val) ((cap.own mem) val) ((cap.own mem) val) (u64 val)} -> ((cap.own mem) val) =
+ ([frame progress codes out work.]
  ({[.work] (const.u64.0x00000000000000FF)} stdlib.models.memory.u64.add [padded.])
  ({[.padded] (const.u64.0x0000000000000100)} stdlib.models.memory.u64.div [blocks.])
  ({[.blocks]} stdlib.models.memory.grid [grid.])
- ({[.frame] [.progress] [.out] [.work] [.grid]} partial.stdlib.lfm3-audio.remember.host.5 [host.])
+ ({[.frame] [.progress] [.codes] [.out] [.work] [.grid]} partial.stdlib.lfm3-audio.remember.host.6 [host.])
  ({(const.u64.0x0000000000000001) (unit.intro meta.master.end)} smolcat.value.named_at [end.])
  ({[.end] [.out] [.host] core.truth} core.fold.bounded_u64 [result proof.])
  ([.proof] unsafe.discard unit.elim)
@@ -5061,7 +5090,7 @@
   ({[.v7] [.v19]} stdlib.models.resources.free-bf16-before [v20.])
   ({[.v20] [.text] (const.u64.0x0000000000000001)} stdlib.lfm3-audio.store-text.into [v21.])
   ({[.v18] [.v20] [.codes] (const.u64.0x000000000000000C)} stdlib.lfm3-audio.append-frame.into [v22.])
-  ({[.v18] [.v20] [.seen] (const.u64.0x000000000000000C)} stdlib.lfm3-audio.remember.into [v23.])
+  ({[.v18] [.v20] [.v22] [.seen] (const.u64.0x000000000000000C)} stdlib.lfm3-audio.remember.into [v23.])
   ([.v22] meta.master.complete-own [ready-24 sync-24.])
   ({[.v18] [.sync-24]} meta.master.after-own [v25.])
   ([.v23] meta.master.complete-own [ready-26 sync-26.])

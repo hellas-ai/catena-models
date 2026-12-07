@@ -1,4 +1,4 @@
-//! BF16 LFM3-Audio-2B inference with a Hex-owned mixed-generation loop.
+//! BF16 LFM3-Audio and LFM3-Omni inference with a Hex-owned mixed-generation loop.
 pub mod audio;
 mod gguf;
 
@@ -25,6 +25,7 @@ use crate::{
     qwen::fused::append_hex,
     spec::{Lfm3Config, ModelArchitecture, ModelConfig, WeightDtype, weight_specs},
     tokenizer::QwenTokenizer,
+    vision::{ImageEmbedding, VisionModel},
     weights::Weights,
 };
 
@@ -64,6 +65,7 @@ struct Assets {
     prompt: Prompt,
     window: Vec<f32>,
     rope: Vec<f32>,
+    vision: Option<PathBuf>,
 }
 
 fn require_fields(actual: &Json, expected: &Json, path: &str) -> Result<()> {
@@ -257,7 +259,7 @@ fn render_prompt(tokenizer: &QwenTokenizer, messages: &[Json]) -> Result<String>
     env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
     let source = tokenizer
         .chat_template()
-        .context("missing LFM3-Audio chat template")?;
+        .context("missing LFM3 chat template")?;
     let source = source
         .replace("{%- generation -%}", "")
         .replace("{%- endgeneration -%}", "");
@@ -266,6 +268,7 @@ fn render_prompt(tokenizer: &QwenTokenizer, messages: &[Json]) -> Result<String>
     Ok(template.render(minijinja::context! {
         messages, tools => Vec::<Json>::new(), add_generation_prompt => true,
         bos_token => tokenizer.bos_token(), eos_token => tokenizer.eos_token(),
+        enable_thinking => false,
     })?)
 }
 
@@ -273,7 +276,7 @@ fn render_prompt(tokenizer: &QwenTokenizer, messages: &[Json]) -> Result<String>
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Task {
     Chat = 0,
-    Asr = 1,
+    Text = 1,
     Tts = 2,
 }
 
@@ -387,6 +390,7 @@ impl Assets {
             prompt,
             window,
             rope,
+            vision: None,
         })
     }
 
@@ -423,8 +427,26 @@ impl Assets {
         } else {
             u64::MAX
         };
+        let omni = self.vision.is_some();
+        let (temp, penalty, window, top_k) = if omni {
+            (0.4_f32, 1.2_f32, 64_u64, 0_u64)
+        } else {
+            (1.0, 1.1, 4096, 128)
+        };
         let mut graph = include_str!("../catena/lfm3_audio.hex")
-            .replace("{{ENCODER_WMMA_MIN_ROWS}}", &format!("{min_rows:016X}"));
+            .replace("{{ENCODER_WMMA_MIN_ROWS}}", &format!("{min_rows:016X}"))
+            .replace("{{AUDIO_TEMP}}", &format!("{:08X}", temp.to_bits()))
+            .replace("{{AUDIO_PENALTY}}", &format!("{:08X}", penalty.to_bits()))
+            .replace("{{AUDIO_PENALTY_WINDOW}}", &format!("{window:016X}"))
+            .replace("{{AUDIO_TOP_K}}", &format!("{top_k:016X}"))
+            .replace(
+                "{{OMNI}}",
+                if omni {
+                    "0000000000000001"
+                } else {
+                    "0000000000000000"
+                },
+            );
         if dialect == GpuDialect::Hip {
             append_hex(&mut source, include_str!("../catena/lfm3_audio_vocab.hex"));
             graph = graph
@@ -432,6 +454,9 @@ impl Assets {
                 .replace("} lfm3.project.fast ", "} stdlib.lfm3-audio.vocab ");
         }
         append_hex(&mut source, &graph);
+        if omni {
+            append_hex(&mut source, include_str!("../catena/lfm3_multimodal.hex"));
+        }
         Ok(source)
     }
 }
@@ -455,6 +480,10 @@ impl Checkpoint {
         &self.0.root
     }
 
+    pub fn supports_images(&self) -> bool {
+        self.0.vision.is_some()
+    }
+
     pub fn compile(&self, dialect: GpuDialect) -> Result<catena_lang::runtime::RuntimeModule> {
         let source = self.0.source(dialect)?;
         catena::compile_sources(catena::runtime_sources(&source), dialect)
@@ -473,6 +502,7 @@ impl Checkpoint {
             prompt,
             window,
             rope,
+            vision,
             ..
         } = self.0;
         let mut seen = BTreeSet::new();
@@ -509,6 +539,8 @@ impl Checkpoint {
             tokenizer,
             prompt,
             window,
+            vision,
+            dialect,
         })
     }
 }
@@ -563,6 +595,8 @@ pub struct VoiceModel {
     tokenizer: QwenTokenizer,
     prompt: Prompt,
     window: Vec<f32>,
+    vision: Option<PathBuf>,
+    dialect: GpuDialect,
 }
 
 pub struct VoiceReply {
@@ -610,9 +644,9 @@ impl VoiceModel {
             .context("missing ASR audio placeholder")?;
         let prefix = self.tokenizer.encode_without_special_tokens(prefix)?;
         let suffix = self.tokenizer.encode_without_special_tokens(suffix)?;
-        let reply = self
-            .session(0)
-            .generate(&prefix, &suffix, Some(waveform), Task::Asr, None)?;
+        let reply =
+            self.session(0)
+                .generate(&prefix, &suffix, Some(waveform), None, Task::Text, None)?;
         Ok(reply.text)
     }
 
@@ -641,9 +675,85 @@ impl VoiceModel {
             .encode_without_special_tokens(&format!("{prompt}<|audio_start|>"))?;
         let reply = self
             .session(seed)
-            .generate(&prompt, &[], None, Task::Tts, None)?;
+            .generate(&prompt, &[], None, None, Task::Tts, None)?;
         ensure!(!reply.samples.is_empty(), "TTS returned no speech");
         Ok(reply.samples)
+    }
+
+    pub fn answer_image(
+        &self,
+        path: &Path,
+        question: Option<&str>,
+        waveform: Option<&[f32]>,
+        speak: bool,
+        seed: u64,
+    ) -> Result<VoiceReply> {
+        let projector = self
+            .vision
+            .as_deref()
+            .context("image input requires LFM3-Omni")?;
+        let instruction = if speak {
+            "Respond with interleaved text and audio."
+        } else {
+            "Respond with text."
+        };
+        let mut content = vec![json!({"type":"image"})];
+        if let Some(question) = question {
+            content.push(json!({"type":"text","text":question}));
+        }
+        if waveform.is_some() {
+            content.push(json!({"type":"audio"}));
+        }
+        let mut rendered = render_prompt(
+            &self.tokenizer,
+            &[
+                json!({"role":"system","content":instruction}),
+                json!({"role":"user","content":content}),
+            ],
+        )?;
+        if speak {
+            rendered.push_str("<|mixed_start|>");
+        }
+        let encode = |s: &str| self.tokenizer.encode_without_special_tokens(s);
+        let (front, end) = if waveform.is_some() {
+            let (front, end) = rendered
+                .split_once("<|audio|>")
+                .context("missing audio placeholder")?;
+            ensure!(!end.contains("<|audio|>"), "extra audio placeholder");
+            (front, end)
+        } else {
+            ensure!(
+                !rendered.contains("<|audio|>"),
+                "unexpected audio placeholder"
+            );
+            (rendered.as_str(), "")
+        };
+        let image_token = self.tokenizer.special_token_id("<|image|>")?;
+        let mut prefix = encode(front)?;
+        let suffix = encode(end)?;
+        let start = prefix
+            .iter()
+            .position(|&id| id == image_token)
+            .context("missing image placeholder")?;
+        ensure!(
+            !prefix[start + 1..].contains(&image_token) && !suffix.contains(&image_token),
+            "extra image placeholder"
+        );
+        let vision = VisionModel::load_gguf(projector, self.dialect, None)?;
+        let image = vision.encode_image(path)?;
+        prefix.splice(
+            start..start + 1,
+            std::iter::repeat_n(image_token, image.token_count()),
+        );
+        let task = if speak { Task::Chat } else { Task::Text };
+        self.session(seed).generate(
+            &prefix,
+            &suffix,
+            waveform,
+            Some((&image, start)),
+            task,
+            None,
+        )
     }
 
     fn main_ref(&self, binding: &Binding) -> Result<MemRef<'_>> {
@@ -680,7 +790,14 @@ impl VoiceSession<'_> {
         } else {
             &prompt.later_prefix
         };
-        self.generate(prefix, &prompt.suffix, Some(waveform), Task::Chat, timings)
+        self.generate(
+            prefix,
+            &prompt.suffix,
+            Some(waveform),
+            None,
+            Task::Chat,
+            timings,
+        )
     }
 
     fn generate(
@@ -688,6 +805,7 @@ impl VoiceSession<'_> {
         prefix: &[u64],
         suffix: &[u64],
         waveform: Option<&[f32]>,
+        image: Option<(&ImageEmbedding, usize)>,
         task: Task,
         mut timings: Option<&mut ReplyTimings>,
     ) -> Result<VoiceReply> {
@@ -740,7 +858,7 @@ impl VoiceSession<'_> {
                 timings.audio_encoder = start.elapsed();
             }
             let (front, end);
-            let (prefix, suffix) = if task == Task::Chat {
+            let (prefix, suffix) = if task == Task::Chat && image.is_none() {
                 let cached = &model.chat_embeddings;
                 let prefix = if self.position == 0 {
                     &cached.first_prefix
@@ -759,6 +877,19 @@ impl VoiceSession<'_> {
             )?)?
         } else {
             embed_tokens(&model.runtime, &model.artifact, embeddings, prefix)?
+        };
+        let prompt = if let Some((image, start)) = image {
+            one_buffer(model.artifact.exec_values(
+                "qwen3.mm-insert-image",
+                vec![
+                    prompt.into(),
+                    image.values.as_ref().into(),
+                    (start as u64).into(),
+                    (image.width as u64).into(),
+                ],
+            )?)?
+        } else {
+            prompt
         };
         let generation = model
             .bindings
@@ -873,8 +1004,8 @@ impl VoiceSession<'_> {
             bail!("invalid LFM3-Audio generation outputs");
         };
         ensure!(
-            task != Task::Asr || frames == 0,
-            "ASR returned unexpected speech"
+            task != Task::Text || frames == 0,
+            "text-only inference returned unexpected speech"
         );
         let text = if texts == 0 {
             String::new()
