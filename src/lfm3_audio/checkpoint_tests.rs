@@ -58,7 +58,8 @@ fn device_schedule_handles_eos_and_the_reply_budget() -> Result<()> {
 #[test]
 #[ignore = "requires the Hugging Face checkpoint, GPU toolchain, and GPU"]
 fn checkpoint_stages_match_reference() -> Result<()> {
-    let Checkpoint(mut assets) = Checkpoint::resolve()?;
+    let source = std::env::var("LFM3_AUDIO_TEST_MODEL").ok();
+    let Checkpoint(mut assets) = Checkpoint::resolve_model(source.as_deref().unwrap_or(REPO))?;
     let dialect = crate::model::configured_gpu_dialect()?;
     let mut source = assets.source(dialect)?;
     for entry in [
@@ -135,7 +136,7 @@ fn checkpoint_stages_match_reference() -> Result<()> {
     )?;
     let spectra = run(
         "lfm3-audio.decode",
-        &mut assets.codec,
+        assets.codec.as_mut().unwrap_or(&mut assets.main),
         &assets.bindings.decode,
         vec![
             runtime.mem_u64(&(0..12).collect::<Vec<_>>())?.into(),

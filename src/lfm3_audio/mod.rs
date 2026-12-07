@@ -1,5 +1,6 @@
 //! BF16 LFM3-Audio-2B inference with a Hex-owned mixed-generation loop.
 pub mod audio;
+mod gguf;
 
 #[cfg(test)]
 mod checkpoint_tests;
@@ -58,10 +59,11 @@ struct Assets {
     backbone: Vec<Binding>,
     bindings: Bindings,
     main: Weights,
-    codec: Weights,
+    codec: Option<Weights>,
     tokenizer: QwenTokenizer,
     prompt: Prompt,
     window: Vec<f32>,
+    rope: Vec<f32>,
 }
 
 fn require_fields(actual: &Json, expected: &Json, path: &str) -> Result<()> {
@@ -78,34 +80,35 @@ fn require_fields(actual: &Json, expected: &Json, path: &str) -> Result<()> {
     Ok(())
 }
 
+const LAYERS: [&str; 24] = [
+    "conv",
+    "conv",
+    "full_attention",
+    "conv",
+    "sliding_attention",
+    "conv",
+    "full_attention",
+    "conv",
+    "sliding_attention",
+    "conv",
+    "full_attention",
+    "conv",
+    "sliding_attention",
+    "conv",
+    "full_attention",
+    "conv",
+    "sliding_attention",
+    "conv",
+    "full_attention",
+    "conv",
+    "sliding_attention",
+    "conv",
+    "full_attention",
+    "conv",
+];
+
 fn config(root: &Path) -> Result<ModelConfig> {
     let model: Json = read_json(root.join("config.json"))?;
-    let layers = [
-        "conv",
-        "conv",
-        "full_attention",
-        "conv",
-        "sliding_attention",
-        "conv",
-        "full_attention",
-        "conv",
-        "sliding_attention",
-        "conv",
-        "full_attention",
-        "conv",
-        "sliding_attention",
-        "conv",
-        "full_attention",
-        "conv",
-        "sliding_attention",
-        "conv",
-        "full_attention",
-        "conv",
-        "sliding_attention",
-        "conv",
-        "full_attention",
-        "conv",
-    ];
     require_fields(
         &model,
         &json!({
@@ -117,7 +120,7 @@ fn config(root: &Path) -> Result<ModelConfig> {
                 "intermediate_size":7680,"num_hidden_layers":24,
                 "num_attention_heads":16,"num_key_value_heads":4,"head_dim":128,
                 "norm_eps":1e-5,"use_sandwich_norm":true,"tie_word_embeddings":true,
-                "conv_L_cache":7,"conv_bias":false,"sliding_window":256,"layer_types":layers,
+                "conv_L_cache":7,"conv_bias":false,"sliding_window":256,"layer_types":LAYERS,
                 "rope_parameters":{
                     "full_attention":{"rope_theta":1000000.0,"rope_type":"default","partial_rotary_factor":0.5},
                     "sliding_attention":{"rope_theta":10000,"rope_type":"default"}
@@ -160,16 +163,20 @@ fn config(root: &Path) -> Result<ModelConfig> {
         "generation",
     )?;
 
+    model_config()
+}
+
+fn model_config() -> Result<ModelConfig> {
     let mut cfg = ModelConfig::qwen3_0_6b();
     cfg.architecture = ModelArchitecture::Lfm3;
     cfg.model_name = Some(REPO.into());
     cfg.lfm3 = Some(Lfm3Config {
         causal_attention: true,
-        kv_heads: layers
+        kv_heads: LAYERS
             .iter()
             .map(|t| if *t == "conv" { 0 } else { 4 })
             .collect(),
-        sliding_layers: layers.iter().map(|t| *t == "sliding_attention").collect(),
+        sliding_layers: LAYERS.iter().map(|t| *t == "sliding_attention").collect(),
         sliding_window: 256,
         sliding_rope_theta: 10_000.0,
         conv_kernel: 7,
@@ -177,7 +184,7 @@ fn config(root: &Path) -> Result<ModelConfig> {
     cfg.vocabulary_size = 128000;
     cfg.hidden_size = 2048;
     cfg.intermediate_size = 7680;
-    cfg.num_layers = layers.len();
+    cfg.num_layers = LAYERS.len();
     cfg.num_attention_heads = 16;
     cfg.num_key_value_heads = 4;
     cfg.head_dim = 128;
@@ -360,16 +367,26 @@ impl Assets {
         let window = codec.host_f32("decoder.istft.window")?;
         let tokenizer = QwenTokenizer::from_hf_files(&root)?;
         let prompt = Prompt::new(&tokenizer)?;
+        let rope = (0..config.head_dim / 2)
+            .map(|pair| {
+                if pair < config.head_dim / 4 {
+                    1.0
+                } else {
+                    1e30
+                }
+            })
+            .collect();
         Ok(Self {
             root,
             config,
             backbone,
             bindings,
             main,
-            codec,
+            codec: Some(codec),
             tokenizer,
             prompt,
             window,
+            rope,
         })
     }
 
@@ -426,6 +443,14 @@ impl Checkpoint {
         Ok(Self(Assets::open(resolve_model_files(REPO, FILES)?)?))
     }
 
+    pub fn resolve_model(model: &str) -> Result<Self> {
+        if model == REPO {
+            Self::resolve()
+        } else {
+            Ok(Self(gguf::resolve(model)?))
+        }
+    }
+
     pub fn directory(&self) -> &Path {
         &self.0.root
     }
@@ -440,7 +465,6 @@ impl Checkpoint {
         let mut runtime = Runtime::new(dialect)?;
         let artifact = runtime.load(module)?;
         let Assets {
-            config,
             backbone,
             bindings,
             mut main,
@@ -448,6 +472,7 @@ impl Checkpoint {
             tokenizer,
             prompt,
             window,
+            rope,
             ..
         } = self.0;
         let mut seen = BTreeSet::new();
@@ -461,21 +486,11 @@ impl Checkpoint {
                 main.prepare_tensor(&runtime, &b.0, b.2)?;
             }
         }
+        let decoder = codec.as_mut().unwrap_or(&mut main);
         for b in &bindings.decode {
-            codec.prepare_tensor(&runtime, &b.0, b.2)?;
+            decoder.prepare_tensor(&runtime, &b.0, b.2)?;
         }
-        // The text graph divides full-attention frequencies by this shared mask.
-        let rope = runtime.mem_f32(
-            &(0..config.head_dim / 2)
-                .map(|pair| {
-                    if pair < config.head_dim / 4 {
-                        1.0
-                    } else {
-                        1e30
-                    }
-                })
-                .collect::<Vec<_>>(),
-        )?;
+        let rope = runtime.mem_f32(&rope)?;
         let embeddings = main.gpu_ref(&backbone[0].0)?;
         let chat_embeddings = PromptEmbeddings {
             first_prefix: embed_tokens(&runtime, &artifact, embeddings, &prompt.first_prefix)?,
@@ -540,7 +555,7 @@ pub struct VoiceModel {
     runtime: Runtime,
     artifact: Artifact,
     main: Weights,
-    codec: Weights,
+    codec: Option<Weights>,
     backbone: Vec<Binding>,
     bindings: Bindings,
     rope: MemOwn,
@@ -878,8 +893,9 @@ impl VoiceSession<'_> {
             Vec::new()
         } else {
             let mut args = vec![codes.into(), frames.into()];
+            let decoder = model.codec.as_ref().unwrap_or(&model.main);
             for b in &model.bindings.decode {
-                args.push(model.codec.gpu_ref(&b.0)?.into());
+                args.push(decoder.gpu_ref(&b.0)?.into());
             }
             let output = model
                 .artifact

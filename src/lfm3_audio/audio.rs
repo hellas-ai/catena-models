@@ -12,7 +12,7 @@ pub const MELS: usize = 128;
 pub const SPECTRUM: usize = 1282;
 pub const SAMPLES_PER_CODE: usize = 1920;
 
-fn hann(i: usize, n: usize) -> f32 {
+pub(super) fn hann(i: usize, n: usize) -> f32 {
     0.5 - 0.5 * (std::f64::consts::TAU * i as f64 / n as f64).cos() as f32
 }
 

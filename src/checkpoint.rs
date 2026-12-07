@@ -49,7 +49,7 @@ impl GgufDtype {
         }
     }
 
-    fn element_size(self) -> usize {
+    pub(crate) fn element_size(self) -> usize {
         match self {
             Self::F32 => 4,
             Self::Bf16 | Self::F16 => 2,
@@ -58,10 +58,10 @@ impl GgufDtype {
 }
 
 #[derive(Debug, Clone)]
-struct TensorInfo {
-    shape: Vec<usize>,
-    dtype: GgufDtype,
-    relative_offset: usize,
+pub(crate) struct TensorInfo {
+    pub(crate) shape: Vec<usize>,
+    pub(crate) dtype: GgufDtype,
+    pub(crate) relative_offset: usize,
 }
 
 #[derive(Debug, Default)]
@@ -1178,7 +1178,7 @@ impl ValueType {
     }
 }
 
-fn parse_gguf(bytes: &[u8]) -> Result<(usize, HashMap<String, TensorInfo>)> {
+pub(crate) fn parse_gguf(bytes: &[u8]) -> Result<(usize, HashMap<String, TensorInfo>)> {
     ensure!(
         cfg!(target_endian = "little"),
         "GGUF zero-copy requires a little-endian host"

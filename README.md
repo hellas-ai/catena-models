@@ -485,6 +485,10 @@ turn. Use `/reset` to clear the conversation or `/quit` to exit. Install the
 PipeWire command-line tools `pw-record` and `pw-play` for interactive mode.
 Voice chat supports English and records at most 30 seconds per turn.
 
+Select the llama.cpp BF16 GGUF pair with `--model LiquidAI/LFM3-Audio-2B-GGUF:BF16`.
+The example downloads the matching audio companion through Hugging Face and
+uses the tokenizer and chat template embedded in the model GGUF.
+
 For a headless run, pass a 16 kHz WAV file. Repeat `--input-wav` to send
 multiple turns through one session. `--output-wav` saves the last reply at
 24 kHz. WAV input length is governed by the model's 8,192-position context
