@@ -178,15 +178,32 @@ cargo run -r -- --model LiquidAI/LFM3-1.7B-GGUF:BF16 --prompt 'The capital of Fr
 cargo run -r -- --model LiquidAI/LFM3-1.7B-GGUF:BF16 --serve --ctx-size 4096 --port 8000
 ```
 
-HIP WMMA and CUDA `mma.sync` accelerate batched projections and attention.
+HIP WMMA and CUDA `mma.sync` accelerate batched text and vision projections,
+feed-forward layers, and tiled attention.
 Set `CATENA_GPU_DIALECT=cuda` for NVIDIA sm_80+ GPUs, including the VL model.
-Single-token decode
+Single-token BF16 decode
 uses portable F32 reductions, without packed BF16 dot instructions. Use
 `--no-wmma-prefill` for the SIMT comparison path. The model reads layer types,
 sliding windows, RoPE factors, tokenizer, and chat template from GGUF. Sessions
 retain convolution history and attention caches across appended prompts and
-checkpoint/resume. Audio and omni models are deferred. CUDA compilation is
-checked offline; CUDA execution and performance remain unverified on hardware.
+checkpoint/resume. The `lfm3` binary supports Audio and Omni. CUDA compilation
+is checked offline.
+
+The official LFM3 text and VL FP8 and NVFP4 safetensors default to BF16
+inference. On CUDA, select the matching `--prefill-dtype` to use native
+low-precision matrix instructions. FP8 uses E4M3 for batched feed-forward
+and attention projections on SM89 or newer and keeps BF16 copies of those weights
+for single-token decode. NVFP4 uses packed ModelOpt feed-forward weights during
+prefill and decode on Blackwell SM120 with CUDA 12.8 or later. Both modes use
+BF16 operands for attention score and value products, and BF16 storage for the
+KV caches and VL vision weights.
+
+```bash
+CATENA_GPU_DIALECT=cuda cargo run -r -- --model LiquidAI/LFM3-1.7B-FP8 --prefill-dtype fp8 --prompt 'The capital of France is' -n 16
+CATENA_GPU_DIALECT=cuda cargo run -r -- --model LiquidAI/LFM3-1.7B-NVFP4 --prefill-dtype nvfp4 --prompt 'The capital of France is' -n 16
+CATENA_GPU_DIALECT=cuda cargo run -r -- --model LiquidAI/LFM3-VL-2B-FP8 --prefill-dtype fp8 --image cats.jpg --prompt 'How many cats are shown?'
+CATENA_GPU_DIALECT=cuda cargo run -r -- --model LiquidAI/LFM3-VL-2B-NVFP4 --prefill-dtype nvfp4 --image cats.jpg --prompt 'How many cats are shown?'
+```
 
 The CLI takes a raw text prefix; server requests use the embedded chat template,
 including its BOS token and optional thinking. The server's existing greedy
@@ -529,8 +546,10 @@ cargo run --release --bin lfm3 -- \
 Pass `--timings` in chat mode to report reused context positions, newly
 prefilled rows, and time spent in the audio encoder, backbone, generation,
 and speech decoder. Timed runs synchronize at the inference stage boundaries.
-HIP uses online BF16 WMMA attention for audio encoding and full backbone
-attention when prefill has at least 125 rows. Four-slot generation batches
+Audio and Omni use batched matrix-core projections on HIP and CUDA. HIP uses
+online BF16 WMMA attention for audio encoding and full backbone attention
+when prefill has at least 125 rows. CUDA uses the regular tiled language
+attention path and the reference audio encoder attention. Four-slot generation batches
 limit work after the reply ends.
 
 Use `--tts` to synthesize text directly to a mono 24 kHz WAV file. The

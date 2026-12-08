@@ -1,14 +1,17 @@
 //! LFM3 text graphs with model-specific projections and shared attention helpers.
 use crate::{
-    catena::{InferenceOptions, KernelKind, definitions},
+    catena::{InferenceOptions, KernelKind, PrefillDtype, definitions},
     qwen::{c, call, header},
     spec::{ModelConfig, weight_specs},
 };
 use anyhow::{Result, ensure};
 use std::fmt::Write;
+pub(crate) mod native;
 const OWN: &str = "((cap.own mem) val)";
 const REF: &str = "((cap.ref mem) val)";
 const U: &str = "(u64 val)";
+const ACC_BRANCH_YES: &str = "((master.predicate prop.IsTrue) |-)";
+const ACC_BRANCH_NO: &str = "(({(master.predicate prop.IsTrue)} stdlib.prelude.prop.Not) |-)";
 
 pub(crate) fn validate(cfg: &ModelConfig, options: InferenceOptions) -> Result<()> {
     cfg.validate()?;
@@ -16,6 +19,28 @@ pub(crate) fn validate(cfg: &ModelConfig, options: InferenceOptions) -> Result<(
         options.kernels == KernelKind::Fused,
         "LFM3 requires --kernels fused"
     );
+    if options.prefill_dtype != PrefillDtype::Bf16 {
+        ensure!(
+            options.wmma_prefill,
+            "LFM3 FP8 and NVFP4 require matrix-core prefill"
+        );
+        let tile = if options.prefill_dtype == PrefillDtype::Fp8 {
+            128
+        } else {
+            64
+        };
+        ensure!(
+            [
+                cfg.hidden_size,
+                cfg.intermediate_size,
+                cfg.query_size(),
+                cfg.key_value_size()
+            ]
+            .iter()
+            .all(|n| n.is_multiple_of(tile)),
+            "LFM3 low-precision matrix widths must be multiples of {tile}"
+        );
+    }
     let l = cfg.lfm3.as_ref().unwrap();
     ensure!(
         cfg.num_attention_heads.is_multiple_of(8),
@@ -314,6 +339,11 @@ fn source_impl(
     emit_convolution(&mut s, cfg, options.wmma_prefill);
     emit_gate(&mut s, cfg, options.wmma_prefill);
     emit_qkvg(&mut s, cfg, options.wmma_prefill);
+    match options.prefill_dtype {
+        PrefillDtype::Bf16 => (),
+        PrefillDtype::Fp8 => native::append_fp8(&mut s, cfg),
+        PrefillDtype::Nvfp4 => native::append_nvfp4(&mut s),
+    }
     let specs = weight_specs(cfg)?;
     let weight = |name: &str| {
         format!(
@@ -356,6 +386,7 @@ fn source_impl(
     let names = (0..specs.len())
         .map(|i| format!("w{i}"))
         .collect::<Vec<_>>();
+    let native_names = native::arguments(&specs, options.prefill_dtype);
     let mut args = vec![
         if embeddings {
             ("input", OWN)
@@ -367,7 +398,7 @@ fn source_impl(
         ("capacity", U),
         ("start", U),
     ];
-    args.extend(names.iter().map(|n| (n.as_str(), REF)));
+    args.extend(names.iter().chain(&native_names).map(|n| (n.as_str(), REF)));
     header(
         &mut s,
         if embeddings {
@@ -439,17 +470,15 @@ fn source_impl(
             );
             e.free(&conv, &out, "bf16")
         } else {
-            let grouped = e.op(
-                &[
-                    &input,
-                    &w("attn_q"),
-                    &w("attn_k"),
-                    &w("attn_v"),
-                    &w("attn_gate"),
-                    &rows,
-                ],
-                "lfm3.qkvg",
-            );
+            let (query, key, value, gate) = (w("attn_q"), w("attn_k"), w("attn_v"), w("attn_gate"));
+            let mut args = vec![input.as_str(), &query, &key, &value, &gate, &rows];
+            let fp8 = [&query, &key, &value].map(|w| [format!("{w}-fp8"), format!("{w}-scales")]);
+            let grouped = if options.prefill_dtype == PrefillDtype::Fp8 {
+                args.extend(fp8.iter().flatten().map(String::as_str));
+                e.op(&args, "lfm3.fp8.qkvg")
+            } else {
+                e.op(&args, "lfm3.qkvg")
+            };
             let base = e.op(
                 &[
                     "capacity",
@@ -505,11 +534,13 @@ fn source_impl(
             let context = e.free(&grouped, &context, "bf16");
             let context = e.free(&q, &context, "bf16");
             let context = e.free(&gate, &context, "bf16");
-            let out = e.project(
+            let out = project_weight(
+                &mut e,
                 &context,
                 &w("attn_output"),
                 cfg.query_size(),
                 cfg.hidden_size,
+                (options.prefill_dtype == PrefillDtype::Fp8).then_some("lfm3.fp8.attention-out"),
             );
             e.free(&context, &out, "bf16")
         };
@@ -531,17 +562,46 @@ fn source_impl(
             &w("post_attention_norm"),
             &w("ffn_norm"),
         );
-        let gated = e.op(
-            &[&ffn, &w("ffn_gate"), &w("ffn_up"), &layer_rows],
-            "lfm3.gate",
-        );
+        let (gate, up, down) = (w("ffn_gate"), w("ffn_up"), w("ffn_down"));
+        let (hidden_size, intermediate_size) = (c(cfg.hidden_size), c(cfg.intermediate_size));
+        let gated = match options.prefill_dtype {
+            PrefillDtype::Bf16 => e.op(&[&ffn, &gate, &up, &layer_rows], "lfm3.gate"),
+            PrefillDtype::Fp8 => e.op(
+                &[
+                    &ffn,
+                    &gate,
+                    &up,
+                    &layer_rows,
+                    &format!("{gate}-fp8"),
+                    &format!("{gate}-scales"),
+                    &format!("{up}-fp8"),
+                    &format!("{up}-scales"),
+                    &hidden_size,
+                    &intermediate_size,
+                ],
+                "lfm3.fp8.gate",
+            ),
+            PrefillDtype::Nvfp4 => e.op(
+                &[&ffn, &gate, &up, &hidden_size, &intermediate_size],
+                "stdlib.lfm3.nvfp4.gate",
+            ),
+        };
         let gated = e.free(&ffn, &gated, "bf16");
-        let down = e.project(
-            &gated,
-            &w("ffn_down"),
-            cfg.intermediate_size,
-            cfg.hidden_size,
-        );
+        let down = if options.prefill_dtype == PrefillDtype::Nvfp4 {
+            e.op(
+                &[&gated, &down, &intermediate_size, &hidden_size],
+                "stdlib.lfm3.nvfp4.down",
+            )
+        } else {
+            project_weight(
+                &mut e,
+                &gated,
+                &down,
+                cfg.intermediate_size,
+                cfg.hidden_size,
+                (options.prefill_dtype == PrefillDtype::Fp8).then_some("lfm3.fp8.down"),
+            )
+        };
         let down = e.free(&gated, &down, "bf16");
         let next_weight = if layer + 1 < cfg.num_layers {
             weight(&format!("blk.{}.attn_norm.weight", layer + 1))
@@ -596,6 +656,29 @@ fn source_impl(
     Ok(s)
 }
 
+fn project_weight(
+    e: &mut Emit<'_>,
+    input: &str,
+    weight: &str,
+    features: usize,
+    outputs: usize,
+    fp8: Option<&str>,
+) -> String {
+    if let Some(op) = fp8 {
+        e.op(
+            &[
+                input,
+                weight,
+                &format!("{weight}-fp8"),
+                &format!("{weight}-scales"),
+            ],
+            op,
+        )
+    } else {
+        e.project(input, weight, features, outputs)
+    }
+}
+
 /// Add an embedding-input entrypoint while retaining the ordinary text graph.
 /// Image and text rows share the same linear RoPE positions and decoder state.
 pub(crate) fn multimodal_source(cfg: &ModelConfig, options: InferenceOptions) -> Result<String> {
@@ -614,7 +697,8 @@ pub(crate) fn multimodal_source(cfg: &ModelConfig, options: InferenceOptions) ->
     let names = (0..specs.len())
         .map(|i| format!("w{i}"))
         .collect::<Vec<_>>();
-    args.extend(names.iter().map(|n| (n.as_str(), REF)));
+    let native_names = native::arguments(&specs, options.prefill_dtype);
+    args.extend(names.iter().chain(&native_names).map(|n| (n.as_str(), REF)));
     let mut entry = String::new();
     header(
         &mut entry,
@@ -1428,6 +1512,41 @@ fn emit_qkvg(s: &mut String, cfg: &ModelConfig, fast: bool) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[ignore = "compiles CUDA source for an official checkpoint from Hugging Face"]
+    fn native_projection_graph_compiles() -> anyhow::Result<()> {
+        use crate::catena::{InferenceOptions, PrefillDtype, compile_sources, runtime_sources};
+        use catena_lang::runtime::GpuDialect;
+
+        let repo = std::env::var("LFM3_NATIVE_CHECKPOINT")?;
+        let (dtype, instruction) = if repo.ends_with("-FP8") {
+            (
+                PrefillDtype::Fp8,
+                "mma.sync.aligned.m16n8k32.row.col.f32.e4m3",
+            )
+        } else {
+            assert!(repo.ends_with("-NVFP4"));
+            (PrefillDtype::Nvfp4, "mma.sync.aligned.kind::mxf4nvf4")
+        };
+        let checkpoint = crate::hfhub::download_model(&repo)?;
+        let crate::hfhub::HubCheckpoint::Safetensors { path, config } = checkpoint else {
+            anyhow::bail!("expected an official LFM3 safetensors checkpoint");
+        };
+        let root = crate::hfhub::read_json(path.with_file_name("config.json"))?;
+        crate::lfm3_checkpoint::validate_checkpoint_mode(&root, dtype)?;
+        let options = InferenceOptions::default()
+            .with_wmma_prefill(true)
+            .with_prefill_dtype(dtype);
+        let source = if repo.contains("-VL-") {
+            super::multimodal_source(&config, options)?
+        } else {
+            super::source(&config, options)?
+        };
+        let module = compile_sources(runtime_sources(&source), GpuDialect::Cuda)?;
+        assert!(module.source.contains(instruction), "missing {instruction}");
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires LFM3_VL_GGUF pointing to the cached BF16 language checkpoint"]
     fn multimodal_graph_compiles() -> anyhow::Result<()> {

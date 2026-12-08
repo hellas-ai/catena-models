@@ -3,6 +3,7 @@ mod config;
 mod graph;
 pub mod image;
 mod kernels;
+mod lfm3_checkpoint;
 pub(crate) mod video;
 pub use config::{ImageResize, VisionConfig, VisionKind};
 
@@ -20,13 +21,19 @@ use std::{collections::BTreeMap, path::Path, rc::Rc, time::Instant};
 pub struct VisionModel {
     runtime: Runtime,
     artifact: Artifact,
-    checkpoint: Checkpoint,
-    weights: Vec<crate::checkpoint::TensorView>,
-    converted: BTreeMap<usize, MemOwn>,
+    weights: VisionWeights,
     zero: MemOwn,
     frequencies: MemOwn,
     config: VisionConfig,
     dialect: GpuDialect,
+}
+enum VisionWeights {
+    Gguf {
+        checkpoint: Checkpoint,
+        views: Vec<crate::checkpoint::TensorView>,
+        converted: BTreeMap<usize, MemOwn>,
+    },
+    Safetensors(Vec<MemOwn>),
 }
 pub struct ImageEmbedding {
     pub(crate) kind: VisionKind,
@@ -89,16 +96,8 @@ impl VisionModel {
         };
         let checkpoint = Checkpoint::open_inventory(path, &specs, None, auxiliary, dialect)
             .context("loading vision/projector GGUF (convert quantized projectors with --mmproj --outtype bf16)")?;
-        let mut names: Vec<_> = specs.iter().map(|s| s.gguf_name.clone()).collect();
-        names.push("__zero".into());
-        let source = if video {
-            kernels::video_source(&config, &names)
-        } else {
-            kernels::source(&config, &names)
-        };
-        let (runtime, artifact) =
-            crate::catena::load_runtime(crate::catena::runtime_sources(&source), dialect)
-                .context("compiling vision encoder/projector graph")?;
+        let names = specs.iter().map(|s| s.gguf_name.clone()).collect();
+        let (runtime, artifact) = load_graph(&config, names, dialect, video)?;
         let weights = specs
             .iter()
             .map(|s| checkpoint.tensor_view(s))
@@ -120,6 +119,49 @@ impl VisionModel {
                 converted.insert(i, mem);
             }
         }
+        Self::with_weights(
+            runtime,
+            artifact,
+            VisionWeights::Gguf {
+                checkpoint,
+                views: weights,
+                converted,
+            },
+            config,
+            dialect,
+        )
+    }
+
+    pub fn load_lfm3_safetensors(
+        path: &Path,
+        dialect: GpuDialect,
+        max_pixels: Option<usize>,
+    ) -> Result<Self> {
+        let mut config = lfm3_checkpoint::config(path)?;
+        if let Some(max) = max_pixels {
+            config.max_pixels = max;
+        }
+        config.validate()?;
+        let shapes = config.lfm3_shapes();
+        let names = shapes.iter().map(|(name, _)| name.clone()).collect();
+        let (runtime, artifact) = load_graph(&config, names, dialect, false)?;
+        let weights = lfm3_checkpoint::load_weights(path, &shapes, &runtime)?;
+        Self::with_weights(
+            runtime,
+            artifact,
+            VisionWeights::Safetensors(weights),
+            config,
+            dialect,
+        )
+    }
+
+    fn with_weights(
+        runtime: Runtime,
+        artifact: Artifact,
+        weights: VisionWeights,
+        config: VisionConfig,
+        dialect: GpuDialect,
+    ) -> Result<Self> {
         let zero_width = if config.kind == VisionKind::Lfm3 {
             (4 * config.hidden_size)
                 .max(config.intermediate_size)
@@ -136,9 +178,7 @@ impl VisionModel {
         Ok(Self {
             runtime,
             artifact,
-            checkpoint,
             weights,
-            converted,
             zero,
             frequencies,
             config,
@@ -251,15 +291,24 @@ impl VisionModel {
         if self.config.kind == VisionKind::Lfm3 {
             args.push((patches.grid[2] as u64).into());
         }
-        for (i, tensor) in self.weights.iter().enumerate() {
-            args.push(
-                if let Some(mem) = self.converted.get(&i) {
-                    mem.as_ref()
-                } else {
-                    self.checkpoint.gpu_ref(tensor)?
+        match &self.weights {
+            VisionWeights::Gguf {
+                checkpoint,
+                views,
+                converted,
+            } => {
+                for (i, tensor) in views.iter().enumerate() {
+                    let mem = if let Some(mem) = converted.get(&i) {
+                        mem.as_ref()
+                    } else {
+                        checkpoint.gpu_ref(tensor)?
+                    };
+                    args.push(mem.into());
                 }
-                .into(),
-            );
+            }
+            VisionWeights::Safetensors(weights) => {
+                args.extend(weights.iter().map(|mem| mem.as_ref().into()))
+            }
         }
         args.push(self.zero.as_ref().into());
         let started = Instant::now();
@@ -279,6 +328,22 @@ impl VisionModel {
             dialect: self.dialect,
         })
     }
+}
+
+fn load_graph(
+    config: &VisionConfig,
+    mut names: Vec<String>,
+    dialect: GpuDialect,
+    video: bool,
+) -> Result<(Runtime, Artifact)> {
+    names.push("__zero".into());
+    let source = if video {
+        kernels::video_source(config, &names)
+    } else {
+        kernels::source(config, &names)
+    };
+    crate::catena::load_runtime(crate::catena::runtime_sources(&source), dialect)
+        .context("compiling vision encoder/projector graph")
 }
 
 pub(crate) struct ImageSpan {

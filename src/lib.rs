@@ -4,6 +4,7 @@ pub mod flux;
 pub mod hfhub;
 mod lfm3;
 pub mod lfm3_audio;
+mod lfm3_checkpoint;
 pub mod model;
 pub mod omnivoice;
 pub mod phonon;

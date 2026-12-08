@@ -260,6 +260,32 @@ impl VisionConfig {
         &self,
         inventory: &HashMap<String, (Vec<usize>, GgufDtype)>,
     ) -> Result<Vec<TensorSpec>> {
+        self.lfm3_shapes()
+            .into_iter()
+            .map(|(name, shape)| {
+                let (actual, dtype) = inventory
+                    .get(&name)
+                    .with_context(|| format!("missing vision tensor {name}"))?;
+                ensure!(
+                    *actual == shape,
+                    "{name}: expected {shape:?}, found {actual:?}"
+                );
+                Ok(TensorSpec {
+                    name: name.clone(),
+                    gguf_name: name,
+                    dtype: match dtype {
+                        GgufDtype::F16 => WeightDtype::F16,
+                        GgufDtype::F32 => WeightDtype::F32,
+                        GgufDtype::Bf16 => WeightDtype::Bf16,
+                    },
+                    shape,
+                    sources: vec![],
+                })
+            })
+            .collect()
+    }
+
+    pub(super) fn lfm3_shapes(&self) -> Vec<(String, Vec<usize>)> {
         let h = self.hidden_size;
         let f = self.intermediate_size;
         let d = h / self.heads;
@@ -314,27 +340,5 @@ impl VisionConfig {
             }
         }
         tensors
-            .into_iter()
-            .map(|(name, shape)| {
-                let (actual, dtype) = inventory
-                    .get(&name)
-                    .with_context(|| format!("missing vision tensor {name}"))?;
-                ensure!(
-                    *actual == shape,
-                    "{name}: expected {shape:?}, found {actual:?}"
-                );
-                Ok(TensorSpec {
-                    name: name.clone(),
-                    gguf_name: name,
-                    dtype: match dtype {
-                        GgufDtype::F16 => WeightDtype::F16,
-                        GgufDtype::F32 => WeightDtype::F32,
-                        GgufDtype::Bf16 => WeightDtype::Bf16,
-                    },
-                    shape,
-                    sources: vec![],
-                })
-            })
-            .collect()
     }
 }

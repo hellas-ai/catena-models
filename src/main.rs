@@ -33,7 +33,7 @@ struct Args {
     #[arg(long, default_value_t = true, action = clap::ArgAction::SetTrue, conflicts_with = "no_wmma_prefill")]
     wmma_prefill: bool,
 
-    /// Qwen prefill arithmetic. NVFP4 also accelerates expert decode on CUDA SM120.
+    /// Qwen and LFM3 prefill arithmetic. NVFP4 also accelerates low-precision decode on CUDA SM120a.
     #[arg(long, value_enum, default_value_t = PrefillDtype::Bf16)]
     prefill_dtype: PrefillDtype,
 
@@ -232,10 +232,7 @@ fn main() -> Result<()> {
         "the prompt encoded to an empty token prefix"
     );
 
-    let projector = if !args.image.is_empty() {
-        let gguf_path = checkpoint
-            .gguf_path()
-            .context("image inputs require a GGUF checkpoint")?;
+    let projector = if !args.image.is_empty() && checkpoint.gguf_path().is_some() {
         let config = checkpoint.config()?;
         ensure!(
             config.is_qwen35()
@@ -253,13 +250,19 @@ fn main() -> Result<()> {
             vision_config.output_size == config.hidden_size,
             "projector output width does not match language model"
         );
-        Some((gguf_path, path))
+        Some(path)
     } else {
         None
     };
     let load_started = Instant::now();
-    let model = if let Some((gguf_path, _)) = &projector {
-        Model::load_gguf_with_multimodal_options(gguf_path, options)?
+    if !args.image.is_empty() && projector.is_none() {
+        ensure!(
+            args.mmproj_model.is_none(),
+            "LFM3-VL safetensors include their vision projector"
+        );
+    }
+    let model = if !args.image.is_empty() {
+        Model::load_checkpoint_with_multimodal_options(&checkpoint, options)?
     } else {
         Model::load_checkpoint_with_options(&checkpoint, options)?
     };
@@ -268,8 +271,15 @@ fn main() -> Result<()> {
         "loaded Catena runtime and weights in {:.2?}",
         load_started.elapsed()
     );
-    let multimodal = if let Some((_, path)) = projector {
-        let vision = VisionModel::load_gguf(&path, model.gpu_dialect(), args.image_max_pixels)?;
+    let multimodal = if !args.image.is_empty() {
+        let vision = if let Some(path) = projector {
+            VisionModel::load_gguf(&path, model.gpu_dialect(), args.image_max_pixels)?
+        } else {
+            let HubCheckpoint::Safetensors { path, .. } = &checkpoint else {
+                anyhow::bail!("image inputs require a vision checkpoint");
+            };
+            VisionModel::load_lfm3_safetensors(path, model.gpu_dialect(), args.image_max_pixels)?
+        };
         let images = args
             .image
             .iter()
