@@ -463,10 +463,19 @@ impl Nvfp4Weight {
         Ok(bf16)
     }
 
-    fn append_native(&self, weights: &Weights, packed: &str, output: &mut Vec<u8>) -> Result<()> {
+    pub(crate) fn append_native(
+        &self,
+        weights: &Weights,
+        packed: &str,
+        output: &mut Vec<u8>,
+    ) -> Result<()> {
         let packed_cols = weights.tensors[packed].shape[1];
         let global = weights.host_f32(&self.global_scale)?[0];
-        let outer = global.recip();
+        let outer = if self.modelopt {
+            global
+        } else {
+            global.recip()
+        };
         ensure!(
             outer.is_finite() && outer > 0.0,
             "{}: invalid NVFP4 global scale",
@@ -562,6 +571,14 @@ impl Fp8Weight {
             pad_fp8_matrix(&order.reorder(raw, columns), rows, columns),
             scale_order.reorder(&scales, columns.div_ceil(bc)),
         ))
+    }
+
+    pub(crate) fn raw_operands(
+        &self,
+        weights: &Weights,
+        name: &str,
+    ) -> Result<(Vec<u8>, Vec<f32>)> {
+        self.native_operands(weights, name, None)
     }
 
     pub(crate) fn to_bf16(&self, weights: &Weights, name: &str) -> Result<Vec<u16>> {
@@ -1395,6 +1412,9 @@ mod tests {
                 "fp8.weight_scale".into(),
             )?;
             let decoded = fp8.to_bf16(&weights, "fp8.weight")?;
+            let (native_fp8, native_scales) = fp8.raw_operands(&weights, "fp8.weight")?;
+            assert_eq!(native_fp8, pad_fp8_matrix(&raw_fp8, 129, 129));
+            assert_eq!(native_scales, [1.0, 2.0, 3.0, 4.0]);
             assert_eq!(
                 [
                     decoded[0],
@@ -1415,6 +1435,16 @@ mod tests {
                 compressed.to_bf16(&weights, "nvfp4.weight_packed")?,
                 [0.25, -0.5].map(f32_to_bf16).repeat(8)
             );
+            for (quant, name, scale) in [
+                (modelopt, "nvfp4.weight", 4.0_f32),
+                (compressed, "nvfp4.weight_packed", 0.25_f32),
+            ] {
+                let mut native = Vec::new();
+                quant.append_native(&weights, name, &mut native)?;
+                assert_eq!(&native[..8], &[0xa1; 8]);
+                assert_eq!(native[8], 0x40);
+                assert_eq!(&native[9..], &scale.to_le_bytes());
+            }
             Ok(())
         })();
         fs::remove_file(path)?;

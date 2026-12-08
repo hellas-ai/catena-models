@@ -178,25 +178,20 @@ impl Model {
         options: InferenceOptions,
         multimodal: bool,
     ) -> Result<Self> {
+        let root: serde_json::Value = crate::hfhub::read_json(path.with_file_name("config.json"))?;
         ensure!(
-            options.prefill_dtype == PrefillDtype::Bf16,
-            "LFM3 safetensors use BF16 inference"
+            !multimodal || root["model_type"] == "lfm3_vl",
+            "image inputs require LFM3-VL safetensors"
         );
-        if multimodal {
-            let root: serde_json::Value =
-                crate::hfhub::read_json(path.with_file_name("config.json"))?;
-            ensure!(
-                root["model_type"] == "lfm3_vl",
-                "image inputs require LFM3-VL safetensors"
-            );
-        }
+        crate::lfm3_checkpoint::validate_checkpoint_mode(&root, options.prefill_dtype)?;
         Self::load_impl(
             config.clone(),
             options,
             configured_gpu_dialect()?,
             multimodal,
             |runtime, config, specs| {
-                let (weights, bytes) = Lfm3Weights::load(path, config, specs, runtime)?;
+                let (weights, bytes) =
+                    Lfm3Weights::load(path, config, specs, runtime, options.prefill_dtype)?;
                 Ok((ModelWeights::Lfm3Safetensors(weights), bytes))
             },
         )
@@ -250,7 +245,7 @@ impl Model {
     ) -> Result<Self> {
         ensure!(
             options.prefill_dtype == PrefillDtype::Bf16,
-            "FP8 and NVFP4 require a Qwen safetensors checkpoint"
+            "FP8 and NVFP4 require a compatible safetensors checkpoint"
         );
         let (config, full) = match prefix {
             Some((config, full)) => (config.clone(), Some(full)),
@@ -276,7 +271,11 @@ impl Model {
             options.prefill_dtype == PrefillDtype::Bf16 || dialect == GpuDialect::Cuda,
             "FP8 and NVFP4 require CUDA"
         );
-        crate::qwen::validate(&config, options)?;
+        if config.architecture == ModelArchitecture::Lfm3 {
+            crate::lfm3::validate(&config, options)?;
+        } else {
+            crate::qwen::validate(&config, options)?;
+        }
         let specs = weight_specs(&config)?;
         let mut physical_tensors = HashSet::new();
         let parameter_count = specs

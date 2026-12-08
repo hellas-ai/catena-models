@@ -6,6 +6,7 @@ use safetensors::Dtype;
 use serde_json::Value;
 
 use crate::{
+    catena::PrefillDtype,
     hfhub::read_json,
     qwen_checkpoint::{Fp8Weight, Nvfp4Weight},
     spec::{Lfm3Config, ModelArchitecture, ModelConfig, TensorSpec, WeightDtype},
@@ -211,6 +212,27 @@ pub(crate) struct Lfm3Weights {
     weights: Weights,
     names: Vec<Option<String>>,
     rope: MemOwn,
+    prefill: Vec<MemOwn>,
+}
+
+pub(crate) fn validate_checkpoint_mode(root: &Value, mode: PrefillDtype) -> Result<()> {
+    let text = if root["model_type"] == "lfm3_vl" {
+        &root["text_config"]
+    } else {
+        root
+    };
+    let quantization = quantization(root, text)?;
+    let expected = match mode {
+        PrefillDtype::Bf16 => return Ok(()),
+        PrefillDtype::Fp8 => (Quantization::BlockFp8, "block FP8"),
+        PrefillDtype::Nvfp4 => (Quantization::ModelOpt, "ModelOpt NVFP4"),
+    };
+    ensure!(
+        quantization == expected.0,
+        "LFM3 {mode:?} execution requires {} safetensors",
+        expected.1
+    );
+    Ok(())
 }
 
 impl Lfm3Weights {
@@ -219,6 +241,7 @@ impl Lfm3Weights {
         config: &ModelConfig,
         specs: &[TensorSpec],
         runtime: &Runtime,
+        mode: PrefillDtype,
     ) -> Result<(Self, usize)> {
         let root: Value = read_json(path.with_file_name("config.json"))?;
         let vl = root["model_type"] == "lfm3_vl";
@@ -244,6 +267,7 @@ impl Lfm3Weights {
                     .is_some_and(|n| selected.contains(n))
         })?;
         let mut seen = BTreeSet::new();
+        let mut prefill = Vec::new();
         let mask = rope_mask(text, config.head_dim)?;
         let mut bytes = mask.len() * 4;
         for (spec, name) in specs.iter().zip(&names) {
@@ -261,6 +285,31 @@ impl Lfm3Weights {
                 .with_context(|| format!("missing LFM3 tensor {name}"))?
                 .dtype;
             let f32_storage = spec.dtype == WeightDtype::F32;
+            if mode == PrefillDtype::Fp8 && crate::lfm3::native::fp8_projection(spec) {
+                ensure!(
+                    dtype == Dtype::F8_E4M3,
+                    "{name}: expected an FP8 projection"
+                );
+                weights.validate_shape(name, &shape)?;
+                let fp8 =
+                    Fp8Weight::block(&weights, name, &shape, [128, 128], format!("{name}_scale"))?;
+                let (raw, scales) = fp8.raw_operands(&weights, name)?;
+                let data = fp8.to_bf16(&weights, name)?;
+                bytes += raw.len() + scales.len() * 4;
+                prefill.push(runtime.mem_u8(&raw)?);
+                prefill.push(runtime.mem_f32(&scales)?);
+                weights.insert_prepared(name, runtime.mem_u16(&data)?)?;
+                bytes += spec.element_count() * 2;
+                continue;
+            }
+            if mode == PrefillDtype::Nvfp4 && crate::lfm3::native::nvfp4_projection(spec) {
+                let nvfp4 = Nvfp4Weight::modelopt(&weights, name, &shape)?;
+                let mut packed = Vec::new();
+                nvfp4.append_native(&weights, name, &mut packed)?;
+                bytes += packed.len();
+                weights.insert_prepared(name, runtime.mem_u8(&packed)?)?;
+                continue;
+            }
             match (dtype, quantization) {
                 (Dtype::F8_E4M3, Quantization::BlockFp8) if !f32_storage => {
                     weights.validate_shape(name, &shape)?;
@@ -288,7 +337,7 @@ impl Lfm3Weights {
         }
         let rope = runtime.mem_f32(&mask)?;
         eprintln!(
-            "loaded LFM3 safetensors into {:.2} GiB of BF16/F32 weights",
+            "loaded LFM3 safetensors into {:.2} GiB of {mode:?} inference weights",
             bytes as f64 / (1_u64 << 30) as f64
         );
         Ok((
@@ -296,16 +345,20 @@ impl Lfm3Weights {
                 weights,
                 names,
                 rope,
+                prefill,
             },
             bytes,
         ))
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.names.len()
+        self.names.len() + self.prefill.len()
     }
 
     pub(crate) fn gpu_ref(&self, index: usize) -> Result<MemRef<'_>> {
+        if index >= self.names.len() {
+            return Ok(self.prefill[index - self.names.len()].as_ref());
+        }
         match &self.names[index] {
             Some(name) => self.weights.gpu_ref(name),
             None => Ok(self.rope.as_ref()),

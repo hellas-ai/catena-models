@@ -33,7 +33,7 @@ struct Args {
     #[arg(long, default_value_t = true, action = clap::ArgAction::SetTrue, conflicts_with = "no_wmma_prefill")]
     wmma_prefill: bool,
 
-    /// Qwen prefill arithmetic. NVFP4 also accelerates expert decode on CUDA SM120.
+    /// Qwen and LFM3 prefill arithmetic. NVFP4 also accelerates low-precision decode on CUDA SM120a.
     #[arg(long, value_enum, default_value_t = PrefillDtype::Bf16)]
     prefill_dtype: PrefillDtype,
 

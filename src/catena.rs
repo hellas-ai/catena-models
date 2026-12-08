@@ -9,7 +9,7 @@ pub enum KernelKind {
     #[default]
     Fused,
 }
-/// Qwen prefill arithmetic and the weight representation used by NVFP4 experts.
+/// Matrix arithmetic for prefill and the weight representation used by native NVFP4.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
 pub enum PrefillDtype {
     #[default]
@@ -133,10 +133,6 @@ pub fn generated_model_source_for_options(
     options: InferenceOptions,
 ) -> Result<String> {
     if config.architecture == crate::spec::ModelArchitecture::Lfm3 {
-        anyhow::ensure!(
-            options.prefill_dtype == PrefillDtype::Bf16,
-            "FP8 prefill requires dense Qwen3/3.5"
-        );
         crate::lfm3::source(config, options)
     } else {
         crate::qwen::source(config, options)
