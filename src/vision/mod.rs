@@ -3,6 +3,7 @@ mod config;
 mod graph;
 pub mod image;
 mod kernels;
+pub(crate) mod video;
 pub use config::{ImageResize, VisionConfig, VisionKind};
 
 use crate::{
@@ -58,18 +59,43 @@ impl VisionModel {
         dialect: GpuDialect,
         max_pixels: Option<usize>,
     ) -> Result<Self> {
-        let path = path.as_ref();
+        Self::load_projector(path.as_ref(), dialect, max_pixels, false)
+    }
+
+    pub(crate) fn load_video_gguf(path: &Path, dialect: GpuDialect) -> Result<Self> {
+        Self::load_projector(path, dialect, None, true)
+    }
+
+    fn load_projector(
+        path: &Path,
+        dialect: GpuDialect,
+        max_pixels: Option<usize>,
+        video: bool,
+    ) -> Result<Self> {
         let mut config = VisionConfig::from_gguf(path)?;
+        ensure!(
+            !video || config.kind == VisionKind::Lfm3,
+            "video requires the LFM3 vision projector"
+        );
         if let Some(max) = max_pixels {
             config.max_pixels = max;
         }
         config.validate()?;
         let specs = config.weight_specs(path)?;
-        let checkpoint = Checkpoint::open_inventory(path, &specs, None, dialect)
+        // Omni stores its audio encoder and codec alongside the LFM3 vision tensors.
+        let auxiliary: &[_] = match config.kind {
+            VisionKind::Lfm3 => &["a.", "mm.a."],
+            VisionKind::Qwen35 => &[],
+        };
+        let checkpoint = Checkpoint::open_inventory(path, &specs, None, auxiliary, dialect)
             .context("loading vision/projector GGUF (convert quantized projectors with --mmproj --outtype bf16)")?;
         let mut names: Vec<_> = specs.iter().map(|s| s.gguf_name.clone()).collect();
         names.push("__zero".into());
-        let source = kernels::source(&config, &names);
+        let source = if video {
+            kernels::video_source(&config, &names)
+        } else {
+            kernels::source(&config, &names)
+        };
         let (runtime, artifact) =
             crate::catena::load_runtime(crate::catena::runtime_sources(&source), dialect)
                 .context("compiling vision encoder/projector graph")?;
@@ -136,6 +162,26 @@ impl VisionModel {
         self.encode_patches(&patches)
     }
     pub fn encode_patches(&self, patches: &image::ImagePatches) -> Result<ImageEmbedding> {
+        self.encode(patches, None)
+    }
+
+    pub(crate) fn encode_frame_pair(
+        &self,
+        patches: &image::ImagePatches,
+        second: &image::ImagePatches,
+    ) -> Result<ImageEmbedding> {
+        ensure!(
+            patches.grid == second.grid && patches.pixels.len() == second.pixels.len(),
+            "video frames must have the same patch grid"
+        );
+        self.encode(patches, Some(second))
+    }
+
+    fn encode(
+        &self,
+        patches: &image::ImagePatches,
+        second: Option<&image::ImagePatches>,
+    ) -> Result<ImageEmbedding> {
         let rows = patches.grid[1]
             .checked_mul(patches.grid[2])
             .context("image grid overflow")?;
@@ -187,13 +233,21 @@ impl VisionModel {
         let positions = self.runtime.mem_u64(&patches.positions)?;
         let indices = self.runtime.mem_u64(&patches.bilinear_indices)?;
         let coefficients = self.runtime.mem_f32(&patches.bilinear_weights)?;
-        let mut args = vec![
-            pixels.as_ref().into(),
+        let mut args = Vec::new();
+        let entry = if let Some(second) = second {
+            args.push(pixels.into());
+            args.push(self.runtime.mem_f32(&second.pixels)?.into());
+            "vision.encode-video-pair"
+        } else {
+            args.push(pixels.as_ref().into());
+            "vision.encode"
+        };
+        args.extend([
             positions.as_ref().into(),
             indices.as_ref().into(),
             coefficients.as_ref().into(),
             self.frequencies.as_ref().into(),
-        ];
+        ]);
         if self.config.kind == VisionKind::Lfm3 {
             args.push((patches.grid[2] as u64).into());
         }
@@ -209,12 +263,14 @@ impl VisionModel {
         }
         args.push(self.zero.as_ref().into());
         let started = Instant::now();
-        let values = one_memory(self.artifact.exec_values("vision.encode", args)?)?;
+        let values = one_memory(self.artifact.exec_values(entry, args)?)?;
         ensure!(
             values.byte_len() == (rows / 4 * self.config.output_size * 4) as u64,
             "vision embedding length mismatch"
         );
-        eprintln!("vision encoding: {:.2?}", started.elapsed());
+        if second.is_none() {
+            eprintln!("vision encoding: {:.2?}", started.elapsed());
+        }
         Ok(ImageEmbedding {
             kind: self.config.kind,
             values,

@@ -1,5 +1,5 @@
-//! Validated, mmap-backed safetensors with GPU borrows tied to their storage.
-use crate::checkpoint::GpuRegistration;
+//! Validated, mmap-backed weights with GPU borrows tied to their storage.
+use crate::checkpoint::{GgufDtype, GpuRegistration, parse_gguf};
 use anyhow::{Context, Result, bail, ensure};
 use catena_lang::{
     codegen::GpuDialect,
@@ -35,6 +35,21 @@ pub(crate) struct MappedWeight {
 }
 
 impl MappedWeight {
+    pub(crate) fn from_file(file: &File, offset: usize, len: usize) -> Result<Self> {
+        // SAFETY: sysconf with _SC_PAGESIZE has no pointer arguments.
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        ensure!(page_size > 0, "could not determine the host page size");
+        let within_page = offset % page_size as usize;
+        // SAFETY: callers supply a validated tensor range in an immutable file.
+        let bytes = unsafe {
+            MmapOptions::new()
+                .offset((offset - within_page) as u64)
+                .len(within_page + len)
+                .map(file)?
+        };
+        Self::new(bytes, within_page, len)
+    }
+
     pub(crate) fn new(bytes: Mmap, offset: usize, len: usize) -> Result<Self> {
         let registration = GpuRegistration::new(&bytes, GpuDialect::Hip)?;
         Ok(Self {
@@ -56,7 +71,109 @@ pub struct Weights {
     mapped: BTreeMap<String, MappedWeight>,
     map_whole_shards: bool,
 }
+
+pub(crate) struct GgufBinding {
+    pub name: String,
+    pub tensor: String,
+    pub shape: Vec<usize>,
+    /// Select one row-major slice of a tensor stacked on its outer axis.
+    pub slice: Option<(usize, usize)>,
+}
+
 impl Weights {
+    pub(crate) fn open_gguf(files: &[(&Path, Vec<GgufBinding>)]) -> Result<Self> {
+        let mut shards = Vec::new();
+        let mut tensors = BTreeMap::new();
+        for (path, bindings) in files {
+            let file =
+                File::open(path).with_context(|| format!("opening GGUF {}", path.display()))?;
+            // SAFETY: the checkpoint remains immutable while its weights are in use.
+            let bytes = unsafe { MmapOptions::new().map(&file)? };
+            let (data, inventory) = parse_gguf(&bytes)
+                .with_context(|| format!("parsing BF16 GGUF {}", path.display()))?;
+            for binding in bindings {
+                let info = inventory
+                    .get(&binding.tensor)
+                    .with_context(|| format!("{} is missing {}", path.display(), binding.tensor))?;
+                let (shape, index) = if let Some((count, index)) = binding.slice {
+                    ensure!(
+                        index < count && info.shape.first() == Some(&count),
+                        "{} has an invalid stack shape {:?}",
+                        binding.tensor,
+                        info.shape
+                    );
+                    (&info.shape[1..], index)
+                } else {
+                    (info.shape.as_slice(), 0)
+                };
+                // GGUF exporters squeeze conv tap axes and expand some biases.
+                let dimensions = |shape: &[usize]| {
+                    shape
+                        .iter()
+                        .copied()
+                        .filter(|&n| n != 1)
+                        .collect::<Vec<_>>()
+                };
+                ensure!(
+                    dimensions(shape) == dimensions(&binding.shape),
+                    "{} has shape {:?}, expected {:?} for {}",
+                    binding.tensor,
+                    shape,
+                    binding.shape,
+                    binding.name
+                );
+                let len = binding
+                    .shape
+                    .iter()
+                    .try_fold(info.dtype.element_size(), |bytes, n| bytes.checked_mul(*n))
+                    .context("GGUF tensor byte count overflow")?;
+                let offset = index
+                    .checked_mul(len)
+                    .and_then(|offset| offset.checked_add(info.relative_offset))
+                    .and_then(|offset| offset.checked_add(data))
+                    .context("GGUF tensor offset overflow")?;
+                ensure!(
+                    offset <= bytes.len() && len <= bytes.len() - offset,
+                    "{} extends past the GGUF file",
+                    binding.tensor
+                );
+                let dtype = match info.dtype {
+                    GgufDtype::Bf16 => Dtype::BF16,
+                    GgufDtype::F16 => Dtype::F16,
+                    GgufDtype::F32 => Dtype::F32,
+                };
+                ensure!(
+                    tensors
+                        .insert(
+                            binding.name.clone(),
+                            TensorInfo {
+                                shape: binding.shape.clone(),
+                                dtype,
+                                file: shards.len(),
+                                offset,
+                                len,
+                            }
+                        )
+                        .is_none(),
+                    "duplicate GGUF binding {}",
+                    binding.name
+                );
+            }
+            shards.push(Shard {
+                registration: None,
+                bytes,
+                file,
+            });
+        }
+        Ok(Self {
+            shards,
+            tensors,
+            converted: BTreeMap::new(),
+            mapped: BTreeMap::new(),
+            map_whole_shards: true,
+        })
+    }
+
     pub fn open(checkpoint: &Path) -> Result<Self> {
         let mut weights = Self::open_selected(checkpoint, &|_| true)?;
         weights.map_whole_shards = true;
@@ -271,19 +388,8 @@ impl Weights {
             t.dtype == Dtype::BF16 && t.offset % 2 == 0,
             "{name}: expected aligned BF16"
         );
-        // SAFETY: sysconf with _SC_PAGESIZE has no pointer arguments.
-        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        ensure!(page_size > 0, "could not determine the host page size");
-        let offset = t.offset % page_size as usize;
-        // SAFETY: the same immutable file and validated range back the shard mmap.
-        let bytes = unsafe {
-            MmapOptions::new()
-                .offset((t.offset - offset) as u64)
-                .len(offset + t.len)
-                .map(&self.shards[t.file].file)?
-        };
-        self.mapped
-            .insert(name.to_owned(), MappedWeight::new(bytes, offset, t.len)?);
+        let mapping = MappedWeight::from_file(&self.shards[t.file].file, t.offset, t.len)?;
+        self.mapped.insert(name.to_owned(), mapping);
         Ok(())
     }
     pub fn gpu_ref(&self, name: &str) -> Result<MemRef<'_>> {

@@ -32,6 +32,15 @@ impl ImagePatches {
             config.max_pixels,
         )?;
         let rgb = resize_rgb_mode(rgb, w, h, rw, rh, config.resize);
+        Ok(Self::from_resized_rgb(rgb, rw, rh, config))
+    }
+
+    pub(super) fn from_resized_rgb(
+        rgb: Vec<u8>,
+        rw: usize,
+        rh: usize,
+        config: &VisionConfig,
+    ) -> Self {
         let gh = rh / config.patch_size;
         let gw = rw / config.patch_size;
         let p = config.patch_size;
@@ -84,7 +93,7 @@ impl ImagePatches {
                 fy * fx,
             ]);
         }
-        Ok(Self {
+        Self {
             pixels,
             grid: [1, gh, gw],
             positions,
@@ -92,7 +101,7 @@ impl ImagePatches {
             bilinear_weights,
             resized_rgb: rgb,
             resized_size: [rh, rw],
-        })
+        }
     }
 }
 

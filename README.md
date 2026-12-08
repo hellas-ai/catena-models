@@ -220,11 +220,13 @@ cargo test --all-targets
 ```
 
 For prefix-only testing on a small GPU, `--num-layers N` retains the first N
-transformer layers of a **Qwen3.5 dense or MoE safetensors** checkpoint. The original
-embedding, final normalization, and output head stay in place. For example,
-Qwen3.5-0.8B has 24 layers:
+transformer layers of a supported text GGUF or **Qwen3.5 dense or MoE
+safetensors** checkpoint. The original embedding, final normalization, and
+output head stay in place. For example, Qwen3.5-0.8B has 24 layers:
 
 ```bash
+cargo run -r -- \
+  --model unsloth/Qwen3.6-35B-A3B-GGUF:BF16 --num-layers 4 --bench
 CATENA_GPU_DIALECT=cuda cargo run -r -- \
   --model Qwen/Qwen3.5-0.8B --num-layers 4 --bench --pp 128 --tg 8
 CATENA_GPU_DIALECT=cuda cargo run -r -- \
@@ -238,14 +240,17 @@ CATENA_GPU_DIALECT=cuda cargo run -r -- \
 
 Counts 1 through the model’s full layer count work, including prefixes with only
 linear attention. Omit the option for the full model. The limit also applies to `--generate-entrypoint`
-and text serving. Benchmark tables report the effective layer count, weight
-bytes, and parameter count. The option currently excludes GGUF, images,
+and text serving. Benchmark tables show the layer count for partial runs and
+report weight bytes and parameter count for all runs. The option excludes images
 and System One. Dense FP8 still requires a compatible native FP8 checkpoint.
 The default BF16 execution path expands FP8 checkpoint weights to BF16. For
 Qwen3.6-35B-A3B-FP8, four layers exceed an 8 GiB GPU's memory during weight
 preparation; use three layers on that GPU.
 
-Indexed checkpoints fetch and open only shards containing retained tensors.
+GGUF resolves the complete shard set and prepares only the retained tensors
+for partial runs. With a mixed-format repository, a layer limit without a variant
+selects safetensors. Use an explicit GGUF variant to select GGUF.
+Indexed safetensors checkpoints fetch and open only shards containing retained tensors.
 Unused layers are never converted, quantized, GPU-pinned, or uploaded. Shared
 shards and single-file checkpoints download in full; only their metadata and
 retained tensor payloads are accessed by the loader. OS reads and mappings work
@@ -468,3 +473,81 @@ saved short fixed-seed baseline.
 `src/catena.rs` contains the sole compiler adapter. It uses the compiler's
 `CodegenKind::Default` backend and `core_sources()` standard library helpers;
 applications have no backend choice.
+
+## LFM3-Audio voice chat, synthesis, and transcription
+
+Use the `lfm3` binary for BF16 inference on Linux with PipeWire, a microphone, and speakers.
+
+```bash
+cargo run --release --bin lfm3
+```
+
+This loads `LiquidAI/LFM3-Audio-2B` and its bundled LiquidCodec through Hugging
+Face. The first run downloads the checkpoint and compiles the GPU graph.
+Press Enter to start and stop recording. The app prints the
+assistant's text and plays the complete speech reply before accepting another
+turn. Use `/reset` to clear the conversation or `/quit` to exit. Install the
+PipeWire command-line tools `pw-record` and `pw-play` for interactive mode.
+Voice chat supports English and records at most 30 seconds per turn.
+
+Select the llama.cpp BF16 GGUF pair with `--model LiquidAI/LFM3-Audio-2B-GGUF:BF16`.
+The app downloads the matching audio companion through Hugging Face and
+uses the tokenizer and chat template embedded in the model GGUF.
+
+Select `--model LiquidAI/LFM3-Omni-2B-GGUF` to use the BF16 Omni checkpoint
+with the same voice chat, `--tts`, and `--asr` flags. The app resolves the
+language weights and the combined audio and vision companion through Hugging Face.
+Omni also accepts a still image and an optional text or WAV question. It prints
+a text answer by default. Pass `--output-wav` for an interleaved text and speech reply.
+
+```bash
+cargo run --release --bin lfm3 -- \
+  --model LiquidAI/LFM3-Omni-2B-GGUF --image cats.jpg \
+  --prompt "What are the animals doing?"
+```
+
+Use `--video clip.mp4` with Omni for a text description of a video. Add
+`--prompt "What changes between scenes?"` to ask a specific question. Video mode
+uses the visual frames, samples at about 2 FPS, and requires `ffmpeg` and
+`ffprobe` on PATH.
+
+```bash
+cargo run --release --bin lfm3 -- \
+  --model LiquidAI/LFM3-Omni-2B-GGUF --video clip.mp4
+```
+
+For a headless run, pass a 16 kHz WAV file. Repeat `--input-wav` to send
+multiple turns through one session. `--output-wav` saves the last reply at
+24 kHz. WAV input length is governed by the model's 8,192-position context
+and the space reserved for the reply. Set `CATENA_GPU_DIALECT=cuda` to select CUDA.
+
+```bash
+cargo run --release --bin lfm3 -- \
+  --input-wav question.wav --output-wav reply.wav --seed 42
+```
+
+Pass `--timings` in chat mode to report reused context positions, newly
+prefilled rows, and time spent in the audio encoder, backbone, generation,
+and speech decoder. Timed runs synchronize at the inference stage boundaries.
+HIP uses online BF16 WMMA attention for audio encoding and full backbone
+attention when prefill has at least 125 rows. Four-slot generation batches
+limit work after the reply ends.
+
+Use `--tts` to synthesize text directly to a mono 24 kHz WAV file. The
+defaults are American English and a female voice. Use `--language` with a
+language or locale supported by the checkpoint and `--voice male` to change
+the voice.
+
+```bash
+cargo run --release --bin lfm3 -- \
+  --tts "The quick brown fox jumps over the lazy dog." --output-wav speech.wav
+```
+
+Use `--asr` to print the transcription of a 16 kHz WAV file.
+The checkpoint detects the language by default. Pass `--language English`
+or another supported language to specify it. Repeated inputs are transcribed
+independently.
+
+```bash
+cargo run --release --bin lfm3 -- --asr --input-wav recording.wav
+```

@@ -3,7 +3,14 @@
 use super::{VisionConfig, graph};
 
 pub(super) fn source(config: &VisionConfig, names: &[String]) -> String {
-    let graph = graph::source(config, names);
+    source_with_graph(config, graph::source(config, names))
+}
+
+pub(super) fn video_source(config: &VisionConfig, names: &[String]) -> String {
+    source_with_graph(config, graph::lfm3_source(config, names, true))
+}
+
+fn source_with_graph(config: &VisionConfig, graph: String) -> String {
     let mut source = [
         include_str!("../catena/memory.hex"),
         include_str!("../catena/numeric.hex"),

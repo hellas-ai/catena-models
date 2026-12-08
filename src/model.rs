@@ -56,10 +56,14 @@ impl ModelWeights {
     fn load_gguf(
         path: &Path,
         config: &ModelConfig,
+        full: Option<&ModelConfig>,
         specs: &[TensorSpec],
         dialect: GpuDialect,
     ) -> Result<(Self, usize)> {
-        let checkpoint = Checkpoint::open_with_dialect(path, config, dialect)?;
+        let checkpoint = match full {
+            Some(full) => Checkpoint::open_prefix(path, full, specs, dialect)?,
+            None => Checkpoint::open_with_dialect(path, config, dialect)?,
+        };
         let mut views = Vec::with_capacity(specs.len());
         let mut mapped_bf16_bytes = 0_usize;
         let mut mapped_f32_bytes = 0_usize;
@@ -111,6 +115,13 @@ impl Model {
     ) -> Result<Self> {
         match checkpoint {
             HubCheckpoint::Gguf(gguf) => Self::load_gguf_with_options(&gguf.primary, options),
+            HubCheckpoint::GgufPrefix { gguf, config, full } => Self::load_gguf_impl(
+                &gguf.primary,
+                options,
+                configured_gpu_dialect()?,
+                false,
+                Some((config, full)),
+            ),
             HubCheckpoint::Safetensors { path, config } => {
                 crate::qwen::validate(config, options)?;
                 let mut weights = QwenWeights::open(path, config, &weight_specs(config)?)?;
@@ -149,7 +160,7 @@ impl Model {
         options: InferenceOptions,
         dialect: GpuDialect,
     ) -> Result<Self> {
-        Self::load_gguf_impl(gguf_path.as_ref(), options, dialect, false)
+        Self::load_gguf_impl(gguf_path.as_ref(), options, dialect, false, None)
     }
 
     /// Compile the additional embedding-input entrypoint for image-conditioned sessions.
@@ -169,7 +180,7 @@ impl Model {
         options: InferenceOptions,
         dialect: GpuDialect,
     ) -> Result<Self> {
-        Self::load_gguf_impl(gguf_path.as_ref(), options, dialect, true)
+        Self::load_gguf_impl(gguf_path.as_ref(), options, dialect, true, None)
     }
 
     fn load_gguf_impl(
@@ -177,18 +188,19 @@ impl Model {
         options: InferenceOptions,
         dialect: GpuDialect,
         multimodal: bool,
+        prefix: Option<(&ModelConfig, &ModelConfig)>,
     ) -> Result<Self> {
         ensure!(
             options.prefill_dtype == PrefillDtype::Bf16,
             "FP8 and NVFP4 require a Qwen safetensors checkpoint"
         );
-        Self::load_impl(
-            read_gguf_model_config(path)?,
-            options,
-            dialect,
-            multimodal,
-            |_, config, specs| ModelWeights::load_gguf(path, config, specs, dialect),
-        )
+        let (config, full) = match prefix {
+            Some((config, full)) => (config.clone(), Some(full)),
+            None => (read_gguf_model_config(path)?, None),
+        };
+        Self::load_impl(config, options, dialect, multimodal, |_, config, specs| {
+            ModelWeights::load_gguf(path, config, full, specs, dialect)
+        })
     }
 
     fn load_impl(
