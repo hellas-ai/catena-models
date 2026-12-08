@@ -69,7 +69,7 @@ pub(crate) fn read_config(path: &Path, repo: &str) -> Result<ModelConfig> {
     parse_config(root, repo).with_context(|| format!("reading Qwen config from {}", path.display()))
 }
 
-fn parse_config(mut root: Value, repo: &str) -> Result<ModelConfig> {
+pub(crate) fn parse_config(mut root: Value, repo: &str) -> Result<ModelConfig> {
     let (architecture, text_type) = match root["model_type"].as_str() {
         Some("qwen3") => (ModelArchitecture::Qwen3Dense, "qwen3"),
         Some("qwen3_5" | "qwen3_5_text") => (ModelArchitecture::Qwen35Dense, "qwen3_5_text"),
@@ -367,13 +367,28 @@ impl QuantizedWeight {
 
 const NVFP4_GROUP_SIZE: usize = 16;
 
-struct Nvfp4Weight {
+pub(crate) struct Nvfp4Weight {
     scale: String,
     global_scale: String,
+    modelopt: bool,
 }
 
 impl Nvfp4Weight {
     fn new(weights: &Weights, name: &str, packed: &str, shape: &[usize]) -> Result<Self> {
+        Self::validate(weights, name, packed, shape, false)
+    }
+
+    pub(crate) fn modelopt(weights: &Weights, name: &str, shape: &[usize]) -> Result<Self> {
+        Self::validate(weights, name, name, shape, true)
+    }
+
+    fn validate(
+        weights: &Weights,
+        name: &str,
+        packed: &str,
+        shape: &[usize],
+        modelopt: bool,
+    ) -> Result<Self> {
         let [rows, cols] = *shape else {
             anyhow::bail!("{name}: expected an NVFP4 matrix, got {shape:?}");
         };
@@ -393,18 +408,24 @@ impl Nvfp4Weight {
                 == Dtype::F8_E4M3,
             "{scale}: expected FP8 E4M3"
         );
-        let global_scale = format!("{name}_global_scale");
+        let global_scale = if modelopt {
+            format!("{name}_scale_2")
+        } else {
+            format!("{name}_global_scale")
+        };
+        let global_shape: &[usize] = if modelopt { &[] } else { &[1] };
         ensure!(
-            weights.validate_shape(&global_scale, &[1])?.dtype == Dtype::F32,
+            weights.validate_shape(&global_scale, global_shape)?.dtype == Dtype::F32,
             "{global_scale}: expected F32"
         );
         Ok(Self {
             scale,
             global_scale,
+            modelopt,
         })
     }
 
-    fn to_bf16(&self, weights: &Weights, packed: &str) -> Result<Vec<u16>> {
+    pub(crate) fn to_bf16(&self, weights: &Weights, packed: &str) -> Result<Vec<u16>> {
         let bytes = weights.raw_bytes(packed)?;
         let scales = weights.raw_bytes(&self.scale)?;
         let global = weights.host_f32(&self.global_scale)?[0];
@@ -416,9 +437,13 @@ impl Nvfp4Weight {
         const E2M1: [f32; 16] = [
             0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
         ];
-        // Compressed-tensors stores the global scale as a divisor.
         let decoded: [Option<[u16; 16]>; 256] = std::array::from_fn(|bits| {
-            let scale = e4m3fn_to_f32(bits as u8) / global;
+            let block = e4m3fn_to_f32(bits as u8);
+            let scale = if self.modelopt {
+                block * global
+            } else {
+                block / global
+            };
             (scale.is_finite() && scale >= 0.0)
                 .then(|| E2M1.map(|value| f32_to_bf16(value * scale)))
         });
@@ -467,7 +492,7 @@ impl Nvfp4Weight {
     }
 }
 
-struct Fp8Weight {
+pub(crate) struct Fp8Weight {
     scale: String,
     block: [usize; 2],
 }
@@ -486,10 +511,19 @@ impl Fp8Weight {
     }
 
     fn new(weights: &Weights, name: &str, shape: &[usize], block: [usize; 2]) -> Result<Self> {
+        Self::block(weights, name, shape, block, format!("{name}_scale_inv"))
+    }
+
+    pub(crate) fn block(
+        weights: &Weights,
+        name: &str,
+        shape: &[usize],
+        block: [usize; 2],
+        scale: String,
+    ) -> Result<Self> {
         let [rows, cols] = *shape else {
             anyhow::bail!("{name}: expected a matrix for FP8 weights, got {shape:?}");
         };
-        let scale = format!("{name}_scale_inv");
         weights
             .validate(&scale, &[rows.div_ceil(block[0]), cols.div_ceil(block[1])])
             .with_context(|| format!("{name}: invalid FP8 scales"))?;
@@ -530,7 +564,7 @@ impl Fp8Weight {
         ))
     }
 
-    fn to_bf16(&self, weights: &Weights, name: &str) -> Result<Vec<u16>> {
+    pub(crate) fn to_bf16(&self, weights: &Weights, name: &str) -> Result<Vec<u16>> {
         let cols = weights.tensors[name].shape[1];
         let bytes = weights.raw_bytes(name)?;
         let scales = weights.host_f32(&self.scale)?;
@@ -1307,6 +1341,85 @@ mod tests {
         tensor::{TensorView, serialize_to_file},
     };
     use std::fs;
+
+    #[test]
+    fn lfm3_checkpoint_scales_decode_with_the_declared_layout() -> Result<()> {
+        let path = std::env::temp_dir().join(format!(
+            "catena-lfm3-quantized-{}.safetensors",
+            std::process::id()
+        ));
+        let raw_fp8 = vec![0x38; 129 * 129];
+        let fp8_scales = [1.0_f32, 2.0, 3.0, 4.0].map(f32::to_le_bytes).concat();
+        let global = 4.0_f32.to_le_bytes();
+        serialize_to_file(
+            [
+                (
+                    "fp8.weight",
+                    TensorView::new(Dtype::F8_E4M3, vec![129, 129], &raw_fp8)?,
+                ),
+                (
+                    "fp8.weight_scale",
+                    TensorView::new(Dtype::F32, vec![2, 2], &fp8_scales)?,
+                ),
+                (
+                    "nvfp4.weight",
+                    TensorView::new(Dtype::U8, vec![1, 8], &[0xa1; 8])?,
+                ),
+                (
+                    "nvfp4.weight_packed",
+                    TensorView::new(Dtype::U8, vec![1, 8], &[0xa1; 8])?,
+                ),
+                (
+                    "nvfp4.weight_scale",
+                    TensorView::new(Dtype::F8_E4M3, vec![1, 1], &[0x40])?,
+                ),
+                (
+                    "nvfp4.weight_scale_2",
+                    TensorView::new(Dtype::F32, vec![], &global)?,
+                ),
+                (
+                    "nvfp4.weight_global_scale",
+                    TensorView::new(Dtype::F32, vec![1], &global)?,
+                ),
+            ],
+            None,
+            &path,
+        )?;
+        let result = (|| {
+            let weights = Weights::open(&path)?;
+            let fp8 = Fp8Weight::block(
+                &weights,
+                "fp8.weight",
+                &[129, 129],
+                [128, 128],
+                "fp8.weight_scale".into(),
+            )?;
+            let decoded = fp8.to_bf16(&weights, "fp8.weight")?;
+            assert_eq!(
+                [
+                    decoded[0],
+                    decoded[128],
+                    decoded[128 * 129],
+                    decoded[129 * 129 - 1]
+                ],
+                [1.0, 2.0, 3.0, 4.0].map(f32_to_bf16)
+            );
+            let modelopt = Nvfp4Weight::modelopt(&weights, "nvfp4.weight", &[1, 16])?;
+            let compressed =
+                Nvfp4Weight::new(&weights, "nvfp4.weight", "nvfp4.weight_packed", &[1, 16])?;
+            assert_eq!(
+                modelopt.to_bf16(&weights, "nvfp4.weight")?,
+                [4.0, -8.0].map(f32_to_bf16).repeat(8)
+            );
+            assert_eq!(
+                compressed.to_bf16(&weights, "nvfp4.weight_packed")?,
+                [0.25, -0.5].map(f32_to_bf16).repeat(8)
+            );
+            Ok(())
+        })();
+        fs::remove_file(path)?;
+        result
+    }
 
     #[test]
     fn fp8_encoder_rounds_ties_even_and_pads_partial_blocks() -> Result<()> {

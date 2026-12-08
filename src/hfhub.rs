@@ -154,7 +154,15 @@ fn download_checkpoint(
         }
         ModelFiles::Safetensors(checkpoint) => {
             let config_path = fetch("config.json")?;
-            let mut config = crate::qwen_checkpoint::read_config(&config_path, repo_id)?;
+            let root: serde_json::Value = read_json(&config_path)?;
+            let lfm3_vl = root["model_type"] == "lfm3_vl";
+            let mut config = if lfm3_vl || root["model_type"] == "lfm3" {
+                crate::lfm3_checkpoint::parse_config(&root, repo_id)?
+            } else {
+                crate::qwen_checkpoint::parse_config(root, repo_id).with_context(|| {
+                    format!("reading Qwen config from {}", config_path.display())
+                })?
+            };
             if let Some(count) = num_layers {
                 limit_layers(&mut config, count)?;
             }
@@ -162,6 +170,9 @@ fn download_checkpoint(
                 .map(|_| crate::qwen_checkpoint::TensorSelection::new(&config))
                 .transpose()?;
             let mut filenames = vec![checkpoint, "tokenizer.json", "config.json"];
+            if lfm3_vl {
+                filenames.push("processor_config.json");
+            }
             for name in ["tokenizer_config.json", "chat_template.jinja"] {
                 if paths.iter().any(|path| path == name) {
                     filenames.push(name);

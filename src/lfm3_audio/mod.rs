@@ -204,41 +204,8 @@ fn backbone_bindings(config: &ModelConfig) -> Result<Vec<Binding>> {
     weight_specs(config)?
         .into_iter()
         .map(|spec| {
-            let name = match spec.gguf_name.as_str() {
-                "token_embd.weight" => "lfm.model.embed_tokens.weight".to_owned(),
-                "output_norm.weight" => "lfm.model.embedding_norm.weight".to_owned(),
-                "rope_freqs.weight" => return Ok(Binding(String::new(), spec.shape, true)),
-                other => {
-                    let (layer, op) = other
-                        .strip_prefix("blk.")
-                        .and_then(|s| s.split_once('.'))
-                        .context("unknown LFM3 backbone weight")?;
-                    let op = op
-                        .strip_suffix(".weight")
-                        .context("invalid LFM3 weight name")?;
-                    let op = match op {
-                        "attn_norm" => "operator_norm",
-                        "post_attention_norm" => "post_operator_norm",
-                        "ffn_norm" => "ffn_norm",
-                        "post_ffw_norm" => "post_ffn_norm",
-                        "attn_q" => "self_attn.q_proj",
-                        "attn_k" => "self_attn.k_proj",
-                        "attn_v" => "self_attn.v_proj",
-                        "attn_gate" => "self_attn.gate_proj",
-                        "attn_output" => "self_attn.o_proj",
-                        "attn_q_norm" => "self_attn.q_norm",
-                        "attn_k_norm" => "self_attn.k_norm",
-                        "shortconv.in_proj" => "conv.in_proj",
-                        "shortconv.out_proj" => "conv.out_proj",
-                        "shortconv.conv" => "conv.conv",
-                        "ffn_gate" => "feed_forward.w1",
-                        "ffn_down" => "feed_forward.w2",
-                        "ffn_up" => "feed_forward.w3",
-                        _ => bail!("unknown LFM3 weight {op}"),
-                    };
-                    format!("lfm.model.layers.{layer}.{op}.weight")
-                }
-            };
+            let name = crate::lfm3_checkpoint::text_tensor_name(&spec.gguf_name, "lfm.model")?
+                .unwrap_or_default();
             let mut shape = spec.shape;
             if name.ends_with(".conv.conv.weight") {
                 shape.insert(1, 1);

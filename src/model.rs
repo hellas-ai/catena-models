@@ -13,6 +13,7 @@ use crate::{
     },
     checkpoint::{Checkpoint, GgufDtype, TensorView, read_gguf_model_config},
     hfhub::HubCheckpoint,
+    lfm3_checkpoint::Lfm3Weights,
     qwen_checkpoint::QwenWeights,
     spec::{ModelArchitecture, ModelConfig, TensorSpec, weight_specs},
 };
@@ -36,6 +37,7 @@ enum ModelWeights {
         views: Vec<TensorView>,
     },
     Safetensors(QwenWeights),
+    Lfm3Safetensors(Lfm3Weights),
 }
 
 impl ModelWeights {
@@ -43,6 +45,7 @@ impl ModelWeights {
         match self {
             Self::Gguf { views, .. } => views.len(),
             Self::Safetensors(weights) => weights.len(),
+            Self::Lfm3Safetensors(weights) => weights.len(),
         }
     }
 
@@ -50,6 +53,7 @@ impl ModelWeights {
         match self {
             Self::Gguf { checkpoint, views } => checkpoint.gpu_ref(&views[index]),
             Self::Safetensors(weights) => weights.gpu_ref(index),
+            Self::Lfm3Safetensors(weights) => weights.gpu_ref(index),
         }
     }
 
@@ -122,6 +126,11 @@ impl Model {
                 false,
                 Some((config, full)),
             ),
+            HubCheckpoint::Safetensors { path, config }
+                if config.architecture == ModelArchitecture::Lfm3 =>
+            {
+                Self::load_lfm3_safetensors(path, config, options, false)
+            }
             HubCheckpoint::Safetensors { path, config } => {
                 crate::qwen::validate(config, options)?;
                 let mut weights = QwenWeights::open(path, config, &weight_specs(config)?)?;
@@ -142,6 +151,55 @@ impl Model {
                 )
             }
         }
+    }
+
+    pub fn load_checkpoint_with_multimodal_options(
+        checkpoint: &HubCheckpoint,
+        options: InferenceOptions,
+    ) -> Result<Self> {
+        match checkpoint {
+            HubCheckpoint::Gguf(gguf) => {
+                Self::load_gguf_with_multimodal_options(&gguf.primary, options)
+            }
+            HubCheckpoint::Safetensors { path, config }
+                if config.architecture == ModelArchitecture::Lfm3 =>
+            {
+                Self::load_lfm3_safetensors(path, config, options, true)
+            }
+            _ => {
+                anyhow::bail!("image inputs require a full GGUF or LFM3-VL safetensors checkpoint")
+            }
+        }
+    }
+
+    fn load_lfm3_safetensors(
+        path: &Path,
+        config: &ModelConfig,
+        options: InferenceOptions,
+        multimodal: bool,
+    ) -> Result<Self> {
+        ensure!(
+            options.prefill_dtype == PrefillDtype::Bf16,
+            "LFM3 safetensors use BF16 inference"
+        );
+        if multimodal {
+            let root: serde_json::Value =
+                crate::hfhub::read_json(path.with_file_name("config.json"))?;
+            ensure!(
+                root["model_type"] == "lfm3_vl",
+                "image inputs require LFM3-VL safetensors"
+            );
+        }
+        Self::load_impl(
+            config.clone(),
+            options,
+            configured_gpu_dialect()?,
+            multimodal,
+            |runtime, config, specs| {
+                let (weights, bytes) = Lfm3Weights::load(path, config, specs, runtime)?;
+                Ok((ModelWeights::Lfm3Safetensors(weights), bytes))
+            },
+        )
     }
 
     pub fn load_gguf(gguf_path: impl AsRef<Path>) -> Result<Self> {
