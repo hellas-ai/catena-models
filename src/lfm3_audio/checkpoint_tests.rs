@@ -1,6 +1,27 @@
 use super::*;
 
 #[test]
+fn video_prompt_wraps_timestamped_pairs_in_order() -> Result<()> {
+    let expanded = expand_video_span(
+        "user\n<|vision_start|><|video|><|vision_end|>Describe this.\nassistant\n",
+        &[0.25, 1.25],
+        2,
+    )?;
+    assert_eq!(
+        expanded,
+        concat!(
+            "user\n<|vision_start|>",
+            "<0.2 seconds><|vision_start|><|video|><|video|><|vision_end|>",
+            "<1.2 seconds><|vision_start|><|video|><|video|><|vision_end|>",
+            "<|vision_end|>Describe this.\nassistant\n"
+        )
+    );
+    assert_eq!(video_token_starts(&[0, 9, 9, 1, 2, 9, 9, 3], 9, 2)?, [1, 5]);
+    assert!(video_token_starts(&[0, 9, 1, 9, 9, 3], 9, 2).is_err());
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires a GPU toolchain and GPU"]
 fn device_schedule_handles_eos_and_the_reply_budget() -> Result<()> {
     let mut source = include_str!("../catena/memory.hex").to_owned();

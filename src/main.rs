@@ -37,7 +37,7 @@ struct Args {
     #[arg(long, value_enum, default_value_t = PrefillDtype::Bf16)]
     prefill_dtype: PrefillDtype,
 
-    /// Load only the first N transformer layers (Qwen3.5 dense or MoE safetensors).
+    /// Load the first N transformer layers from GGUF or Qwen3.5 safetensors.
     #[arg(long, value_parser = parse_positive_usize, conflicts_with_all = ["image", "systemone"])]
     num_layers: Option<usize>,
 
@@ -143,7 +143,7 @@ fn main() -> Result<()> {
     }
     let checkpoint = download_model_with_layer_limit(&args.model, args.num_layers)?;
     match &checkpoint {
-        HubCheckpoint::Gguf(gguf) => eprintln!(
+        HubCheckpoint::Gguf(gguf) | HubCheckpoint::GgufPrefix { gguf, .. } => eprintln!(
             "selected {} GGUF file(s) from the Hugging Face cache",
             gguf.files.len()
         ),
@@ -209,7 +209,19 @@ fn main() -> Result<()> {
             "loaded Catena runtime and weights in {:.2?}",
             load_started.elapsed()
         );
-        return run_benchmark(&model, args.pp, args.tg, args.tg_context, args.bench_runs);
+        let full_num_layers = if args.num_layers.is_some() {
+            checkpoint.full_num_layers()?
+        } else {
+            model.config().num_layers
+        };
+        return run_benchmark(
+            &model,
+            full_num_layers,
+            args.pp,
+            args.tg,
+            args.tg_context,
+            args.bench_runs,
+        );
     }
 
     let prompt = args.prompt.as_deref().unwrap_or_default();
@@ -417,6 +429,7 @@ struct BenchRow {
 
 fn run_benchmark(
     model: &Model,
+    full_num_layers: usize,
     pp: usize,
     tg: usize,
     tg_context: usize,
@@ -465,7 +478,7 @@ fn run_benchmark(
             stddev_tokens_per_second: stddev,
         });
     }
-    print_benchmark_table(model, &rows);
+    print_benchmark_table(model, full_num_layers, &rows);
     Ok(())
 }
 
@@ -495,12 +508,13 @@ fn tokens_per_second_stats(samples: &[(usize, Duration)]) -> (f64, Option<f64>) 
     (mean, stddev)
 }
 
-fn print_benchmark_table(model: &Model, rows: &[BenchRow]) {
-    let name = format!(
-        "{} (layers: {})",
-        model.display_name(),
-        model.config().num_layers
-    );
+fn print_benchmark_table(model: &Model, full_num_layers: usize, rows: &[BenchRow]) {
+    let num_layers = model.config().num_layers;
+    let name = if num_layers != full_num_layers {
+        format!("{} (layers: {num_layers})", model.display_name())
+    } else {
+        model.display_name().to_owned()
+    };
     let model_width = 40_usize.max(name.chars().count());
     println!(
         "| {:model_width$} | {:10} | {:10} | {:>15} | {:>20} |",

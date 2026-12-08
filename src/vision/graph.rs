@@ -96,8 +96,11 @@ impl Builder {
             vec![w(x), w(y), w("hidden-count")],
         )
     }
-    fn render(self, result: &str, names: &[String], lfm3: bool) -> String {
+    fn render(self, result: &str, names: &[String], lfm3: bool, video: bool) -> String {
         let mut last = BTreeMap::new();
+        if video {
+            last.extend([("patches".to_owned(), 0), ("second-patches".to_owned(), 0)]);
+        }
         for (i, op) in self.ops.iter().enumerate() {
             last.insert(op.out.clone(), i);
             for output in &op.extra {
@@ -161,6 +164,12 @@ impl Builder {
         }
         body += &w(aliases.get(result).map(String::as_str).unwrap_or(result));
         let mut types = vec!["((cap.ref mem) val)"; 5];
+        let (entry, pixels) = if video {
+            types.splice(..1, ["((cap.own mem) val)"; 2]);
+            ("vision.encode-video-pair", "patches second-patches")
+        } else {
+            ("vision.encode", "patches")
+        };
         if lfm3 {
             types.push("(u64 val)");
         }
@@ -169,14 +178,14 @@ impl Builder {
         let width = if lfm3 { "width " } else { "" };
         let weight_args: Vec<_> = (0..names.len()).map(|i| format!("w{i}")).collect();
         format!(
-            "\n(def program vision.encode : {{{types}}} -> ((cap.own mem) val)\n= ([patches positions indices coefficients frequencies {width}{}.]\n{body}))\n",
+            "\n(def program {entry} : {{{types}}} -> ((cap.own mem) val)\n= ([{pixels} positions indices coefficients frequencies {width}{}.]\n{body}))\n",
             weight_args.join(" ")
         )
     }
 }
 pub(crate) fn source(config: &VisionConfig, names: &[String]) -> String {
     if config.kind == VisionKind::Lfm3 {
-        return lfm3_source(config, names);
+        return lfm3_source(config, names, false);
     }
     let h = config.hidden_size;
     let dim = h / config.heads;
@@ -339,7 +348,7 @@ pub(crate) fn source(config: &VisionConfig, names: &[String]) -> String {
         ],
     );
     x = b.linear(&x, "mm.2", "merged-rows", merged, config.output_size);
-    let source = b.render(&x, names, false);
+    let source = b.render(&x, names, false, false);
     let marker = format!(
         "{}.]\n",
         (0..names.len())
@@ -351,7 +360,7 @@ pub(crate) fn source(config: &VisionConfig, names: &[String]) -> String {
     source.replacen(&marker, &prelude, 1)
 }
 
-fn lfm3_source(config: &VisionConfig, names: &[String]) -> String {
+pub(super) fn lfm3_source(config: &VisionConfig, names: &[String], video: bool) -> String {
     let h = config.hidden_size;
     let d = h / config.heads;
     let k = d * config.kv_heads;
@@ -373,8 +382,9 @@ fn lfm3_source(config: &VisionConfig, names: &[String]) -> String {
             .map(|(i, n)| (n.clone(), format!("w{i}")))
             .collect(),
     };
+    let access = if video { "own" } else { "ref" };
     let mut prelude = format!(
-        " ([.patches] stdlib.models.memory.ref-count-f32 [elements.])\n ({{[.elements] {}}} stdlib.models.memory.u64.div [rows.])\n ({{[.rows] {}}} stdlib.models.memory.u64.div [merged-rows.])\n ({{[.rows] {}}} stdlib.models.memory.u64.mul [hidden-count.])\n ({{[.rows] {}}} stdlib.models.memory.u64.mul [ff-count.])\n ({{[.rows] {}}} stdlib.models.memory.u64.mul [head-rows.])\n ({{[.rows] {}}} stdlib.models.memory.u64.mul [key-head-rows.])\n\n",
+        " ([.patches] stdlib.models.memory.{access}-count-f32 [elements.])\n ({{[.elements] {}}} stdlib.models.memory.u64.div [rows.])\n ({{[.rows] {}}} stdlib.models.memory.u64.div [merged-rows.])\n ({{[.rows] {}}} stdlib.models.memory.u64.mul [hidden-count.])\n ({{[.rows] {}}} stdlib.models.memory.u64.mul [ff-count.])\n ({{[.rows] {}}} stdlib.models.memory.u64.mul [head-rows.])\n ({{[.rows] {}}} stdlib.models.memory.u64.mul [key-head-rows.])\n\n",
         c(3 * config.patch_size * config.patch_size),
         c(4),
         c(h),
@@ -383,18 +393,39 @@ fn lfm3_source(config: &VisionConfig, names: &[String]) -> String {
         c(config.kv_heads)
     );
     let ci = 3 * config.patch_size * config.patch_size;
-    let patches = b.op(
-        "stdlib.vision.wmma.m64n64k32.patch.linear-rr.native",
-        vec![
-            w("patches"),
-            b.weight("v.patch_embd.weight"),
-            b.weight("__zero"),
-            w("rows"),
-            c(ci),
-            c(h),
-            b.weight("v.patch_embd.weight.1"),
-        ],
-    );
+    let patches = if video {
+        let [first, second] = [
+            ("patches", "v.patch_embd.weight"),
+            ("second-patches", "v.patch_embd.weight.1"),
+        ]
+        .map(|(input, weight)| {
+            b.op(
+                "stdlib.vision.wmma.linear-own",
+                vec![
+                    w(input),
+                    b.weight(weight),
+                    b.weight("__zero"),
+                    w("rows"),
+                    c(ci),
+                    c(h),
+                ],
+            )
+        });
+        b.add(&first, &second)
+    } else {
+        b.op(
+            "stdlib.vision.wmma.m64n64k32.patch.linear-rr.native",
+            vec![
+                w("patches"),
+                b.weight("v.patch_embd.weight"),
+                b.weight("__zero"),
+                w("rows"),
+                c(ci),
+                c(h),
+                b.weight("v.patch_embd.weight.1"),
+            ],
+        )
+    };
     let mut x = b.op(
         "stdlib.lfm3.vision.rms",
         vec![
@@ -547,7 +578,7 @@ fn lfm3_source(config: &VisionConfig, names: &[String]) -> String {
         ],
     );
     x = b.linear(&x, "mm.2", "merged-rows", 4 * h, config.output_size);
-    let source = b.render(&x, names, true);
+    let source = b.render(&x, names, true, video);
     let marker = format!(
         "{}.]\n",
         (0..names.len())

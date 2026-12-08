@@ -35,6 +35,21 @@ pub(crate) struct MappedWeight {
 }
 
 impl MappedWeight {
+    pub(crate) fn from_file(file: &File, offset: usize, len: usize) -> Result<Self> {
+        // SAFETY: sysconf with _SC_PAGESIZE has no pointer arguments.
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        ensure!(page_size > 0, "could not determine the host page size");
+        let within_page = offset % page_size as usize;
+        // SAFETY: callers supply a validated tensor range in an immutable file.
+        let bytes = unsafe {
+            MmapOptions::new()
+                .offset((offset - within_page) as u64)
+                .len(within_page + len)
+                .map(file)?
+        };
+        Self::new(bytes, within_page, len)
+    }
+
     pub(crate) fn new(bytes: Mmap, offset: usize, len: usize) -> Result<Self> {
         let registration = GpuRegistration::new(&bytes, GpuDialect::Hip)?;
         Ok(Self {
@@ -373,19 +388,8 @@ impl Weights {
             t.dtype == Dtype::BF16 && t.offset % 2 == 0,
             "{name}: expected aligned BF16"
         );
-        // SAFETY: sysconf with _SC_PAGESIZE has no pointer arguments.
-        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        ensure!(page_size > 0, "could not determine the host page size");
-        let offset = t.offset % page_size as usize;
-        // SAFETY: the same immutable file and validated range back the shard mmap.
-        let bytes = unsafe {
-            MmapOptions::new()
-                .offset((t.offset - offset) as u64)
-                .len(offset + t.len)
-                .map(&self.shards[t.file].file)?
-        };
-        self.mapped
-            .insert(name.to_owned(), MappedWeight::new(bytes, offset, t.len)?);
+        let mapping = MappedWeight::from_file(&self.shards[t.file].file, t.offset, t.len)?;
+        self.mapped.insert(name.to_owned(), mapping);
         Ok(())
     }
     pub fn gpu_ref(&self, name: &str) -> Result<MemRef<'_>> {

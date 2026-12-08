@@ -18,6 +18,11 @@ pub struct HubGguf {
 #[derive(Debug, Clone)]
 pub enum HubCheckpoint {
     Gguf(HubGguf),
+    GgufPrefix {
+        gguf: HubGguf,
+        full: Box<ModelConfig>,
+        config: Box<ModelConfig>,
+    },
     Safetensors {
         path: PathBuf,
         config: Box<ModelConfig>,
@@ -27,7 +32,7 @@ pub enum HubCheckpoint {
 impl HubCheckpoint {
     pub fn gguf_path(&self) -> Option<&std::path::Path> {
         match self {
-            Self::Gguf(gguf) => Some(&gguf.primary),
+            Self::Gguf(gguf) | Self::GgufPrefix { gguf, .. } => Some(&gguf.primary),
             Self::Safetensors { .. } => None,
         }
     }
@@ -35,14 +40,33 @@ impl HubCheckpoint {
     pub fn config(&self) -> Result<ModelConfig> {
         match self {
             Self::Gguf(gguf) => read_gguf_model_config(&gguf.primary),
-            Self::Safetensors { config, .. } => Ok(config.as_ref().clone()),
+            Self::GgufPrefix { config, .. } | Self::Safetensors { config, .. } => {
+                Ok(config.as_ref().clone())
+            }
+        }
+    }
+
+    /// Return the original transformer depth before any layer limit.
+    pub fn full_num_layers(&self) -> Result<usize> {
+        match self {
+            Self::Gguf(gguf) => Ok(read_gguf_model_config(&gguf.primary)?.num_layers),
+            Self::GgufPrefix { full, .. } => Ok(full.num_layers),
+            Self::Safetensors { path, config } => {
+                let full = crate::qwen_checkpoint::read_config(
+                    &path.with_file_name("config.json"),
+                    config.model_name.as_deref().unwrap_or_default(),
+                )?;
+                Ok(full.num_layers)
+            }
         }
     }
 
     pub fn tokenizer(&self) -> Result<QwenTokenizer> {
         match self {
-            Self::Gguf(gguf) => QwenTokenizer::from_gguf(&gguf.primary)?
-                .context("HF checkpoint has no embedded tokenizer"),
+            Self::Gguf(gguf) | Self::GgufPrefix { gguf, .. } => {
+                QwenTokenizer::from_gguf(&gguf.primary)?
+                    .context("HF checkpoint has no embedded tokenizer")
+            }
             Self::Safetensors { path, .. } => {
                 QwenTokenizer::from_hf_files(path.parent().context("missing checkpoint directory")?)
             }
@@ -55,7 +79,7 @@ impl HubCheckpoint {
 pub fn download_gguf(model: &str) -> Result<HubGguf> {
     match download_checkpoint(model, false, None)? {
         HubCheckpoint::Gguf(gguf) => Ok(gguf),
-        HubCheckpoint::Safetensors { .. } => unreachable!(),
+        HubCheckpoint::GgufPrefix { .. } | HubCheckpoint::Safetensors { .. } => unreachable!(),
     }
 }
 
@@ -64,7 +88,7 @@ pub fn download_model(model: &str) -> Result<HubCheckpoint> {
     download_model_with_layer_limit(model, None)
 }
 
-/// Resolve a prefix of a Qwen3.5 safetensors model without fetching unused shards.
+/// Resolve a text checkpoint and optionally limit its transformer depth.
 pub fn download_model_with_layer_limit(
     model: &str,
     num_layers: Option<usize>,
@@ -104,30 +128,29 @@ fn download_checkpoint(
             .send()
             .with_context(|| format!("downloading {repo_id}/{path}"))
     };
-    let selectable = if num_layers.is_some() {
-        ensure!(
-            variant.is_none(),
-            "--num-layers requires safetensors without a GGUF variant"
-        );
-        ensure!(
-            paths
-                .iter()
-                .any(|p| p == "model.safetensors" || p == "model.safetensors.index.json"),
-            "--num-layers requires a safetensors checkpoint"
-        );
-        paths
-            .iter()
-            .filter(|p| !is_model_gguf(p))
-            .cloned()
-            .collect()
-    } else {
-        paths.clone()
-    };
-    match select_model_files(&selectable, variant, allow_safetensors)
+    match select_model_files(&paths, variant, allow_safetensors, num_layers.is_some())
         .with_context(|| format!("selecting checkpoint from {repo_id}"))?
     {
         ModelFiles::Gguf(selected) => {
-            download_gguf_files(&selected, fetch).map(HubCheckpoint::Gguf)
+            let gguf = download_gguf_files(&selected, fetch)?;
+            if let Some(count) = num_layers {
+                let full = read_gguf_model_config(&gguf.primary)?;
+                ensure!(
+                    full.lfm3.is_none()
+                        || crate::systemone::Metadata::read(&gguf.primary)?.is_none(),
+                    "--num-layers is unavailable for System One checkpoints"
+                );
+                let mut config = full.clone();
+                truncate_layers(&mut config, count)?;
+                if count < full.num_layers {
+                    return Ok(HubCheckpoint::GgufPrefix {
+                        gguf,
+                        full: Box::new(full),
+                        config: Box::new(config),
+                    });
+                }
+            }
+            Ok(HubCheckpoint::Gguf(gguf))
         }
         ModelFiles::Safetensors(checkpoint) => {
             let config_path = fetch("config.json")?;
@@ -169,6 +192,10 @@ fn limit_layers(config: &mut ModelConfig, count: usize) -> Result<()> {
         config.is_qwen35(),
         "--num-layers currently requires Qwen3.5 dense or MoE text safetensors"
     );
+    truncate_layers(config, count)
+}
+
+fn truncate_layers(config: &mut ModelConfig, count: usize) -> Result<()> {
     ensure!(
         count > 0 && count <= config.num_layers,
         "--num-layers must be between 1 and {} (got {count})",
@@ -178,7 +205,14 @@ fn limit_layers(config: &mut ModelConfig, count: usize) -> Result<()> {
         "selected {count} of {} transformer layers",
         config.num_layers
     );
-    config.num_layers = count;
+    if count < config.num_layers {
+        config.num_layers = count;
+        config.num_nextn_layers = 0;
+        if let Some(lfm3) = &mut config.lfm3 {
+            lfm3.kv_heads.truncate(count);
+            lfm3.sliding_layers.truncate(count);
+        }
+    }
     config.validate()
 }
 
@@ -192,7 +226,18 @@ fn select_model_files(
     paths: &[String],
     variant: Option<&str>,
     allow_safetensors: bool,
+    limit_layers: bool,
 ) -> Result<ModelFiles> {
+    let safetensors = ["model.safetensors", "model.safetensors.index.json"]
+        .into_iter()
+        .find(|name| paths.iter().any(|p| p == name));
+    if allow_safetensors
+        && limit_layers
+        && variant.is_none()
+        && let Some(checkpoint) = safetensors
+    {
+        return Ok(ModelFiles::Safetensors(checkpoint));
+    }
     let ggufs = paths
         .iter()
         .filter(|p| is_model_gguf(p))
@@ -201,9 +246,7 @@ fn select_model_files(
     if !ggufs.is_empty() || !allow_safetensors || variant.is_some() {
         return select_checkpoint(&ggufs, variant).map(ModelFiles::Gguf);
     }
-    ["model.safetensors", "model.safetensors.index.json"]
-        .into_iter()
-        .find(|name| paths.iter().any(|p| p == name))
+    safetensors
         .map(ModelFiles::Safetensors)
         .context("repository contains no model GGUF or safetensors checkpoint")
 }
@@ -664,6 +707,35 @@ mod model_files_tests {
     }
 
     #[test]
+    fn gguf_layer_limit_respects_variants_and_checkpoint_depth() -> Result<()> {
+        let paths =
+            ["model.safetensors", "model-BF16.gguf", "model-Q4_K_M.gguf"].map(str::to_owned);
+        assert_eq!(
+            select_model_files(&paths, None, true, true)?,
+            ModelFiles::Safetensors("model.safetensors")
+        );
+        assert_eq!(
+            select_model_files(&paths, Some("BF16"), true, true)?,
+            ModelFiles::Gguf(vec![paths[1].clone()])
+        );
+        assert_eq!(
+            select_model_files(&paths[1..2], None, true, true)?,
+            ModelFiles::Gguf(vec![paths[1].clone()])
+        );
+        assert!(select_model_files(&paths[1..], None, true, true).is_err());
+        let mut config = ModelConfig::qwen3_0_6b();
+        config.num_nextn_layers = 1;
+        let full = config.num_layers;
+        assert!(truncate_layers(&mut config, full + 1).is_err());
+        truncate_layers(&mut config, full)?;
+        assert_eq!(config.num_nextn_layers, 1);
+        truncate_layers(&mut config, 1)?;
+        assert_eq!(config.num_layers, 1);
+        assert_eq!(config.num_nextn_layers, 0);
+        Ok(())
+    }
+
+    #[test]
     fn moe_selection_includes_experts_scales_and_fused_layouts() -> Result<()> {
         let mut config = ModelConfig::qwen36_35b_a3b();
         limit_layers(&mut config, 4)?;
@@ -804,23 +876,23 @@ mod model_files_tests {
             "model.safetensors.index.json".into(),
         ];
         assert_eq!(
-            select_model_files(&paths, None, true)?,
+            select_model_files(&paths, None, true, false)?,
             ModelFiles::Safetensors("model.safetensors.index.json")
         );
         paths.push("model.safetensors".into());
         assert_eq!(
-            select_model_files(&paths, None, true)?,
+            select_model_files(&paths, None, true, false)?,
             ModelFiles::Safetensors("model.safetensors")
         );
-        assert!(select_model_files(&paths, Some("BF16"), true).is_err());
+        assert!(select_model_files(&paths, Some("BF16"), true, false).is_err());
         paths.push("model-BF16.gguf".into());
         assert_eq!(
-            select_model_files(&paths, None, true)?,
+            select_model_files(&paths, None, true, false)?,
             ModelFiles::Gguf(vec!["model-BF16.gguf".into()])
         );
         paths.push("model-F32-00001-of-00002.gguf".into());
-        assert!(select_model_files(&paths, Some("F32"), true).is_err());
-        assert!(select_model_files(&paths, Some("missing"), true).is_err());
+        assert!(select_model_files(&paths, Some("F32"), true, false).is_err());
+        assert!(select_model_files(&paths, Some("missing"), true, false).is_err());
         Ok(())
     }
     #[test]

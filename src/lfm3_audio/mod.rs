@@ -25,7 +25,7 @@ use crate::{
     qwen::fused::append_hex,
     spec::{Lfm3Config, ModelArchitecture, ModelConfig, WeightDtype, weight_specs},
     tokenizer::QwenTokenizer,
-    vision::{ImageEmbedding, VisionModel},
+    vision::{ImageEmbedding, VisionConfig, VisionModel, video::VideoFrames},
     weights::Weights,
 };
 
@@ -270,6 +270,47 @@ fn render_prompt(tokenizer: &QwenTokenizer, messages: &[Json]) -> Result<String>
         bos_token => tokenizer.bos_token(), eos_token => tokenizer.eos_token(),
         enable_thinking => false,
     })?)
+}
+
+fn expand_video_span(prompt: &str, timestamps: &[f64], tokens_per_pair: usize) -> Result<String> {
+    const VIDEO: &str = "<|video|>";
+    let (front, end) = prompt
+        .split_once("<|vision_start|><|video|><|vision_end|>")
+        .context("missing wrapped video placeholder")?;
+    ensure!(
+        !front.contains(VIDEO) && !end.contains(VIDEO),
+        "extra video placeholder"
+    );
+    let placeholders = VIDEO.repeat(tokens_per_pair);
+    let mut expanded = format!("{front}<|vision_start|>");
+    for timestamp in timestamps {
+        expanded.push_str(&format!(
+            "<{timestamp:.1} seconds><|vision_start|>{placeholders}<|vision_end|>"
+        ));
+    }
+    expanded.push_str("<|vision_end|>");
+    expanded.push_str(end);
+    Ok(expanded)
+}
+
+fn video_token_starts(
+    tokens: &[u64],
+    video_token: u64,
+    tokens_per_pair: usize,
+) -> Result<Vec<usize>> {
+    let mut offset = 0;
+    let mut starts = Vec::new();
+    for group in tokens.chunk_by(|a, b| (*a == video_token) == (*b == video_token)) {
+        if group[0] == video_token {
+            ensure!(
+                group.len() == tokens_per_pair,
+                "incorrect video token count in frame pair"
+            );
+            starts.push(offset);
+        }
+        offset += group.len();
+    }
+    Ok(starts)
 }
 
 #[repr(u64)]
@@ -646,7 +687,7 @@ impl VoiceModel {
         let suffix = self.tokenizer.encode_without_special_tokens(suffix)?;
         let reply =
             self.session(0)
-                .generate(&prefix, &suffix, Some(waveform), None, Task::Text, None)?;
+                .generate(&prefix, &suffix, Some(waveform), &[], Task::Text, None)?;
         Ok(reply.text)
     }
 
@@ -675,7 +716,7 @@ impl VoiceModel {
             .encode_without_special_tokens(&format!("{prompt}<|audio_start|>"))?;
         let reply = self
             .session(seed)
-            .generate(&prompt, &[], None, None, Task::Tts, None)?;
+            .generate(&prompt, &[], None, &[], Task::Tts, None)?;
         ensure!(!reply.samples.is_empty(), "TTS returned no speech");
         Ok(reply.samples)
     }
@@ -746,14 +787,60 @@ impl VoiceModel {
             std::iter::repeat_n(image_token, image.token_count()),
         );
         let task = if speak { Task::Chat } else { Task::Text };
-        self.session(seed).generate(
-            &prefix,
-            &suffix,
-            waveform,
-            Some((&image, start)),
-            task,
-            None,
-        )
+        self.session(seed)
+            .generate(&prefix, &suffix, waveform, &[(&image, start)], task, None)
+    }
+
+    pub fn describe_video(&self, path: &Path, question: &str) -> Result<String> {
+        let projector = self
+            .vision
+            .as_deref()
+            .context("video input requires LFM3-Omni")?;
+        let config = VisionConfig::from_gguf(projector)?;
+        let video = VideoFrames::open(path, &config)?;
+        let timestamps = video
+            .pairs()
+            .map(|(timestamp, _, _)| timestamp)
+            .collect::<Vec<_>>();
+        let tokens_per_pair = video.tokens_per_pair(&config);
+        let rendered = render_prompt(
+            &self.tokenizer,
+            &[json!({"role":"user","content":[{"type":"video"}, {"type":"text","text":question}]})],
+        )?;
+        let prompt = expand_video_span(&rendered, &timestamps, tokens_per_pair)?;
+        let tokens = self.tokenizer.encode_without_special_tokens(&prompt)?;
+        let video_token = self.tokenizer.special_token_id("<|video|>")?;
+        let starts = video_token_starts(&tokens, video_token, tokens_per_pair)?;
+        ensure!(
+            starts.len() == timestamps.len(),
+            "video tokens do not match the sampled frame pairs"
+        );
+        ensure!(
+            tokens.len() as u64 + REPLY_BUDGET + 1 <= CAPACITY,
+            "video prompt and reply budget exceed the context limit"
+        );
+
+        let vision = VisionModel::load_video_gguf(projector, self.dialect)?;
+        let started = Instant::now();
+        let pairs = video
+            .pairs()
+            .map(|(_, first, second)| {
+                let first = video.patches(first, &config);
+                let second = video.patches(second, &config);
+                vision.encode_frame_pair(&first, &second)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        eprintln!(
+            "video encoded {} frame pairs into {} vision tokens ({:.2?})",
+            pairs.len(),
+            pairs.len() * tokens_per_pair,
+            started.elapsed()
+        );
+        let spans = pairs.iter().zip(starts).collect::<Vec<_>>();
+        Ok(self
+            .session(0)
+            .generate(&tokens, &[], None, &spans, Task::Text, None)?
+            .text)
     }
 
     fn main_ref(&self, binding: &Binding) -> Result<MemRef<'_>> {
@@ -794,7 +881,7 @@ impl VoiceSession<'_> {
             prefix,
             &prompt.suffix,
             Some(waveform),
-            None,
+            &[],
             Task::Chat,
             timings,
         )
@@ -805,7 +892,7 @@ impl VoiceSession<'_> {
         prefix: &[u64],
         suffix: &[u64],
         waveform: Option<&[f32]>,
-        image: Option<(&ImageEmbedding, usize)>,
+        vision: &[(&ImageEmbedding, usize)],
         task: Task,
         mut timings: Option<&mut ReplyTimings>,
     ) -> Result<VoiceReply> {
@@ -858,7 +945,7 @@ impl VoiceSession<'_> {
                 timings.audio_encoder = start.elapsed();
             }
             let (front, end);
-            let (prefix, suffix) = if task == Task::Chat && image.is_none() {
+            let (prefix, suffix) = if task == Task::Chat && vision.is_empty() {
                 let cached = &model.chat_embeddings;
                 let prefix = if self.position == 0 {
                     &cached.first_prefix
@@ -878,8 +965,9 @@ impl VoiceSession<'_> {
         } else {
             embed_tokens(&model.runtime, &model.artifact, embeddings, prefix)?
         };
-        let prompt = if let Some((image, start)) = image {
-            one_buffer(model.artifact.exec_values(
+        let mut prompt = prompt;
+        for &(image, start) in vision {
+            prompt = one_buffer(model.artifact.exec_values(
                 "qwen3.mm-insert-image",
                 vec![
                     prompt.into(),
@@ -887,10 +975,8 @@ impl VoiceSession<'_> {
                     (start as u64).into(),
                     (image.width as u64).into(),
                 ],
-            )?)?
-        } else {
-            prompt
-        };
+            )?)?;
+        }
         let generation = model
             .bindings
             .depth

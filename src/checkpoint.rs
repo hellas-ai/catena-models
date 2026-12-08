@@ -12,7 +12,10 @@ use catena_lang::{codegen::GpuDialect, runtime::MemRef};
 use libloading::{Library, Symbol};
 use memmap2::{Mmap, MmapOptions};
 
-use crate::spec::{ModelArchitecture, ModelConfig, TensorSpec, WeightDtype, weight_specs};
+use crate::{
+    spec::{ModelArchitecture, ModelConfig, TensorSpec, WeightDtype, weight_specs},
+    weights::MappedWeight,
+};
 
 const GGUF_MAGIC: u32 = 0x4655_4747;
 const GGUF_VERSION: u32 = 3;
@@ -109,22 +112,12 @@ struct GpuGgufFile {
 enum GpuStorage {
     HostMapped(GpuRegistration),
     CudaDevice(CudaDeviceCopy),
+    Selected(HashMap<usize, ResidentTensor>),
 }
 
-impl GpuStorage {
-    fn device_base(&self) -> NonNull<c_void> {
-        match self {
-            Self::HostMapped(registration) => registration.device_base,
-            Self::CudaDevice(copy) => copy.device_base,
-        }
-    }
-
-    fn dialect(&self) -> GpuDialect {
-        match self {
-            Self::HostMapped(registration) => registration.dialect,
-            Self::CudaDevice(_) => GpuDialect::Cuda,
-        }
-    }
+enum ResidentTensor {
+    Hip(MappedWeight),
+    Cuda(CudaDeviceCopy),
 }
 
 impl Checkpoint {
@@ -143,6 +136,33 @@ impl Checkpoint {
         Self::open_inventory(path, &specs, Some(config), &[], dialect)
     }
 
+    pub(crate) fn open_prefix(
+        path: &Path,
+        full: &ModelConfig,
+        specs: &[TensorSpec],
+        dialect: GpuDialect,
+    ) -> Result<Self> {
+        let files = open_gguf_files(path)?;
+        let (tensor_files, views) = select_prefix_views(&files, full, specs)?;
+        let files = files
+            .into_iter()
+            .zip(views)
+            .map(|(file, views)| {
+                let resident = prepare_selected(&file, views, dialect).with_context(|| {
+                    format!("preparing retained tensors from {}", file.path.display())
+                })?;
+                Ok(GpuGgufFile {
+                    storage: GpuStorage::Selected(resident),
+                    file,
+                })
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            files,
+            tensor_files,
+        })
+    }
+
     pub(crate) fn open_inventory(
         path: impl AsRef<Path>,
         specs: &[TensorSpec],
@@ -150,11 +170,7 @@ impl Checkpoint {
         auxiliary_prefixes: &[&str],
         dialect: GpuDialect,
     ) -> Result<Self> {
-        let paths = resolve_gguf_paths(path.as_ref())?;
-        let files = paths
-            .iter()
-            .map(GgufFile::open)
-            .collect::<Result<Vec<_>>>()?;
+        let files = open_gguf_files(path.as_ref())?;
         let tensor_files = validate_files(&files, specs, config, auxiliary_prefixes)?;
         let gpu_files = files
             .into_iter()
@@ -208,26 +224,17 @@ impl Checkpoint {
             end <= gpu_file.file.bytes.len(),
             "GGUF device view is out of bounds"
         );
-        // SAFETY: storage covers the entire GGUF file; the validated range lies
-        // inside it, and the returned borrow is tied to `self`.
-        let data = unsafe {
-            gpu_file
-                .storage
-                .device_base()
-                .as_ptr()
-                .cast::<u8>()
-                .add(view.file_offset)
-                .cast::<c_void>()
-        };
-        // SAFETY: GPU storage remains live until `self` can no longer be borrowed.
-        Ok(unsafe {
-            MemRef::from_raw_parts(
-                data,
-                view.byte_len as u64,
-                gpu_file.storage.dialect(),
-                &gpu_file.storage,
-            )
-        })
+        match &gpu_file.storage {
+            GpuStorage::HostMapped(mapping) => mapping.reference(view.file_offset, view.byte_len),
+            GpuStorage::CudaDevice(copy) => copy.reference(view.file_offset, view.byte_len),
+            GpuStorage::Selected(tensors) => match tensors
+                .get(&view.file_offset)
+                .context("GGUF tensor was not retained")?
+            {
+                ResidentTensor::Hip(mapping) => mapping.gpu_ref(),
+                ResidentTensor::Cuda(copy) => copy.reference(0, view.byte_len),
+            },
+        }
     }
 
     /// Small F16 vision patchifiers are widened once at load time.
@@ -259,6 +266,58 @@ impl Checkpoint {
     pub fn file_count(&self) -> usize {
         self.files.len()
     }
+}
+
+fn open_gguf_files(path: &Path) -> Result<Vec<GgufFile>> {
+    resolve_gguf_paths(path)?
+        .iter()
+        .map(GgufFile::open)
+        .collect()
+}
+
+fn select_prefix_views(
+    files: &[GgufFile],
+    full: &ModelConfig,
+    specs: &[TensorSpec],
+) -> Result<(HashMap<String, usize>, Vec<Vec<TensorView>>)> {
+    let full_inventory = validate_files(files, &weight_specs(full)?, Some(full), &[])?;
+    let mut selected = HashMap::with_capacity(specs.len());
+    let mut views = vec![Vec::new(); files.len()];
+    for spec in specs {
+        let &file_index = full_inventory
+            .get(&spec.gguf_name)
+            .with_context(|| format!("GGUF is missing retained tensor {}", spec.gguf_name))?;
+        if selected
+            .insert(spec.gguf_name.clone(), file_index)
+            .is_none()
+        {
+            views[file_index].push(files[file_index].tensor_view(spec, file_index)?);
+        }
+    }
+    Ok((selected, views))
+}
+
+fn prepare_selected(
+    file: &GgufFile,
+    views: Vec<TensorView>,
+    dialect: GpuDialect,
+) -> Result<HashMap<usize, ResidentTensor>> {
+    let host_file = (dialect == GpuDialect::Hip && !views.is_empty())
+        .then(|| File::open(&file.path))
+        .transpose()?;
+    views
+        .into_iter()
+        .map(|view| {
+            let start = view.file_offset;
+            let len = view.byte_len;
+            let tensor = if let Some(host_file) = &host_file {
+                ResidentTensor::Hip(MappedWeight::from_file(host_file, start, len)?)
+            } else {
+                ResidentTensor::Cuda(CudaDeviceCopy::new(&file.bytes[start..start + len])?)
+            };
+            Ok((start, tensor))
+        })
+        .collect()
 }
 
 fn resolve_gguf_paths(path: &Path) -> Result<Vec<PathBuf>> {
@@ -828,6 +887,7 @@ impl GgufFile {
 
 struct CudaDeviceCopy {
     device_base: NonNull<c_void>,
+    byte_len: usize,
     free: DeviceFree,
     error_string: GetErrorString,
     _library: Library,
@@ -870,9 +930,28 @@ impl CudaDeviceCopy {
 
         Ok(Self {
             device_base,
+            byte_len: bytes.len(),
             free,
             error_string,
             _library: library,
+        })
+    }
+
+    fn reference(&self, offset: usize, len: usize) -> Result<MemRef<'_>> {
+        ensure!(
+            offset
+                .checked_add(len)
+                .is_some_and(|end| end <= self.byte_len),
+            "CUDA GGUF tensor view out of bounds"
+        );
+        // SAFETY: the range lies in the live device allocation owned by self.
+        Ok(unsafe {
+            MemRef::from_raw_parts(
+                self.device_base.as_ptr().cast::<u8>().add(offset).cast(),
+                len as u64,
+                GpuDialect::Cuda,
+                self,
+            )
         })
     }
 }
@@ -1569,6 +1648,84 @@ mod tests {
             paths,
             ["part-00001.gguf", "part-00002.gguf"].map(|name| directory.join(name))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn gguf_prefix_selects_globals_and_retained_tensors_across_shards() -> Result<()> {
+        let mut full = ModelConfig::qwen3_0_6b();
+        full.num_layers = 2;
+        full.num_nextn_layers = 1;
+        full.vocabulary_size = 16;
+        full.hidden_size = 64;
+        full.intermediate_size = 128;
+        full.num_attention_heads = 1;
+        full.num_key_value_heads = 1;
+        full.head_dim = 64;
+        full.rope_dimension_count = 64;
+        let mut prefix = full.clone();
+        prefix.num_layers = 1;
+        prefix.num_nextn_layers = 0;
+
+        let mut specs = weight_specs(&full)?;
+        specs.push(TensorSpec {
+            name: "nextn".into(),
+            gguf_name: "blk.2.nextn.weight".into(),
+            dtype: WeightDtype::F32,
+            shape: vec![1],
+            sources: Vec::new(),
+        });
+        let write_shard = |path: &Path, specs: &[&TensorSpec]| -> Result<()> {
+            let mut bytes = Vec::new();
+            push_u32(&mut bytes, GGUF_MAGIC);
+            push_u32(&mut bytes, GGUF_VERSION);
+            push_u64(&mut bytes, specs.len() as u64);
+            push_u64(&mut bytes, 0);
+            let mut offset = 0;
+            for spec in specs {
+                push_string(&mut bytes, &spec.gguf_name);
+                push_u32(&mut bytes, spec.shape.len() as u32);
+                for &dim in spec.shape.iter().rev() {
+                    push_u64(&mut bytes, dim as u64);
+                }
+                let (dtype, size) = if spec.dtype == WeightDtype::F32 {
+                    (0, 4)
+                } else {
+                    (30, 2)
+                };
+                push_u32(&mut bytes, dtype);
+                push_u64(&mut bytes, offset as u64);
+                offset += (spec.element_count() * size).next_multiple_of(DEFAULT_ALIGNMENT);
+            }
+            bytes.resize(bytes.len().next_multiple_of(DEFAULT_ALIGNMENT) + offset, 0);
+            fs::write(path, bytes)?;
+            Ok(())
+        };
+        let unique = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let temp = std::env::temp_dir();
+        let paths = [1, 2].map(|n| temp.join(format!("gguf-prefix-{unique}-{n:05}-of-00002.gguf")));
+        let mut seen = HashSet::new();
+        let (first, second) = specs
+            .iter()
+            .filter(|spec| seen.insert(&spec.gguf_name))
+            .partition::<Vec<_>, _>(|spec| spec.gguf_name.starts_with("blk.0."));
+        write_shard(&paths[0], &first)?;
+        write_shard(&paths[1], &second)?;
+        let result = open_gguf_files(&paths[0])
+            .and_then(|files| select_prefix_views(&files, &full, &weight_specs(&prefix)?));
+        for path in paths {
+            fs::remove_file(path)?;
+        }
+        let (selected, views) = result?;
+        assert_eq!(selected["token_embd.weight"], 1);
+        assert_eq!(selected["output_norm.weight"], 1);
+        assert_eq!(selected["blk.0.attn_q.weight"], 0);
+        assert!(
+            selected
+                .keys()
+                .all(|name| !name.starts_with("blk.1.") && !name.starts_with("blk.2."))
+        );
+        assert_eq!(views.iter().map(Vec::len).sum::<usize>(), selected.len());
         Ok(())
     }
 

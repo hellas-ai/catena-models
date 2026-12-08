@@ -336,12 +336,21 @@ fn source_impl(
     } else {
         1
     };
-    let count = e.op(
-        &["capacity", &c(workspace_layers * 2 * cfg.key_value_size())],
-        "stdlib.models.memory.u64.mul",
-    );
+    // Keep both session buffers present for prefixes with no attention or no convolution.
+    // The state-zero kernels need at least one launch block.
+    let count = if workspace_layers == 0 {
+        c(4)
+    } else {
+        e.op(
+            &["capacity", &c(workspace_layers * 2 * cfg.key_value_size())],
+            "stdlib.models.memory.u64.mul",
+        )
+    };
     let cache = e.op(&[&count], "stdlib.qwen3.state-zero-bf16");
-    let history = e.op(&[&c(history_count)], "stdlib.qwen3.state-zero-f32");
+    let history = e.op(
+        &[&c(if history_count == 0 { 2 } else { history_count })],
+        "stdlib.qwen3.state-zero-f32",
+    );
     writeln!(e.s, "  {{[.{cache}] [.{history}]}}\n ))").unwrap();
 
     let names = (0..specs.len())
