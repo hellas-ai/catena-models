@@ -6,6 +6,24 @@ tensors, logits, and persistent state. Native accelerated paths can retain
 their own numerical behavior. This inventory comes from the model Hex and
 catena-lang lowering. Cross-GPU validation is still required.
 
+## Completed
+
+- **FP8 attention exponential.** Both Qwen FP8 attention variants at head
+  dimensions 32, 64, 128, and 256 now use the shared Hex exponential. Its
+  output defines the new baseline for those kernels.
+- **Native math in catena-lang.** Removed the native exponential, square-root,
+  reciprocal-root, and CUDA fast exponential primitives. The shared Hex
+  algorithms are available for model code.
+- **Scalar BF16 arithmetic.** Catena-lang lowers BF16 add, subtract, multiply,
+  and divide to F32 arithmetic followed by BF16 rounding. The model add and
+  multiply helpers express the same sequence in Hex. F32-to-BF16 conversion
+  emits the canonical quiet NaN `0x7fc0` on both backends.
+- **Packed BF16 dot in models.** All model calls now use
+  `stdlib.models.math.dot-pair-f32` directly. It performs separate F32
+  multiplications and additions in low-then-high order. The language still
+  exposes `bf16x2.dot-f32` for callers that explicitly select its backend-specific
+  arithmetic.
+
 ## Scalar arithmetic
 
 - **F32 operators and casts.** Catena emits C++ for F32 arithmetic, comparisons,
@@ -17,26 +35,13 @@ catena-lang lowering. Cross-GPU validation is still required.
 - **Maximum and selection.** F32 max currently lowers to `a > b ? a : b`.
   Define NaN handling, signed-zero ties, and argmax and router tie-breaking.
   The existing two-stage vocabulary argmax preserves first-token ties.
-- **BF16 conversion.** `f32.to-bf16` and `bf16.to-f32` use the CUDA and HIP
-  SDKs. Define overflow, ties, subnormals, signed zeros, and NaN encodings for
-  narrowing. Widening finite values is exact, with NaN handling still to define.
-- **BF16 add and multiply.** The model BF16 helpers historically selected
-  `__hadd_rn` and `__hmul_rn` through the generic numeric primitives. Express
-  each operation in Hex as BF16 widening, F32 arithmetic, and one BF16
-  narrowing. Its remaining numerical dependencies are the F32 and BF16
-  conversion contracts.
+- **BF16 conversion.** The CUDA and HIP SDKs still handle numeric values in
+  `f32.to-bf16` and all values in `bf16.to-f32`. Verify narrowing for overflow,
+  ties, subnormals, and signed zeros. Widening finite values is exact. Define
+  NaN handling for widening.
 
 ## Math functions
 
-- **FP8 attention exponential.** Both Qwen FP8 attention variants at head
-  dimensions 32, 64, 128, and 256 historically used `cuda.math.exp-f32`,
-  which emits CUDA's approximate `__expf`. Use the shared Hex exponential.
-  Its output defines a new baseline for those kernels.
-- **Native math in catena-lang.** The generic `stdlib.numeric.exp`,
-  `stdlib.numeric.sqrt`, and `stdlib.numeric.rsqrt` primitives delegate to
-  `expf`, `sqrtf`, F32 division, or BF16 SDK helpers. The model Hex already
-  uses its own math helpers. Remove the unused native primitives so new model
-  code uses explicit algorithms.
 - **Shared Hex math.** The model exponential, softplus, sigmoid, logarithm,
   square root, and RoPE sine/cosine already have Hex implementations. Verify
   their domain, exceptional inputs, and edge cases under the scalar contract.
@@ -46,12 +51,6 @@ catena-lang lowering. Cross-GPU validation is still required.
 
 ## Tensor arithmetic and quantization
 
-- **Packed BF16 dot.** `bf16x2.dot-f32` uses native gfx11 dot2 on HIP and
-  evaluates the products and two additions in F64 on CUDA before narrowing to
-  F32. Several model builders already substitute `stdlib.models.math.dot-pair-f32`,
-  which performs separate F32 operations in low-then-high order. Verify that
-  this or another explicitly specified implementation is used by every
-  portable entry point.
 - **BF16 matrix tiles.** The model tile helper selects `wmma.mma-bf16-f32`
   on HIP and `mma.m16n8k16.bf16-f32` on CUDA. Both delegate internal rounding
   and accumulation order to the hardware. `CATENA_WMMA_EMULATE=1` selects
