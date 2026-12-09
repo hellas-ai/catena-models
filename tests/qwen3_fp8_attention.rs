@@ -85,13 +85,16 @@ fn module_for_kind(d: usize, kvh: usize, gated: bool, precise: bool) -> Result<R
 
 #[test]
 fn attention_shuffle_and_mma_compile() -> Result<()> {
-    let module = module(128)?;
-    assert!(module.source.contains("__shfl_xor_sync"));
-    assert!(
-        module
-            .source
-            .contains("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32")
-    );
+    for precise in [false, true] {
+        let module = module_for_kind(128, 2, false, precise)?;
+        assert!(module.source.contains("__shfl_xor_sync"));
+        assert!(!module.source.contains("__expf("));
+        assert!(
+            module
+                .source
+                .contains("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32")
+        );
+    }
     Ok(())
 }
 
