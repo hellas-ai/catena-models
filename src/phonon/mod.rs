@@ -226,7 +226,7 @@ fn bundle(backbone_source: &str) -> String {
     ] {
         crate::qwen::fused::append_hex(&mut source, fragment);
     }
-    source.replace(" bf16x2.dot-f32 ", " stdlib.models.math.dot-pair-f32 ")
+    source
 }
 
 #[derive(Deserialize)]

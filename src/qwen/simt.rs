@@ -19,7 +19,6 @@ fn definition<'a>(source: &'a str, name: &str) -> &'a str {
 }
 
 pub(super) fn specialize(mut source: String, kernels: KernelKind) -> String {
-    source = source.replace(" bf16x2.dot-f32 ", " stdlib.models.math.dot-pair-f32 ");
     if kernels == KernelKind::Reference {
         super::fused::append_hex(&mut source, include_str!("../catena/cooperative.hex"));
     }
