@@ -133,6 +133,7 @@ impl QwenTokenizer {
                     .with_context(|| format!("reading {}", template.display()))?,
             );
         }
+        tokenizer.chat_template = tokenizer.chat_template.map(sanitize_chat_template);
         Ok(tokenizer)
     }
 
@@ -318,6 +319,19 @@ impl QwenTokenizer {
     }
 }
 
+fn sanitize_chat_template(mut template: String) -> String {
+    // Generation blocks mark assistant spans for training. Inference renders
+    // their contents, with comments preserving Jinja's whitespace controls.
+    for tag in ["generation", "endgeneration"] {
+        template = template
+            .replace(&format!("{{% {tag} %}}"), "{# #}")
+            .replace(&format!("{{%- {tag} %}}"), "{#- #}")
+            .replace(&format!("{{% {tag} -%}}"), "{# -#}")
+            .replace(&format!("{{%- {tag} -%}}"), "{#- -#}");
+    }
+    template
+}
+
 fn special_token_template(metadata: &GgufTokenizerMetadata) -> Result<Option<TemplateProcessing>> {
     if !metadata.add_bos_token && !metadata.add_eos_token {
         return Ok(None);
@@ -366,6 +380,21 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn generation_annotations_preserve_content_and_whitespace() -> Result<()> {
+        let env = minijinja::Environment::new();
+        for (start, end, expected) in [
+            ("{% generation %}", "{% endgeneration %}", "a  assistant  b"),
+            ("{%- generation %}", "{%- endgeneration %}", "a assistant b"),
+            ("{% generation -%}", "{% endgeneration -%}", "a assistant b"),
+            ("{%- generation -%}", "{%- endgeneration -%}", "aassistantb"),
+        ] {
+            let source = sanitize_chat_template(format!("a {start} assistant {end} b"));
+            assert_eq!(env.render_str(&source, ())?, expected);
+        }
+        Ok(())
+    }
 
     fn embedded_test_metadata(pre: &str, add_eos_token: bool) -> GgufTokenizerMetadata {
         GgufTokenizerMetadata {
