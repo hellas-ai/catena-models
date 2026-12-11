@@ -54,7 +54,7 @@
   ({[.key-base] [.i]} stdlib.models.memory.u64.add [ki.])
   ({[.query] [.qi]} stdlib.models.memory.own-read-bf16x2 [q.])
   ({[.cache] [.ki]} stdlib.models.memory.own-read-bf16x2 [k.])
-  ({[.q] [.k] [.acc]} bf16x2.dot-f32 [result.])
+  ({[.q] [.k] [.acc]} stdlib.models.math.dot-pair-f32 [result.])
   [.result]
  ))
 (def program stdlib.qwen3.score-dot.fold : {((cap.own mem) val) ((cap.own mem) val) (u64 val) (u64 val) ({({master.index u64} :) ({(f32 val) ({(({master.index master.end} prop.Less) |-) (prop.Truth |-)} *)} *)} *)} -> ({(f32 val) (prop.Truth |-)} *) =

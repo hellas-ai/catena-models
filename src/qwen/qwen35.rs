@@ -1184,8 +1184,7 @@ fn source_with_scope(
         super::fp8_prefill::append(&mut s, config, options);
     }
     crate::session_graph::append_layout(&mut s, config, options);
-    // Cover inherited decode/head helpers, SIMT prefill, and exact/safe experts.
-    Ok(s.replace(" bf16x2.dot-f32 ", " stdlib.models.math.dot-pair-f32 "))
+    Ok(s)
 }
 
 #[cfg(test)]

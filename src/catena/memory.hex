@@ -2,7 +2,6 @@
 # Index bounds are checked by native typed accesses. GlobalOwn is trusted: linear
 # launches give each output element one writer, and owners outlive their uses.
 (theory type nat {
- (arr bf16numeric.left : 0 -> 1) (arr bf16numeric.right : 0 -> 1) (arr bf16numeric.value : 0 -> 1)
 (arr master.left : 0 -> 1)
 (arr master.right : 0 -> 1)
 (arr master.value : 0 -> 1)
@@ -22,7 +21,6 @@
 (arr master.phase : 0 -> 1)
 })
 (theory program type {
- (arr meta.bf16numeric.left : 1 -> bf16numeric.left) (arr meta.bf16numeric.right : 1 -> bf16numeric.right) (arr meta.bf16numeric.value : 1 -> bf16numeric.value)
 (arr meta.master.left : 1 -> master.left)
 (arr meta.master.right : 1 -> master.right)
 (arr meta.master.value : 1 -> master.value)
@@ -919,20 +917,14 @@
 
 (def program stdlib.models.memory.bf16.add : {(bf16 val) (bf16 val)} -> (bf16 val) =
  ([a b.]
-  ([.] stdlib.numeric.numeric.bf16 [e.])
-  ([.] unit.intro meta.bf16numeric.left [id.])
-  ([.a id] smolcat.value.named_at [x.])
-  ([.] unit.intro meta.bf16numeric.right [rid.])
-  ([.b rid] smolcat.value.named_at [y.])
-  ([.x y e] stdlib.numeric.+ :.forget)))
+  ([.a] bf16.to-f32 [x.])
+  ([.b] bf16.to-f32 [y.])
+  ([.x y] stdlib.models.memory.f32.add f32.to-bf16)))
 (def program stdlib.models.memory.bf16.mul : {(bf16 val) (bf16 val)} -> (bf16 val) =
  ([a b.]
-  ([.] stdlib.numeric.numeric.bf16 [e.])
-  ([.] unit.intro meta.bf16numeric.left [id.])
-  ([.a id] smolcat.value.named_at [x.])
-  ([.] unit.intro meta.bf16numeric.right [rid.])
-  ([.b rid] smolcat.value.named_at [y.])
-  ([.x y e] stdlib.numeric.* :.forget)))
+  ([.a] bf16.to-f32 [x.])
+  ([.b] bf16.to-f32 [y.])
+  ([.x y] stdlib.models.memory.f32.mul f32.to-bf16)))
 (def program stdlib.models.memory.u32.equal : {(u32 val) (u32 val)} -> (bool val) =
  ([a b.]
   ([.a b] stdlib.models.memory.u32.less_equal [x0.])
