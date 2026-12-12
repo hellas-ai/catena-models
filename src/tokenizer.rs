@@ -72,11 +72,12 @@ impl QwenTokenizer {
                 .lstrip(entry.lstrip)
                 .rstrip(entry.rstrip)
                 .normalized(entry.normalized);
-            if entry.special {
-                inner.add_special_tokens(&[token]);
+            let added = if entry.special {
+                inner.add_special_tokens([token])
             } else {
-                inner.add_tokens(&[token]);
-            }
+                inner.add_tokens([token])
+            };
+            added.map_err(|error| anyhow::anyhow!(error.to_string()))?;
             ensure!(
                 inner.token_to_id(&entry.content) == Some(id),
                 "unexpected Qwen token ID for {:?}",
@@ -230,7 +231,9 @@ impl QwenTokenizer {
                     .with_context(|| format!("GGUF special token ID {id} is out of range"))
             })
             .collect::<Result<Vec<_>>>()?;
-        inner.add_special_tokens(&special_tokens);
+        inner
+            .add_special_tokens(special_tokens)
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
 
         let user_tokens = metadata
             .token_types
@@ -239,7 +242,9 @@ impl QwenTokenizer {
             .filter(|(_, token_type)| **token_type == 4)
             .map(|(id, _)| AddedToken::from(metadata.tokens[id].clone(), false).normalized(false))
             .collect::<Vec<_>>();
-        inner.add_tokens(&user_tokens);
+        inner
+            .add_tokens(user_tokens)
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
         Ok(Self {
             inner,
             bos_token: metadata
@@ -430,7 +435,9 @@ fn byte_level_tokenizer(bpe: BPE, pattern: &str, nfc: bool) -> Result<Tokenizer>
     .context("building Qwen pre-tokenizer regex")?;
     let mut inner = Tokenizer::new(bpe);
     if nfc {
-        inner.with_normalizer(Some(NFC));
+        inner
+            .with_normalizer(Some(NFC))
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
     }
     inner.with_pre_tokenizer(Some(PreSequence::new(vec![
         PreTokenizerWrapper::from(split),
