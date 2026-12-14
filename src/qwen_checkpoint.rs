@@ -76,26 +76,37 @@ pub(crate) fn parse_config(mut root: Value, repo: &str) -> Result<ModelConfig> {
         Some("qwen3_5_moe" | "qwen3_5_moe_text") => {
             (ModelArchitecture::Qwen35Moe, "qwen3_5_moe_text")
         }
+        Some("qwen4_moe" | "qwen4_moe_text") => (ModelArchitecture::Qwen4Moe, "qwen4_moe_text"),
         other => {
-            anyhow::bail!("unsupported safetensors model type {other:?}; expected Qwen3 or Qwen3.5")
+            anyhow::bail!("unsupported Qwen safetensors model type {other:?}")
         }
     };
-    let qwen35 = architecture != ModelArchitecture::Qwen3Dense;
-    let moe = architecture == ModelArchitecture::Qwen35Moe;
+    let hybrid = architecture != ModelArchitecture::Qwen3Dense;
+    let moe = matches!(architecture, ModelArchitecture::Qwen35Moe | ModelArchitecture::Qwen4Moe);
     let tied = root["tie_word_embeddings"].as_bool();
     quantization_config(&root["quantization_config"], architecture)?;
-    let text = if qwen35 && !root["text_config"].is_null() {
+    let text = if hybrid && !root["text_config"].is_null() {
         let text = root["text_config"].take();
         ensure!(
             text["model_type"].is_null() || text["model_type"] == text_type,
-            "unsupported Qwen3.5 text model type"
+            "unsupported Qwen text model type"
         );
         text
     } else {
         root
     };
+    let qwen4 = if architecture == ModelArchitecture::Qwen4Moe {
+        ensure!(
+            text["output_gate_type"] == "sigmoid"
+                && text["norm_topk_prob"].as_bool().unwrap_or(true),
+            "Qwen4 requires a sigmoid attention gate and normalized expert routing"
+        );
+        Some(serde_json::from_value::<crate::spec::Qwen4Config>(text.clone())?)
+    } else {
+        None
+    };
     let hf: TextConfig = serde_json::from_value(text)?;
-    if qwen35 && let Some(quantization) = &hf.quantization_config {
+    if hybrid && let Some(quantization) = &hf.quantization_config {
         quantization_config(quantization, architecture)?;
     }
     ensure!(
@@ -107,8 +118,8 @@ pub(crate) fn parse_config(mut root: Value, repo: &str) -> Result<ModelConfig> {
         "Qwen safetensors require SiLU"
     );
     ensure!(
-        !qwen35 || hf.attn_output_gate != Some(false),
-        "Qwen3.5 requires a gated attention output"
+        !hybrid || hf.attn_output_gate != Some(false),
+        "Hybrid Qwen requires a gated attention output"
     );
     let rope = hf.rope_parameters.or(hf.rope_scaling).unwrap_or_default();
     ensure!(
@@ -117,11 +128,11 @@ pub(crate) fn parse_config(mut root: Value, repo: &str) -> Result<ModelConfig> {
             .is_none_or(|kind| kind == "default"),
         "scaled RoPE is unsupported for Qwen safetensors"
     );
-    let head_dim = hf.head_dim.unwrap_or(if qwen35 { 256 } else { 128 });
+    let head_dim = hf.head_dim.unwrap_or(if hybrid { 256 } else { 128 });
     let rotary_fraction = rope
         .partial_rotary_factor
         .or(hf.partial_rotary_factor)
-        .unwrap_or(if qwen35 { 0.25 } else { 1.0 });
+        .unwrap_or(if hybrid { 0.25 } else { 1.0 });
     ensure!(
         rotary_fraction > 0.0 && rotary_fraction <= 1.0,
         "invalid partial rotary factor"
@@ -139,6 +150,7 @@ pub(crate) fn parse_config(mut root: Value, repo: &str) -> Result<ModelConfig> {
     let mut config = ModelConfig {
         model_name: Some(repo.into()),
         lfm3: None,
+        qwen4,
         architecture,
         vocabulary_size: hf.vocab_size,
         hidden_size: hf.hidden_size,
@@ -186,10 +198,10 @@ pub(crate) fn parse_config(mut root: Value, repo: &str) -> Result<ModelConfig> {
             .as_ref()
             .and_then(|id| id.as_u64().or_else(|| id[0].as_u64())),
     };
-    if qwen35 {
+    if hybrid {
         ensure!(
             rope.mrope_interleaved != Some(false),
-            "Qwen3.5 requires interleaved MRoPE"
+            "Hybrid Qwen requires interleaved MRoPE"
         );
         config.mrope_sections = rope.mrope_section.unwrap_or([11, 11, 10]);
         let interval = hf
@@ -309,6 +321,7 @@ fn fp8_block_size(
 
 pub(crate) struct QwenWeights {
     weights: Weights,
+    ngrams: Option<crate::qwen4_checkpoint::Ngrams>,
     bindings: Vec<Binding>,
     moe: bool,
     compressed_tensors: bool,
@@ -716,11 +729,12 @@ impl Permutation {
 
 impl Transform {
     fn for_tensor(config: &ModelConfig, name: &str) -> Self {
-        if !config.is_qwen35() {
+        if !config.is_qwen35() && config.qwen4.is_none() {
             return Self::default();
         }
         let mut transform = Self {
-            add_one: name.ends_with("norm.weight") && !name.ends_with("linear_attn.norm.weight"),
+            add_one: (name.ends_with("norm.weight") && !name.ends_with("linear_attn.norm.weight"))
+                || name.contains(".ple.norm_"),
             negative_exp: name.ends_with(".linear_attn.A_log"),
             permutation: None,
         };
@@ -762,7 +776,7 @@ impl TensorSelection {
         for spec in crate::spec::weight_specs(config)? {
             // MoE checkpoints can store separate expert matrices or fused BF16
             // gate/up and down tensors instead of the logical projection names.
-            if config.architecture == ModelArchitecture::Qwen35Moe
+            if matches!(config.architecture, ModelArchitecture::Qwen35Moe | ModelArchitecture::Qwen4Moe)
                 && let Some((prefix, projection)) = spec.name.rsplit_once(".mlp.experts.")
             {
                 for source in &spec.sources {
@@ -785,6 +799,7 @@ impl TensorSelection {
             };
             names.insert(name);
         }
+        names.extend(crate::qwen4_checkpoint::ngram_names(config));
         Ok(Self(names))
     }
     pub(crate) fn contains(&self, name: &str) -> bool {
@@ -805,7 +820,7 @@ impl TensorSelection {
 
 impl QwenWeights {
     pub(crate) fn open(path: &Path, config: &ModelConfig, specs: &[TensorSpec]) -> Result<Self> {
-        let weights = if config.is_qwen35() {
+        let weights = if config.is_qwen35() || config.qwen4.is_some() {
             let selection = TensorSelection::new(config)?;
             Weights::open_selected(path, &|name| selection.contains(name))?
         } else {
@@ -813,7 +828,7 @@ impl QwenWeights {
         };
         // Some exported checkpoints repeat the language_model wrapper.
         let mut text_prefix = "model.".to_owned();
-        if config.is_qwen35() {
+        if config.is_qwen35() || config.qwen4.is_some() {
             while !weights
                 .tensors
                 .contains_key(&format!("{text_prefix}embed_tokens.weight"))
@@ -894,7 +909,7 @@ impl QwenWeights {
             let mut name = checkpoint_name(name);
             let mut shape = spec.shape.clone();
             let mut experts = None;
-            if config.architecture == ModelArchitecture::Qwen35Moe
+            if matches!(config.architecture, ModelArchitecture::Qwen35Moe | ModelArchitecture::Qwen4Moe)
                 && let Some((prefix, projection)) = name.rsplit_once(".mlp.experts.")
             {
                 let first = checkpoint_name(&spec.sources[0].name);
@@ -951,15 +966,28 @@ impl QwenWeights {
                 elements: spec.element_count(),
             });
         }
+        let ngrams = crate::qwen4_checkpoint::Ngrams::open(config, &weights, &text_prefix)?;
         Ok(Self {
             weights,
             bindings,
-            moe: config.architecture == ModelArchitecture::Qwen35Moe,
+            moe: matches!(config.architecture, ModelArchitecture::Qwen35Moe | ModelArchitecture::Qwen4Moe),
+            ngrams,
             compressed_tensors,
             native_nvfp4: false,
             prefill: Vec::new(),
             prefill_buffers: Vec::new(),
         })
+    }
+
+    pub(crate) fn ngram_rows(&self, tokens: &[u64], history: &mut [u64; 2]) -> Result<Vec<u16>> {
+        self.ngrams.as_ref().map_or_else(
+            || Ok(Vec::new()),
+            |table| table.gather(&self.weights, tokens, history),
+        )
+    }
+
+    pub(crate) fn ngram_elements(&self) -> usize {
+        self.ngrams.as_ref().map_or(0, |table| table.elements())
     }
 
     pub(crate) fn enable_fp8_prefill(&mut self, config: &ModelConfig) -> Result<()> {

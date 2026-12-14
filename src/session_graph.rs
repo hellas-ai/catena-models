@@ -15,10 +15,23 @@ pub(crate) fn append(source: &mut String, c: &ModelConfig, options: InferenceOpt
     let init = match (options.kernels, c.architecture) {
         (KernelKind::Reference, _) => include_str!("catena/state_init.hex"),
         (_, ModelArchitecture::Qwen35Moe) => include_str!("catena/state_init_moe.hex"),
+        (_, ModelArchitecture::Qwen4Moe) => concat!(
+            "(def program qwen3.init : (u64 val) -> {((cap.own mem) val) ((cap.own mem) val) ((cap.own mem) val)} =\n",
+            " ([capacity.]\n",
+            "  ([.capacity] stdlib.qwen4.cache-count stdlib.qwen3.state-zero-bf16 [cache.])\n",
+            "  ({(unit.intro stdlib.qwen35.layout.workspace-bytes) (const.u64.0x0000000000000004)} stdlib.models.memory.u64.div stdlib.qwen3.state-zero-f32 [workspace.])\n",
+            "  (unit.intro stdlib.qwen4.hidden-size stdlib.qwen3.state-zero-bf16 [zero.])\n",
+            "  {[.cache] [.workspace] [.zero]}))\n",
+        ),
         (_, ModelArchitecture::Qwen35Dense) => include_str!("catena/state_init_hybrid.hex"),
         _ => include_str!("catena/state_init_fused.hex"),
     };
-    source.push_str(&init.replace("{{DTYPE}}", dtype));
+    if source.contains("(def program stdlib.qwen4.image-cache-count :") {
+        source
+            .push_str(&init.replace("stdlib.qwen4.cache-count", "stdlib.qwen4.image-cache-count"));
+    } else {
+        source.push_str(&init.replace("{{DTYPE}}", dtype));
+    }
     let helpers = source.split_off(start);
     let entry = source.find("(def program qwen3 :").unwrap_or(source.len());
     source.insert_str(entry, &helpers);

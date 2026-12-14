@@ -625,6 +625,7 @@ fn parse_gguf_model_config(bytes: &[u8]) -> Result<ModelConfig> {
         None
     };
     let config = ModelConfig {
+        qwen4: None,
         model_name,
         architecture,
         vocabulary_size: optional_u("vocab_size")?

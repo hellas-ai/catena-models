@@ -33,18 +33,22 @@ fn finish_state(s: &mut String, cache: &str, shadow: &str, hidden: &str) {
     finish(s);
 }
 
-pub(super) fn emit(
+pub(in crate::qwen) fn emit(
     s: &mut String,
     cfg: &ModelConfig,
     full_tree: &str,
     linear_tree: &str,
     wmma: WmmaStages,
+    positioned: bool,
 ) {
     let source_start = s.len();
-    let moe = cfg.architecture == ModelArchitecture::Qwen35Moe;
+    let qwen4 = cfg.qwen4.is_some();
+    let moe = cfg.architecture == ModelArchitecture::Qwen35Moe || qwen4;
     let dense_blocks = (!moe || wmma.fp8) && wmma.projections;
     let dense_scan = dense_blocks && cfg.linear_inner_size.unwrap().is_multiple_of(16);
-    let project = if dense_blocks {
+    let project = if qwen4 {
+        "stdlib.qwen4.project"
+    } else if dense_blocks {
         "stdlib.qwen35.dense.project"
     } else if wmma.projections {
         "stdlib.qwen35.batch.wmma-project"
@@ -85,13 +89,32 @@ pub(super) fn emit(
         } else {
             0
         };
-    let fg = nested_product(&vec![REF.to_owned(); fcount]);
-    let lg = nested_product(&vec![REF.to_owned(); lcount]);
+    let full_weights = (0..fcount)
+        .filter(|&i| !qwen4 || (i != 0 && i < 7))
+        .map(|i| format!("w{i}"))
+        .chain(
+            qwen4
+                .then_some(["index-proj", "index-q-norm", "index-k-norm"])
+                .into_iter()
+                .flatten()
+                .map(str::to_owned),
+        )
+        .collect::<Vec<_>>();
+    let linear_weights = (0..lcount)
+        .filter(|&i| !qwen4 || (i != 0 && i < 10))
+        .map(|i| format!("w{i}"))
+        .collect::<Vec<_>>();
+    let fg = nested_product(&vec![REF.to_owned(); full_weights.len()]);
+    let lg = nested_product(&vec![REF.to_owned(); linear_weights.len()]);
     s.push_str(
         &include_str!("../catena/qwen35_prefill.hex")
             .replace("{{HIDDEN_SIZE}}", &format!("{:016X}", cfg.hidden_size)),
     );
-    let scratch = if moe { SCRATCH.to_vec() } else { vec![] };
+    let scratch = if moe && !qwen4 {
+        SCRATCH.to_vec()
+    } else {
+        vec![]
+    };
     let mut common = vec![
         ("capacity", U64),
         ("start", U64),
@@ -106,9 +129,12 @@ pub(super) fn emit(
     args.push(("state", TRIPLE));
     header(s, "stdlib.qwen35.batch.full", &args, TRIPLE);
     unpack(s, "state", &names(&["cache", "shadow", "hidden"]));
-    let fw = (0..fcount).map(|i| format!("w{i}")).collect::<Vec<_>>();
-    unpack(s, "weights", &fw);
-    batch_norm(s, "hidden", "w0", "normalized", cfg);
+    unpack(s, "weights", &full_weights);
+    if qwen4 {
+        s.push_str("  ([.hidden] [normalized.])\n");
+    } else {
+        batch_norm(s, "hidden", "w0", "normalized", cfg);
+    }
     for (out, weight, size) in [
         ("qg", "w1", cfg.query_size() * 2),
         ("key", "w2", cfg.key_value_size()),
@@ -121,9 +147,20 @@ pub(super) fn emit(
             out,
         );
     }
+    let kv_layer = if qwen4 {
+        call(
+            s,
+            &["layer", &c(cfg.full_attention_interval.unwrap())],
+            "stdlib.models.memory.u64.div",
+            "kv-layer",
+        );
+        "kv-layer"
+    } else {
+        "layer"
+    };
     call(
         s,
-        &["layer", "capacity"],
+        &[kv_layer, "capacity"],
         "stdlib.models.memory.u64.mul",
         "layer-capacity",
     );
@@ -163,13 +200,36 @@ pub(super) fn emit(
         "stdlib.models.memory.u64.add",
         "value-target",
     );
+    let rope_start = if positioned {
+        call(
+            s,
+            &["capacity"],
+            "stdlib.qwen4.position-base",
+            "position-base",
+        );
+        call(
+            s,
+            &["start", &c(3)],
+            "stdlib.models.memory.u64.mul",
+            "position-offset",
+        );
+        call(
+            s,
+            &["position-base", "position-offset"],
+            "stdlib.models.memory.u64.add",
+            "rope-start",
+        );
+        "rope-start"
+    } else {
+        "start"
+    };
     call(
         s,
         &[
             "qg",
             "key",
             "value",
-            "start",
+            rope_start,
             "cache",
             "w5",
             "w6",
@@ -179,102 +239,157 @@ pub(super) fn emit(
         "stdlib.qwen35.batch.full-prepare",
         "query cache-ready",
     );
-    call(
-        s,
-        &[
-            "query",
-            "cache-ready",
-            "qg",
-            "start",
-            "key-base",
-            "value-base",
-        ],
-        attention,
-        "context",
-    );
+    if qwen4 {
+        call(
+            s,
+            &[
+                "normalized",
+                "index-proj",
+                &c(cfg.hidden_size),
+                &c({
+                    let q = cfg.qwen4.as_ref().unwrap();
+                    (q.indexer_n_heads + q.indexer_kv_heads) * q.indexer_head_dim
+                }),
+            ],
+            project,
+            "index-qk",
+        );
+        call(
+            s,
+            &[
+                "query",
+                "cache-ready",
+                "qg",
+                "start",
+                "key-base",
+                "value-base",
+                "index-qk",
+                "index-q-norm",
+                "index-k-norm",
+                "capacity",
+                "layer",
+            ],
+            "stdlib.qwen4.attention",
+            "context indexed-cache",
+        );
+    } else {
+        call(
+            s,
+            &[
+                "query",
+                "cache-ready",
+                "qg",
+                "start",
+                "key-base",
+                "value-base",
+            ],
+            attention,
+            "context",
+        );
+    }
     let mut ready = "context".to_owned();
     for old in ["normalized", "qg", "key", "value", "query"] {
         let next = format!("context-after-{old}");
         free(s, old, &ready, &next);
         ready = next;
     }
-    call(
-        s,
-        &[
-            &ready,
-            "w4",
-            &c(cfg.query_size()),
-            &c(cfg.hidden_size),
-            "hidden",
-        ],
-        if dense_blocks && cfg.query_size().is_multiple_of(16) {
-            "stdlib.qwen35.dense.projection.residual"
-        } else if wmma.projections && cfg.query_size().is_multiple_of(16) {
-            "stdlib.qwen35.wmma.projection.residual"
-        } else {
-            "stdlib.qwen35.batch.residual"
-        },
-        "attention",
-    );
-    free(s, &ready, "attention", "attention-after-context");
-    free(s, "hidden", "attention-after-context", "attention-ready");
-    batch_norm(s, "attention-ready", "w7", "ffn-input", cfg);
-    if moe {
-        let mut args = names(&["ffn-input", "attention-ready"]);
-        args.extend(fw[8..16].iter().cloned());
-        if wmma.fp8 {
-            args.extend(fw[24..].iter().cloned());
-        }
-        let refs = args.iter().map(String::as_str).collect::<Vec<_>>();
-        call(s, &refs, moe_ffn, "final-hidden");
+    if qwen4 {
+        free(s, "index-qk", &ready, "indexed-context");
+        call(
+            s,
+            &[
+                "indexed-context",
+                "w4",
+                &c(cfg.query_size()),
+                &c(cfg.hidden_size),
+            ],
+            project,
+            "attention",
+        );
+        free(s, "indexed-context", "attention", "attention-output");
+        finish_state(s, "indexed-cache", "shadow", "attention-output");
     } else {
         call(
             s,
             &[
-                "ffn-input",
-                "w8",
+                &ready,
+                "w4",
+                &c(cfg.query_size()),
                 &c(cfg.hidden_size),
-                &c(cfg.intermediate_size),
-                "w9",
+                "hidden",
             ],
-            if dense_blocks {
-                "stdlib.qwen35.dense.projection.gate"
-            } else {
-                "stdlib.qwen35.batch.gate"
-            },
-            "active",
-        );
-        free(s, "ffn-input", "active", "active-ready");
-        call(
-            s,
-            &[
-                "active-ready",
-                "w10",
-                &c(cfg.intermediate_size),
-                &c(cfg.hidden_size),
-                "attention-ready",
-            ],
-            if dense_blocks {
+            if dense_blocks && cfg.query_size().is_multiple_of(16) {
                 "stdlib.qwen35.dense.projection.residual"
-            } else if wmma.projections {
+            } else if wmma.projections && cfg.query_size().is_multiple_of(16) {
                 "stdlib.qwen35.wmma.projection.residual"
             } else {
                 "stdlib.qwen35.batch.residual"
             },
-            "output",
+            "attention",
         );
-        free(s, "active-ready", "output", "output-ready");
-        free(s, "attention-ready", "output-ready", "final-hidden");
+        free(s, &ready, "attention", "attention-after-context");
+        free(s, "hidden", "attention-after-context", "attention-ready");
+        batch_norm(s, "attention-ready", "w7", "ffn-input", cfg);
+        if moe {
+            let mut args = names(&["ffn-input", "attention-ready"]);
+            args.extend(full_weights[8..16].iter().cloned());
+            if wmma.fp8 {
+                args.extend(full_weights[24..].iter().cloned());
+            }
+            let refs = args.iter().map(String::as_str).collect::<Vec<_>>();
+            call(s, &refs, moe_ffn, "final-hidden");
+        } else {
+            call(
+                s,
+                &[
+                    "ffn-input",
+                    "w8",
+                    &c(cfg.hidden_size),
+                    &c(cfg.intermediate_size),
+                    "w9",
+                ],
+                if dense_blocks {
+                    "stdlib.qwen35.dense.projection.gate"
+                } else {
+                    "stdlib.qwen35.batch.gate"
+                },
+                "active",
+            );
+            free(s, "ffn-input", "active", "active-ready");
+            call(
+                s,
+                &[
+                    "active-ready",
+                    "w10",
+                    &c(cfg.intermediate_size),
+                    &c(cfg.hidden_size),
+                    "attention-ready",
+                ],
+                if dense_blocks {
+                    "stdlib.qwen35.dense.projection.residual"
+                } else if wmma.projections {
+                    "stdlib.qwen35.wmma.projection.residual"
+                } else {
+                    "stdlib.qwen35.batch.residual"
+                },
+                "output",
+            );
+            free(s, "active-ready", "output", "output-ready");
+            free(s, "attention-ready", "output-ready", "final-hidden");
+        }
+        finish_state(s, "cache-ready", "shadow", "final-hidden");
     }
-    finish_state(s, "cache-ready", "shadow", "final-hidden");
     let mut args = vec![("weights", lg.as_str())];
     args.extend(common.clone());
     args.push(("state", TRIPLE));
     header(s, "stdlib.qwen35.batch.linear", &args, TRIPLE);
     unpack(s, "state", &names(&["cache", "shadow", "hidden"]));
-    let lw = (0..lcount).map(|i| format!("w{i}")).collect::<Vec<_>>();
-    unpack(s, "weights", &lw);
-    batch_norm(s, "hidden", "w0", "normalized", cfg);
+    unpack(s, "weights", &linear_weights);
+    if qwen4 {
+        s.push_str("  ([.hidden] [normalized.])\n");
+    } else {
+        batch_norm(s, "hidden", "w0", "normalized", cfg);
+    }
     for (out, w, size) in [
         ("qkv", "w1", cfg.linear_qkv_size().unwrap()),
         ("z", "w2", cfg.linear_inner_size.unwrap()),
@@ -293,7 +408,8 @@ pub(super) fn emit(
         );
     }
     let recurrent = cfg.linear_state_size.unwrap() * cfg.linear_inner_size.unwrap();
-    let conv = 3 * cfg.linear_qkv_size().unwrap();
+    let conv = (cfg.linear_conv_kernel.unwrap() - 1) * cfg.linear_qkv_size().unwrap();
+    let conv_stride = if qwen4 { conv } else { recurrent + conv };
     call(
         s,
         &["capacity", &c(cfg.kv_cache_elements_per_token().unwrap())],
@@ -302,7 +418,7 @@ pub(super) fn emit(
     );
     call(
         s,
-        &["layer", &c(recurrent + conv)],
+        &["layer", &c(conv_stride)],
         "stdlib.models.memory.u64.mul",
         "layer-offset",
     );
@@ -374,6 +490,22 @@ pub(super) fn emit(
         free(s, old, &ready, &next);
         ready = next;
     }
+    if qwen4 {
+        call(
+            s,
+            &[
+                &ready,
+                "w8",
+                &c(cfg.linear_inner_size.unwrap()),
+                &c(cfg.hidden_size),
+            ],
+            project,
+            "linear-output",
+        );
+        free(s, &ready, "linear-output", "linear-ready");
+        finish_state(s, "history-ready", "shadow", "linear-ready");
+        return;
+    }
     call(
         s,
         &[
@@ -397,9 +529,9 @@ pub(super) fn emit(
     batch_norm(s, "attention-ready", "w10", "ffn-input", cfg);
     if moe {
         let mut args = names(&["ffn-input", "attention-ready"]);
-        args.extend(lw[11..19].iter().cloned());
+        args.extend(linear_weights[11..19].iter().cloned());
         if wmma.fp8 {
-            args.extend(lw[25..].iter().cloned());
+            args.extend(linear_weights[25..].iter().cloned());
         }
         let refs = args.iter().map(String::as_str).collect::<Vec<_>>();
         call(s, &refs, moe_ffn, "final-hidden");

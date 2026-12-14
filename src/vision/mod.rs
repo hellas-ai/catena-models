@@ -4,6 +4,8 @@ mod graph;
 pub mod image;
 mod kernels;
 mod lfm3_checkpoint;
+mod qwen_checkpoint;
+pub(crate) use qwen_checkpoint::is_vision_tensor as is_qwen_vision_tensor;
 pub(crate) mod video;
 pub use config::{ImageResize, VisionConfig, VisionKind};
 
@@ -127,6 +129,40 @@ impl VisionModel {
                 views: weights,
                 converted,
             },
+            config,
+            dialect,
+        )
+    }
+
+    pub fn load_qwen_safetensors(
+        path: &Path,
+        dialect: GpuDialect,
+        max_pixels: Option<usize>,
+    ) -> Result<Self> {
+        let mut config = qwen_checkpoint::config(path)?;
+        if let Some(max) = max_pixels {
+            config.max_pixels = max;
+        }
+        config.validate()?;
+        let bindings = qwen_checkpoint::bindings(&config);
+        let mut graph_config = config.clone();
+        graph_config.intermediate_size = config.intermediate_size.next_multiple_of(32);
+        let names = bindings
+            .iter()
+            .map(|binding| binding.name.clone())
+            .collect();
+        let (runtime, artifact) = load_graph(&graph_config, names, dialect, false)?;
+        let weights = qwen_checkpoint::load_weights(
+            path,
+            &config,
+            graph_config.intermediate_size,
+            &bindings,
+            &runtime,
+        )?;
+        Self::with_weights(
+            runtime,
+            artifact,
+            VisionWeights::Safetensors(weights),
             config,
             dialect,
         )
@@ -426,6 +462,39 @@ impl PreparedMultimodalPrompt {
         })
     }
 
+    pub fn qwen_chat(
+        tokenizer: &QwenTokenizer,
+        prompt: &str,
+        images: Vec<ImageEmbedding>,
+    ) -> Result<Self> {
+        ensure!(
+            !images.is_empty() && images.iter().all(|image| image.kind == VisionKind::Qwen35),
+            "Qwen image prompt requires Qwen image embeddings"
+        );
+        let marker = tokenizer.special_token_id("<|image_pad|>")?;
+        let start = tokenizer.special_token_id("<|vision_start|>")?;
+        let end = tokenizer.special_token_id("<|vision_end|>")?;
+        let video = tokenizer.special_token_id("<|video_pad|>").ok();
+        ensure!(
+            !tokenizer
+                .encode_without_special_tokens(prompt)?
+                .iter()
+                .any(|&id| [marker, start, end].contains(&id) || video == Some(id)),
+            "prompt text contains reserved vision tokens"
+        );
+        let rendered = render_image_chat(tokenizer, prompt, images.len())?;
+        let image_refs = images.into_iter().map(Rc::new).collect::<Vec<_>>();
+        let mut prepared = Self::expand_markers(tokenizer, &rendered, &image_refs, marker)?;
+        let grids = prepared
+            .images
+            .iter()
+            .map(|image| image.grid)
+            .collect::<Vec<_>>();
+        (prepared.positions, prepared.next_rope_position) =
+            position_ids(prepared.tokens.len(), &prepared.spans, &grids)?;
+        Ok(prepared)
+    }
+
     /// Expand trusted image markers in an already-rendered decision prompt.
     pub(crate) fn from_rendered(
         tokenizer: &QwenTokenizer,
@@ -433,6 +502,15 @@ impl PreparedMultimodalPrompt {
         images: &[Rc<ImageEmbedding>],
     ) -> Result<Self> {
         let marker = tokenizer.special_token_id("<|image|>")?;
+        Self::expand_markers(tokenizer, rendered, images, marker)
+    }
+
+    fn expand_markers(
+        tokenizer: &QwenTokenizer,
+        rendered: &str,
+        images: &[Rc<ImageEmbedding>],
+        marker: u64,
+    ) -> Result<Self> {
         let mut tokens = Vec::new();
         let mut spans = Vec::new();
         for token in tokenizer.encode_without_special_tokens(rendered)? {
@@ -441,6 +519,7 @@ impl PreparedMultimodalPrompt {
                     .get(spans.len())
                     .context("extra image marker in prompt")?;
                 let len = image.token_count();
+                ensure!(len > 0, "empty image embedding");
                 spans.push(ImageSpan {
                     start: tokens.len(),
                     len,
@@ -480,71 +559,9 @@ impl PreparedMultimodalPrompt {
             !content.iter().any(|id| reserved.contains(id)),
             "prompt text contains reserved vision tokens"
         );
-        let mut environment = minijinja::Environment::new();
-        environment
-            .set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
-        environment.add_function(
-            "raise_exception",
-            |message: String| -> Result<String, minijinja::Error> {
-                Err(minijinja::Error::new(
-                    minijinja::ErrorKind::InvalidOperation,
-                    message,
-                ))
-            },
-        );
-        let template = tokenizer
-            .chat_template()
-            .context("LFM3-VL checkpoint is missing its chat template")?;
-        let template = template
-            .replace("{%- generation -%}", "")
-            .replace("{%- endgeneration -%}", "")
-            .replace("{% generation %}", "")
-            .replace("{% endgeneration %}", "");
-        environment.add_template_owned("chat", template)?;
-        let mut content = images
-            .iter()
-            .map(|_| serde_json::json!({"type":"image"}))
-            .collect::<Vec<_>>();
-        content.push(serde_json::json!({"type":"text","text":prompt.trim()}));
-        let rendered=environment.get_template("chat")?.render(minijinja::context! { messages=>[serde_json::json!({"role":"user","content":content})],tools=>Vec::<serde_json::Value>::new(), enable_thinking=>false, add_generation_prompt=>true, bos_token=>tokenizer.bos_token(),eos_token=>tokenizer.eos_token() })?;
-        let raw = tokenizer.encode_without_special_tokens(&rendered)?;
-        let mut tokens = Vec::new();
-        let mut spans = Vec::new();
-        for token in raw {
-            if token == pad {
-                let image = images
-                    .get(spans.len())
-                    .context("chat template produced extra image markers")?;
-                let len = image.token_count();
-                ensure!(len > 0, "empty image embedding");
-                spans.push(ImageSpan {
-                    start: tokens.len(),
-                    len,
-                });
-                tokens.resize(
-                    tokens
-                        .len()
-                        .checked_add(len)
-                        .context("image prompt length overflow")?,
-                    pad,
-                );
-            } else {
-                tokens.push(token);
-            }
-        }
-        ensure!(
-            spans.len() == images.len(),
-            "chat template image marker count mismatch"
-        );
-        let positions = (0..tokens.len()).map(|i| [i as u64; 3]).collect();
-        let next_rope_position = tokens.len() as u64;
-        Ok(Self {
-            tokens,
-            positions,
-            spans,
-            images: images.into_iter().map(Rc::new).collect(),
-            next_rope_position,
-        })
+        let rendered = render_image_chat(tokenizer, prompt, images.len())?;
+        let images = images.into_iter().map(Rc::new).collect::<Vec<_>>();
+        Self::expand_markers(tokenizer, &rendered, &images, pad)
     }
     pub fn tokens(&self) -> &[u64] {
         &self.tokens
@@ -559,6 +576,49 @@ impl PreparedMultimodalPrompt {
         self.next_rope_position as i64 - self.tokens.len() as i64
     }
 }
+fn render_image_chat(
+    tokenizer: &QwenTokenizer,
+    prompt: &str,
+    image_count: usize,
+) -> Result<String> {
+    let mut environment = minijinja::Environment::new();
+    environment.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
+    environment.add_function(
+        "raise_exception",
+        |message: String| -> Result<String, minijinja::Error> {
+            Err(minijinja::Error::new(
+                minijinja::ErrorKind::InvalidOperation,
+                message,
+            ))
+        },
+    );
+    let template = tokenizer
+        .chat_template()
+        .context("checkpoint is missing its image chat template")?;
+    let template = template
+        .replace("{%- generation -%}", "")
+        .replace("{%- endgeneration -%}", "")
+        .replace("{% generation %}", "")
+        .replace("{% endgeneration %}", "");
+    environment.add_template_owned("chat", template)?;
+    let mut content = (0..image_count)
+        .map(|_| serde_json::json!({"type":"image"}))
+        .collect::<Vec<_>>();
+    content.push(serde_json::json!({"type": "text", "text": prompt.trim()}));
+    let messages = [serde_json::json!({"role": "user", "content": content})];
+    let rendered = environment
+        .get_template("chat")?
+        .render(minijinja::context! {
+            messages => messages,
+            tools => Vec::<serde_json::Value>::new(),
+            enable_thinking => false,
+            add_generation_prompt => true,
+            bos_token => tokenizer.bos_token(),
+            eos_token => tokenizer.eos_token(),
+        })?;
+    Ok(rendered)
+}
+
 fn prompt_positions(
     len: usize,
     spans: &[ImageSpan],

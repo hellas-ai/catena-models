@@ -1,6 +1,6 @@
 //! Runtime model configuration and GGUF tensor ABI.
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModelArchitecture {
@@ -8,6 +8,7 @@ pub enum ModelArchitecture {
     Lfm3,
     Qwen35Dense,
     Qwen35Moe,
+    Qwen4Moe,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,10 +31,47 @@ pub struct Lfm3Config {
     pub conv_kernel: usize,
 }
 
+/// Text-only Qwen4 metadata from the safetensors config.
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+pub struct Qwen4Config {
+    pub hc_count: usize,
+    pub hc_lowrank: usize,
+    pub indexer_n_heads: usize,
+    pub indexer_kv_heads: usize,
+    pub indexer_head_dim: usize,
+    pub indexer_budget: usize,
+    pub indexer_compress_ratio: usize,
+    pub ple_layer_ids: Vec<usize>,
+    pub ple_embed_dim: usize,
+    pub ple_conv_kernel_size: usize,
+    pub ngram_size: usize,
+    pub heads_per_ngram: usize,
+    pub split_ngram_parts: usize,
+    pub make_ngram_vocab_size_divisible_by: usize,
+    pub ngram_vocab_size_base: usize,
+    #[serde(skip)]
+    pub stop_token_ids: Vec<u64>,
+}
+
+impl Qwen4Config {
+    pub(crate) fn ngram_heads(&self) -> usize {
+        (self.ngram_size - 1) * self.heads_per_ngram
+    }
+
+    pub(crate) fn ple_layer(&self, layers: usize) -> Option<usize> {
+        self.ple_layer_ids
+            .first()
+            .copied()
+            .filter(|&id| id <= layers)
+            .map(|id| id - 1)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelConfig {
     pub model_name: Option<String>,
     pub lfm3: Option<Lfm3Config>,
+    pub qwen4: Option<Qwen4Config>,
     pub architecture: ModelArchitecture,
     pub vocabulary_size: usize,
     pub hidden_size: usize,
@@ -81,6 +119,7 @@ impl ModelConfig {
     pub fn qwen3_0_6b() -> Self {
         Self {
             lfm3: None,
+            qwen4: None,
             model_name: Some("Qwen3-0.6B".into()),
             architecture: ModelArchitecture::Qwen3Dense,
             vocabulary_size: 151_936,
@@ -121,6 +160,7 @@ impl ModelConfig {
     pub fn qwen35_0_8b() -> Self {
         Self {
             lfm3: None,
+            qwen4: None,
             model_name: Some("Qwen3.5-0.8B".into()),
             architecture: ModelArchitecture::Qwen35Dense,
             vocabulary_size: 248_320,
@@ -153,6 +193,7 @@ impl ModelConfig {
     pub fn qwen36_35b_a3b() -> Self {
         Self {
             lfm3: None,
+            qwen4: None,
             model_name: Some("Qwen3.6-35B-A3B".into()),
             architecture: ModelArchitecture::Qwen35Moe,
             vocabulary_size: 248_320,
@@ -207,7 +248,7 @@ impl ModelConfig {
                 self.num_experts == 0 && self.experts_per_token == 0,
                 "dense model metadata must not define routed experts"
             ),
-            ModelArchitecture::Qwen35Moe => {
+            ModelArchitecture::Qwen35Moe | ModelArchitecture::Qwen4Moe => {
                 ensure!(self.num_experts > 0, "GGUF expert count must be non-zero");
                 ensure!(
                     self.experts_per_token > 0,
@@ -247,7 +288,7 @@ impl ModelConfig {
                 );
             }
         }
-        if self.is_qwen35() {
+        if self.is_qwen35() || self.qwen4.is_some() {
             for (name, value) in [
                 ("full-attention interval", self.full_attention_interval),
                 ("linear convolution kernel", self.linear_conv_kernel),
@@ -258,7 +299,10 @@ impl ModelConfig {
             ] {
                 ensure!(value.is_some_and(|v| v > 0), "GGUF is missing {name}");
             }
-            if self.architecture == ModelArchitecture::Qwen35Moe {
+            if matches!(
+                self.architecture,
+                ModelArchitecture::Qwen35Moe | ModelArchitecture::Qwen4Moe
+            ) {
                 ensure!(
                     self.shared_expert_intermediate_size.is_some_and(|v| v > 0),
                     "GGUF is missing shared expert size"
@@ -269,6 +313,48 @@ impl ModelConfig {
                     .unwrap()
                     .is_multiple_of(self.linear_time_step_rank.unwrap()),
                 "linear inner size must be divisible by the value-head count"
+            );
+        }
+        ensure!(
+            (self.architecture == ModelArchitecture::Qwen4Moe) == self.qwen4.is_some(),
+            "Qwen4 model requires Qwen4 metadata"
+        );
+        if let Some(q) = &self.qwen4 {
+            ensure!(
+                self.full_attention_interval
+                    .is_some_and(|interval| interval >= 2)
+                    && self.linear_state_size == Some(128)
+                    && self.linear_value_head_size() == Some(128),
+                "unsupported Qwen4 hybrid attention layout"
+            );
+            ensure!(
+                q.hc_count == 4
+                    && q.hc_lowrank > 0
+                    && q.hc_lowrank.is_multiple_of(16)
+                    && q.indexer_n_heads > 0
+                    && q.indexer_kv_heads == 1
+                    && q.indexer_head_dim >= self.rope_dimension_count
+                    && q.indexer_head_dim.is_multiple_of(16)
+                    && q.indexer_budget > 0
+                    && q.indexer_compress_ratio > 1
+                    && q.indexer_budget.is_multiple_of(q.indexer_compress_ratio)
+                    && q.indexer_budget / q.indexer_compress_ratio <= 65_536,
+                "unsupported Qwen4 hyper-connection or indexer configuration"
+            );
+            ensure!(
+                q.ple_layer_ids == [2]
+                    && q.ngram_size == 3
+                    && q.heads_per_ngram > 0
+                    && q.ple_embed_dim > 0
+                    && q.ple_embed_dim.is_multiple_of(q.ngram_heads())
+                    && q.ple_embed_dim.is_multiple_of(16)
+                    && q.ple_conv_kernel_size > 1
+                    && q.split_ngram_parts > 0
+                    && q.make_ngram_vocab_size_divisible_by > 0
+                    && self
+                        .eos_token_id
+                        .is_some_and(|id| id < self.vocabulary_size as u64),
+                "unsupported Qwen4 per-layer embedding configuration"
             );
         }
         Ok(())
@@ -309,9 +395,16 @@ impl ModelConfig {
             .checked_add(self.linear_inner_size?)
     }
     pub fn kv_cache_elements_per_token(&self) -> Result<usize> {
-        let layers = self.lfm3.as_ref().map_or(self.num_layers, |l| {
-            l.kv_heads.iter().filter(|&&n| n > 0).count()
-        });
+        let layers = if self.qwen4.is_some() {
+            self.num_layers
+                / self
+                    .full_attention_interval
+                    .context("missing Qwen4 attention interval")?
+        } else {
+            self.lfm3.as_ref().map_or(self.num_layers, |l| {
+                l.kv_heads.iter().filter(|&&n| n > 0).count()
+            })
+        };
         layers
             .checked_mul(2)
             .and_then(|value| value.checked_mul(self.num_key_value_heads))
@@ -329,6 +422,30 @@ impl ModelConfig {
                 .and_then(|n| n.checked_mul(self.hidden_size))
                 .and_then(|n| kv.checked_add(n))
                 .ok_or_else(|| anyhow::anyhow!("LFM3 cache size overflowed"));
+        }
+        if let Some(q) = &self.qwen4 {
+            let full_layers = self.num_layers
+                / self
+                    .full_attention_interval
+                    .context("missing Qwen4 attention interval")?;
+            let convolution = self
+                .linear_qkv_size()
+                .and_then(|width| width.checked_mul(self.linear_conv_kernel?.checked_sub(1)?))
+                .and_then(|n| n.checked_mul(self.num_layers))
+                .context("Qwen4 convolution cache overflowed")?;
+            let ple = q.ple_layer(self.num_layers).map_or(0, |_| {
+                (q.ple_conv_kernel_size - 1) * q.ngram_size * self.hidden_size * q.hc_count
+            });
+            let index = capacity
+                .checked_add(capacity / q.indexer_compress_ratio)
+                .and_then(|n| n.checked_mul(q.indexer_head_dim))
+                .and_then(|n| n.checked_mul(full_layers))
+                .context("Qwen4 indexer cache overflowed")?;
+            return kv
+                .checked_add(convolution)
+                .and_then(|n| n.checked_add(ple))
+                .and_then(|n| n.checked_add(index))
+                .context("Qwen4 cache size overflowed");
         }
         if !self.is_qwen35() {
             return Ok(kv);
@@ -388,7 +505,12 @@ impl TensorSpec {
     pub fn element_count(&self) -> usize {
         self.shape.iter().product()
     }
-    fn one(name: String, gguf_name: String, dtype: WeightDtype, shape: Vec<usize>) -> Self {
+    pub(crate) fn one(
+        name: String,
+        gguf_name: String,
+        dtype: WeightDtype,
+        shape: Vec<usize>,
+    ) -> Self {
         Self {
             sources: vec![TensorSource {
                 name: name.clone(),
@@ -445,6 +567,9 @@ pub fn weight_specs(c: &ModelConfig) -> Result<Vec<TensorSpec>> {
     if c.architecture == ModelArchitecture::Lfm3 {
         return lfm3_weight_specs(c);
     }
+    if c.qwen4.is_some() {
+        return crate::qwen4_checkpoint::weight_specs(c);
+    }
     let mut out = vec![TensorSpec::one(
         "model.embed_tokens.weight".into(),
         "token_embd.weight".into(),
@@ -460,7 +585,7 @@ pub fn weight_specs(c: &ModelConfig) -> Result<Vec<TensorSpec>> {
             vec![c.hidden_size],
         ));
         match (c.architecture, c.layer_type(l)) {
-            (ModelArchitecture::Lfm3, _) => unreachable!(),
+            (ModelArchitecture::Lfm3 | ModelArchitecture::Qwen4Moe, _) => unreachable!(),
             (
                 ModelArchitecture::Qwen35Dense | ModelArchitecture::Qwen35Moe,
                 LayerType::Convolution | LayerType::SlidingAttention,

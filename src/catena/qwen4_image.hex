@@ -1,0 +1,101 @@
+# Store multimodal coordinates after the BF16 model caches. The indexer can
+# rotate a completed group's key at its first token, including across calls.
+
+(def program stdlib.qwen4.store-position : {((cap.ref mem) val) (u64 val) (u64 val) ({({master.index32 u32} :) ({((cap.own mem) val) ({(({master.index32 master.end32} prop.Less) |-) (prop.Truth |-)} *)} *)} *)} -> ({((cap.own mem) val) (prop.Truth |-)} *) =
+ ([positions base element pair.]
+  ([.pair] *.elim [index rest.])
+  ([.rest] *.elim [acc proofs.])
+  ([.proofs] *.elim [less truth.])
+  ([.less] unsafe.discard unit.elim)
+  ([.index] :.forget stdlib.models.memory.u32.to-u64 [i.])
+  ({[.positions] [.element]} stdlib.models.memory.ref-read-u64 [v0.])
+  ({[.base] [.element]} stdlib.models.memory.u64.add [v1.])
+  ({[.acc] [.v1] [.v0]} stdlib.models.memory.write-u64 unit.elim)
+  ({[.acc] [.truth]} *.intro)
+ ))
+
+(def program stdlib.qwen4.store-positions.kernel : {((cap.ref mem) val) (u64 val) (u64 val) ((cap.own mem) val) ({perf.memory ({({perf.blocks perf.one} stdlib.gpu.geometry.sort.D2) ({perf.threads perf.one} stdlib.gpu.geometry.sort.D2) perf.grid ({({({perf.float-slot} stdlib.gpu.memory.type.SlotName) perf.float-count f32} stdlib.gpu.memory.sort.Slot) ({({({perf.pair-slot} stdlib.gpu.memory.type.SlotName) perf.pair-count bf16x2} stdlib.gpu.memory.sort.Slot) list.Nil} list.Cons)} list.Cons)} stdlib.gpu.memory.type.SharedMemory)} :) ({({perf.block ({({perf.blocks perf.one} stdlib.gpu.geometry.sort.D2) ({perf.threads perf.one} stdlib.gpu.geometry.sort.D2) perf.grid} stdlib.gpu.geometry.type.Block)} :) (({({perf.blocks perf.one} stdlib.gpu.geometry.sort.D2) ({perf.threads perf.one} stdlib.gpu.geometry.sort.D2) perf.grid perf.block} stdlib.gpu.geometry.type.Thread) val)} *)} -> 1 =
+ ([positions base count cache memory thread.]
+  ([.thread] stdlib.models.coop.indices [ix.])
+  ([.ix] *.elim [block tid.])
+  ({[.block] (const.u64.0x0000000000000080)} stdlib.models.memory.u64.mul [v0.])
+  ({[.v0] [.tid]} stdlib.models.memory.u64.add [v1.])
+  ({[.v1] [.count]} stdlib.models.memory.u64.less [v2.])
+  ({[.v2] (const.u64.0x0000000000000001) (const.u64.0x0000000000000000)} stdlib.models.memory.select-u64 [v3.])
+  ({[.positions] [.base] [.v1]} partial.stdlib.qwen4.store-position.3 [v4.])
+  ({([.v3] stdlib.models.memory.fold-count-u32) (unit.intro meta.master.end32)} smolcat.value.named_at [v5.])
+  ({[.v5] [.cache] [.v4] core.truth} core.fold.bounded [stored proof-stored.])
+  ([.proof-stored] unsafe.discard unit.elim)
+  (unit.intro)
+ ))
+
+(def program stdlib.qwen4.store-positions.host : {((cap.ref mem) val) (u64 val) (u64 val) ((cap.own mem) val) ({perf.grid ({({perf.blocks perf.one} stdlib.gpu.geometry.sort.D2) ({perf.threads perf.one} stdlib.gpu.geometry.sort.D2)} stdlib.gpu.geometry.type.Grid)} :) ({perf.memory ({({perf.blocks perf.one} stdlib.gpu.geometry.sort.D2) ({perf.threads perf.one} stdlib.gpu.geometry.sort.D2) perf.grid ({({({perf.float-slot} stdlib.gpu.memory.type.SlotName) perf.float-count f32} stdlib.gpu.memory.sort.Slot) ({({({perf.pair-slot} stdlib.gpu.memory.type.SlotName) perf.pair-count bf16x2} stdlib.gpu.memory.sort.Slot) list.Nil} list.Cons)} list.Cons)} stdlib.gpu.memory.type.SharedMemory)} :) ({(u64 val) ((cap.own mem) val)} *)} -> ((cap.own mem) val) =
+ ([positions base count cache grid memory pair.]
+  ([.pair] *.elim [i acc.])
+  ({[.positions] [.base] [.count] [.cache] [.memory]} partial.stdlib.qwen4.store-positions.kernel.5 [v0.])
+  ({[.grid] ([.memory] :.forget) [.v0]} unsafe.launch_shared unit.elim)
+  [.acc]
+ ))
+
+(def program stdlib.qwen4.store-positions.host.fold : {((cap.ref mem) val) (u64 val) (u64 val) ((cap.own mem) val) ({perf.grid ({({perf.blocks perf.one} stdlib.gpu.geometry.sort.D2) ({perf.threads perf.one} stdlib.gpu.geometry.sort.D2)} stdlib.gpu.geometry.type.Grid)} :) ({perf.memory ({({perf.blocks perf.one} stdlib.gpu.geometry.sort.D2) ({perf.threads perf.one} stdlib.gpu.geometry.sort.D2) perf.grid ({({({perf.float-slot} stdlib.gpu.memory.type.SlotName) perf.float-count f32} stdlib.gpu.memory.sort.Slot) ({({({perf.pair-slot} stdlib.gpu.memory.type.SlotName) perf.pair-count bf16x2} stdlib.gpu.memory.sort.Slot) list.Nil} list.Cons)} list.Cons)} stdlib.gpu.memory.type.SharedMemory)} :) ({({master.index32 u32} :) ({((cap.own mem) val) ({(({master.index32 master.end32} prop.Less) |-) (prop.Truth |-)} *)} *)} *)} -> ({((cap.own mem) val) (prop.Truth |-)} *) =
+ ([positions base count cache grid memory pair.]
+  ([.pair] *.elim [index rest.])
+  ([.rest] *.elim [acc proofs.])
+  ([.proofs] *.elim [less truth.])
+  ([.less] unsafe.discard unit.elim)
+  ([.index] :.forget stdlib.models.memory.u32.to-u64 [i.])
+  ({[.i] [.acc]} *.intro [v0.])
+  ({[.positions] [.base] [.count] [.cache] [.grid] [.memory] [.v0]} stdlib.qwen4.store-positions.host [v1.])
+  ({[.v1] [.truth]} *.intro)
+ ))
+
+(def program stdlib.qwen4.store-positions : {((cap.ref mem) val) (u64 val) (u64 val) ((cap.own mem) val)} -> ((cap.own mem) val) =
+ ([positions base count cache.]
+  ({[.count] (const.u64.0x000000000000007F)} stdlib.models.memory.u64.add [v0.])
+  ({[.v0] (const.u64.0x0000000000000080)} stdlib.models.memory.u64.div [blocks.])
+  ({[.blocks] (const.u64.0x0000000000000080)} stdlib.models.coop.grid [v1.])
+  ({(const.u64.0x0000000000000001) (const.u64.0x0000000000000001)} stdlib.models.coop.layout [v2.])
+  ({[.v1] [.v2]} stdlib.models.coop.reserve [v3.])
+  ({[.positions] [.base] [.count] [.cache] [.v1] [.v3]} partial.stdlib.qwen4.store-positions.host.fold.6 [v4.])
+  ({((const.u64.0x0000000000000001) stdlib.models.memory.fold-count-u32) (unit.intro meta.master.end32)} smolcat.value.named_at [v5.])
+  ({[.v5] [.cache] [.v4] core.truth} core.fold.bounded [result proof-result.])
+  ([.proof-result] unsafe.discard unit.elim)
+  [.result]
+ ))
+
+(def program stdlib.qwen4.append-positions : {((cap.ref mem) val) (u64 val) (u64 val) ((cap.own mem) val)} -> ((cap.own mem) val) =
+ ([positions capacity start cache.]
+  ({[.capacity]} stdlib.qwen4.position-base [v0.])
+  ({[.start] (const.u64.0x0000000000000003)} stdlib.models.memory.u64.mul [v1.])
+  ({[.v0] [.v1]} stdlib.models.memory.u64.add [v2.])
+  ({[.positions]} stdlib.models.memory.ref-count-u64 [v3.])
+  ({[.positions] [.v2] [.v3] [.cache]} stdlib.qwen4.store-positions [v4.])
+  [.v4]
+ ))
+
+(def program stdlib.qwen4.image-cache-count : {(u64 val)} -> (u64 val) =
+ ([capacity.]
+  ({[.capacity]} stdlib.qwen4.position-base [v0.])
+  ({[.capacity] (const.u64.0x0000000000000003)} stdlib.models.memory.u64.mul [v1.])
+  ({[.v0] [.v1]} stdlib.models.memory.u64.add [v2.])
+  ({[.v2] (const.u64.0x0000000000000004)} stdlib.models.memory.u64.mul [v3.])
+  [.v3]
+ ))
+
+(def program stdlib.qwen4.image-coordinate : {((cap.own mem) val) (u64 val) (u64 val) (u64 val)} -> (u64 val) =
+ ([cache position-base position frequency.]
+  ({[.frequency] (const.u64.0x0000000000000003)} stdlib.models.memory.u64.rem [v0.])
+  ({[.v0] (const.u64.0x0000000000000001)} stdlib.models.memory.u64.equal [v1.])
+  ({[.v0] (const.u64.0x0000000000000002)} stdlib.models.memory.u64.equal [v2.])
+  ({[.v1] (const.u64.0x0000000000000001) (const.u64.0x0000000000000000)} stdlib.models.memory.select-u64 [v3.])
+  ({[.frequency] (const.u64.0x{{HEIGHT_END}})} stdlib.models.memory.u64.less [v4.])
+  ({[.v4] [.v3] (const.u64.0x0000000000000000)} stdlib.models.memory.select-u64 [v5.])
+  ({[.v2] (const.u64.0x0000000000000002) [.v5]} stdlib.models.memory.select-u64 [v6.])
+  ({[.frequency] (const.u64.0x{{WIDTH_END}})} stdlib.models.memory.u64.less [v7.])
+  ({[.v7] [.v6] [.v5]} stdlib.models.memory.select-u64 [v8.])
+  ({[.position] (const.u64.0x0000000000000003)} stdlib.models.memory.u64.mul [v9.])
+  ({[.v9] [.v8]} stdlib.models.memory.u64.add [v10.])
+  ({[.position-base] [.v10]} stdlib.models.memory.u64.add [v11.])
+  ({[.cache] [.v11]} stdlib.models.memory.own-read-u64 [v12.])
+  [.v12]
+ ))

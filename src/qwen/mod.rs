@@ -11,6 +11,7 @@ mod fp8_prefill;
 pub(crate) mod fused;
 #[path = "qwen35.rs"]
 mod qwen35;
+mod qwen4;
 mod simt;
 mod wmma_prefill;
 
@@ -42,6 +43,14 @@ pub(crate) fn fp8_projection_indices(moe: bool, linear: bool) -> &'static [usize
 }
 
 pub(crate) fn validate(config: &ModelConfig, options: InferenceOptions) -> Result<()> {
+    if config.qwen4.is_some() {
+        ensure!(
+            options.prefill_dtype == crate::catena::PrefillDtype::Bf16,
+            "Qwen4 safetensors require BF16 prefill"
+        );
+        let base = crate::qwen4_checkpoint::qwen35_config(config);
+        return validate(&base, options);
+    }
     if options.prefill_dtype == crate::catena::PrefillDtype::Nvfp4 {
         ensure!(
             config.architecture == ModelArchitecture::Qwen35Moe
@@ -206,10 +215,14 @@ pub(crate) fn validate(config: &ModelConfig, options: InferenceOptions) -> Resul
 pub(crate) fn multimodal_source(config: &ModelConfig, options: InferenceOptions) -> Result<String> {
     validate(config, options)?;
     ensure!(
-        config.is_qwen35(),
-        "image inputs require Qwen3.5 dense or MoE"
+        config.is_qwen35() || config.qwen4.is_some(),
+        "image inputs require Qwen3.5 or Qwen4"
     );
-    let mut s = qwen35::multimodal_source(config, options)?;
+    let mut s = if config.qwen4.is_some() {
+        qwen35::qwen4_image_source(config, options)?
+    } else {
+        qwen35::multimodal_source(config, options)?
+    };
     crate::session_graph::append(&mut s, config, options);
     Ok(s)
 }
@@ -367,7 +380,7 @@ pub(crate) fn graph_source(config: &ModelConfig, options: InferenceOptions) -> R
     validate(config, options)?;
     if matches!(
         config.architecture,
-        ModelArchitecture::Qwen35Dense | ModelArchitecture::Qwen35Moe
+        ModelArchitecture::Qwen35Dense | ModelArchitecture::Qwen35Moe | ModelArchitecture::Qwen4Moe
     ) {
         ensure!(
             options.kernels == KernelKind::Fused,
