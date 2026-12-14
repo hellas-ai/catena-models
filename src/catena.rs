@@ -163,13 +163,22 @@ pub fn prepare_sources(
         .keys()
         .map(|n| n.as_str().to_owned())
         .collect::<BTreeSet<_>>();
+    // Qwen4 imports Qwen3.5 as a kernel library. Its text session exports
+    // are the only roots, so unused Qwen3.5 entrypoints stay out of the module.
+    let qwen4_text = available.contains("stdlib.qwen4.layer.fold");
     let mut pending = program
         .arrows
         .iter()
         .filter_map(|(name, arrow)| {
-            (!name.as_str().starts_with("meta.")
-                && (arrow.definition.is_none() || !name.as_str().starts_with("stdlib.")))
-            .then(|| name.as_str().to_owned())
+            let name = name.as_str();
+            let export = if qwen4_text {
+                matches!(name, "qwen3" | "qwen3.init" | "qwen3.copy-buffer" | "qwen3.copy-buffer-16"
+                        | "qwen3.mm-insert-image" | "qwen4.image-embedding")
+            } else {
+                !name.starts_with("stdlib.")
+            };
+            (!name.starts_with("meta.") && (arrow.definition.is_none() || export))
+                .then(|| name.to_owned())
         })
         .collect::<Vec<_>>();
     let mut used = BTreeSet::new();

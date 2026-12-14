@@ -8,7 +8,9 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use catena_models::{
     catena::{InferenceOptions, KernelKind, PrefillDtype, generated_model_source_for_options},
-    hfhub::{HubCheckpoint, download_mmproj, download_model_with_layer_limit},
+    hfhub::{
+        HubCheckpoint, download_mmproj, download_model_for_images, download_model_with_layer_limit,
+    },
     model::Model,
     vision::{PreparedMultimodalPrompt, VisionModel},
 };
@@ -37,8 +39,8 @@ struct Args {
     #[arg(long, value_enum, default_value_t = PrefillDtype::Bf16)]
     prefill_dtype: PrefillDtype,
 
-    /// Load the first N transformer layers from GGUF or Qwen3.5 safetensors.
-    #[arg(long, value_parser = parse_positive_usize, conflicts_with_all = ["image", "systemone"])]
+    /// Load the first N transformer layers from GGUF or Qwen3.5/Qwen4 safetensors.
+    #[arg(long, value_parser = parse_positive_usize, conflicts_with = "systemone")]
     num_layers: Option<usize>,
 
     /// Use SIMT prefill instead of WMMA.
@@ -141,7 +143,11 @@ fn main() -> Result<()> {
     if args.server.tts_only() {
         return server::run(args.server, None, options);
     }
-    let checkpoint = download_model_with_layer_limit(&args.model, args.num_layers)?;
+    let checkpoint = if args.image.is_empty() {
+        download_model_with_layer_limit(&args.model, args.num_layers)?
+    } else {
+        download_model_for_images(&args.model, args.num_layers)?
+    };
     match &checkpoint {
         HubCheckpoint::Gguf(gguf) | HubCheckpoint::GgufPrefix { gguf, .. } => eprintln!(
             "selected {} GGUF file(s) from the Hugging Face cache",
@@ -258,7 +264,7 @@ fn main() -> Result<()> {
     if !args.image.is_empty() && projector.is_none() {
         ensure!(
             args.mmproj_model.is_none(),
-            "LFM3-VL safetensors include their vision projector"
+            "safetensors use their embedded vision projector"
         );
     }
     let model = if !args.image.is_empty() {
@@ -266,7 +272,14 @@ fn main() -> Result<()> {
     } else {
         Model::load_checkpoint_with_options(&checkpoint, options)?
     };
-    let eos_token_id = model.config().eos_token_id;
+    let is_eos = |token| {
+        model.config().eos_token_id == Some(token)
+            || model
+                .config()
+                .qwen4
+                .as_ref()
+                .is_some_and(|q| q.stop_token_ids.contains(&token))
+    };
     eprintln!(
         "loaded Catena runtime and weights in {:.2?}",
         load_started.elapsed()
@@ -275,17 +288,34 @@ fn main() -> Result<()> {
         let vision = if let Some(path) = projector {
             VisionModel::load_gguf(&path, model.gpu_dialect(), args.image_max_pixels)?
         } else {
-            let HubCheckpoint::Safetensors { path, .. } = &checkpoint else {
+            let HubCheckpoint::Safetensors { path, config } = &checkpoint else {
                 anyhow::bail!("image inputs require a vision checkpoint");
             };
-            VisionModel::load_lfm3_safetensors(path, model.gpu_dialect(), args.image_max_pixels)?
+            if config.lfm3.is_some() {
+                VisionModel::load_lfm3_safetensors(
+                    path,
+                    model.gpu_dialect(),
+                    args.image_max_pixels,
+                )?
+            } else {
+                VisionModel::load_qwen_safetensors(
+                    path,
+                    model.gpu_dialect(),
+                    args.image_max_pixels,
+                )?
+            }
         };
         let images = args
             .image
             .iter()
             .map(|path| vision.encode_image(path))
             .collect::<Result<Vec<_>>>()?;
-        let prepared = PreparedMultimodalPrompt::new(&tokenizer, prompt, images)?;
+        let prepared = if matches!(&checkpoint, HubCheckpoint::Safetensors { config, .. } if config.lfm3.is_none())
+        {
+            PreparedMultimodalPrompt::qwen_chat(&tokenizer, prompt, images)?
+        } else {
+            PreparedMultimodalPrompt::new(&tokenizer, prompt, images)?
+        };
         tokens = prepared.tokens().to_vec();
         Some(prepared)
     } else {
@@ -388,7 +418,7 @@ fn main() -> Result<()> {
             write!(stdout, "{chunk}")?;
             stdout.flush()?;
         }
-        if Some(token) == eos_token_id && !args.ignore_eos {
+        if is_eos(token) && !args.ignore_eos {
             break;
         }
     }
@@ -574,7 +604,7 @@ fn format_parameter_count(parameters: usize) -> String {
 mod cli_tests {
     use super::*;
     #[test]
-    fn layer_count_cli_is_optional_positive_and_text_only() {
+    fn layer_count_cli_is_optional_and_positive() {
         assert!(
             Args::try_parse_from(["app", "--prompt", "hi"])
                 .unwrap()
@@ -600,7 +630,7 @@ mod cli_tests {
                 "--image",
                 "a.png"
             ])
-            .is_err()
+            .is_ok()
         );
         assert!(
             Args::try_parse_from(["app", "--systemone", "a.json", "--num-layers", "4"]).is_err()

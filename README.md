@@ -1,14 +1,14 @@
 # Catena inference
 
-Native Catena GPU inference for Qwen3 dense and Qwen3.5/3.6 dense or MoE text
-models, LFM3 text and images, Qwen3.5 images, Whisper ASR, Flux2 Klein, and MMS English TTS.
+Native Catena GPU inference for Qwen3 dense, Qwen3.5/3.6 dense and MoE,
+Qwen4 MoE, LFM3 text and images, Qwen3.5 images, Whisper ASR, Flux2 Klein, and MMS English TTS.
 All applications use one compiler backend and explicit Hex GPU kernels.
 
 Model selection uses Hugging Face names. The Hub client manages downloads,
 shards, revisions, and caches. `HF_TOKEN`, `HF_HOME`, and `HF_HUB_CACHE` retain
 their normal meanings. The text loader prefers GGUF and supports dense Qwen3,
-dense Qwen3.5, and Qwen3.5 MoE safetensors (including Qwen3.6-35B-A3B)
-when the repository has no model GGUF. Safetensors
+dense Qwen3.5, Qwen3.5/3.6 MoE, and Qwen4 MoE safetensors when the
+repository has no model GGUF. Safetensors
 checkpoints can be a single file or an indexed set of shards. LLM image inputs
 require a GGUF model and companion projector. BF16 and F32 GGUF weights retain
 their native storage.
@@ -47,7 +47,18 @@ cargo run -r -- --model Qwen/Qwen3.6-35B-A3B-FP8 --prompt 'Gravity is'
 cargo run -r -- --model unsloth/Qwen3.6-35B-A3B-NVFP4-Fast --prompt 'Gravity is'
 cargo run -r -- --model unsloth/Qwen3.5-0.8B-GGUF:BF16 \
   --image photo.jpg --prompt 'Describe this image.'
+cargo run -r -- --model Qwen/Qwen3.5-0.8B \
+  --image photo.jpg --prompt 'Describe this image.'
+cargo run -r -- --model Qwen/Qwen4-35B-A3B --num-layers 10 \
+  --image photo.jpg --prompt 'Describe this image.'
 ```
+
+Qwen4-35B-A3B uses the Hub BF16 safetensors checkpoint for text and still images.
+On HIP, the loader maps the model weights into GPU-accessible host memory.
+The 38.15 GiB n-gram table stays in pageable host mappings and each batch
+uploads only the rows it uses. The 10-layer prefix exercises DeltaNet,
+per-layer n-gram embeddings, sparse-attention layers, and MoE. Omit
+`--num-layers` to run all 40 text layers.
 
 On NVIDIA SM120 with CUDA 12.8 or later, select NVFP4 for routed and shared
 expert projections in both prefill and decode. The loader keeps expert weights
@@ -155,8 +166,10 @@ Shared Hex helpers live under `stdlib.models.math`, `stdlib.models.memory`,
 these helpers private and lets source pruning retain only reachable definitions.
 
 The `:variant` suffix selects an unambiguous checkpoint, including split BF16
-checkpoints. Image projectors come from the same repository or an explicit
-`--mmproj-model`. Multiple `--image` arguments preserve their order;
+checkpoints. GGUF image projectors come from the same repository or an explicit
+`--mmproj-model`. Qwen3.5/3.6 and Qwen4 vision-capable safetensors use the
+checkpoint's embedded vision tower, image processor, and chat template with
+BF16 prefill. Multiple `--image` arguments preserve their order.
 `--image-max-pixels` limits resized image area.
 
 The Rust source renderers live under `src/qwen`; shared and model-specific Hex
@@ -237,9 +250,9 @@ cargo test --all-targets
 ```
 
 For prefix-only testing on a small GPU, `--num-layers N` retains the first N
-transformer layers of a supported text GGUF or **Qwen3.5 dense or MoE
-safetensors** checkpoint. The original embedding, final normalization, and
-output head stay in place. For example, Qwen3.5-0.8B has 24 layers:
+transformer layers of a supported text GGUF or **Qwen3.5 or Qwen4
+safetensors** checkpoint. The original embedding and output head stay in place,
+along with the final normalization or Qwen4 hyper-connection mixer. For example, Qwen3.5-0.8B has 24 layers:
 
 ```bash
 cargo run -r -- \
@@ -258,8 +271,9 @@ CATENA_GPU_DIALECT=cuda cargo run -r -- \
 Counts 1 through the model’s full layer count work, including prefixes with only
 linear attention. Omit the option for the full model. The limit also applies to `--generate-entrypoint`
 and text serving. Benchmark tables show the layer count for partial runs and
-report weight bytes and parameter count for all runs. The option excludes images
-and System One. Dense FP8 still requires a compatible native FP8 checkpoint.
+report weight bytes and parameter count for all runs. Image requests with a layer
+limit require Qwen safetensors and retain the full vision tower. System One
+requires the full model. Dense FP8 still requires a compatible native FP8 checkpoint.
 The default BF16 execution path expands FP8 checkpoint weights to BF16. For
 Qwen3.6-35B-A3B-FP8, four layers exceed an 8 GiB GPU's memory during weight
 preparation; use three layers on that GPU.

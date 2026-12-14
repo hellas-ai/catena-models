@@ -2,13 +2,14 @@
 use super::*;
 use crate::spec::LayerType;
 #[path = "prefill.rs"]
-mod prefill;
+pub(super) mod prefill;
 
 const SCRATCH: [&str; 7] = [
     "scratch0", "scratch1", "scratch2", "scratch3", "scratch4", "scratch5", "scratch6",
 ];
-const TRIPLE: &str = "({((cap.own mem) val) ({((cap.own mem) val) ((cap.own mem) val)} *)} *)";
-const FOLDED: &str = "({({master.index32 u32} :) ({({((cap.own mem) val) ({((cap.own mem) val) ((cap.own mem) val)} *)} *) ({(({master.index32 master.end32} prop.Less) |-) (prop.Truth |-)} *)} *)} *)";
+pub(super) const TRIPLE: &str =
+    "({((cap.own mem) val) ({((cap.own mem) val) ((cap.own mem) val)} *)} *)";
+pub(super) const FOLDED: &str = "({({master.index32 u32} :) ({({((cap.own mem) val) ({((cap.own mem) val) ((cap.own mem) val)} *)} *) ({(({master.index32 master.end32} prop.Less) |-) (prop.Truth |-)} *)} *)} *)";
 
 #[derive(Clone, Copy)]
 pub(super) struct WmmaStages {
@@ -23,10 +24,10 @@ pub(super) struct WmmaStages {
     pub nvfp4: bool,
 }
 
-fn finish(s: &mut String) {
+pub(super) fn finish(s: &mut String) {
     s.push_str("\n ))\n");
 }
-fn free(s: &mut String, old: &str, after: &str, output: &str) {
+pub(super) fn free(s: &mut String, old: &str, after: &str, output: &str) {
     call(
         s,
         &[old, after],
@@ -37,13 +38,13 @@ fn free(s: &mut String, old: &str, after: &str, output: &str) {
 fn floats(n: usize) -> String {
     format!("(const.u32.0x{:08X} u32.bitcast-f32)", (n as f32).to_bits())
 }
-fn names(list: &[&str]) -> Vec<String> {
+pub(super) fn names(list: &[&str]) -> Vec<String> {
     list.iter().map(|x| (*x).to_owned()).collect()
 }
-fn fold_prefix(s: &mut String) {
+pub(super) fn fold_prefix(s: &mut String) {
     s.push_str("  ([.pair] *.elim [index rest.])\n  ([.rest] *.elim [state proofs.])\n  ([.proofs] *.elim [less truth.])\n  ([.less] unsafe.discard unit.elim)\n  ([.index] :.forget [index-value.])\n");
 }
-fn selector(s: &mut String, layers: &[usize], group: &str, tree: &str, kind: &str) {
+pub(super) fn selector(s: &mut String, layers: &[usize], group: &str, tree: &str, kind: &str) {
     if layers.is_empty() {
         return;
     }
@@ -524,13 +525,22 @@ pub(super) fn wmma_stages(config: &ModelConfig, scope: &str) -> Result<WmmaStage
 }
 
 pub(crate) fn source(config: &ModelConfig, options: InferenceOptions) -> Result<String> {
-    // Diagnostic ablations are encoded in the generated source/cache key.
-    let scope = if options.wmma_prefill {
+    source_with_scope(config, options, &wmma_scope(options))
+}
+
+pub(super) fn qwen4_image_source(
+    config: &ModelConfig,
+    options: InferenceOptions,
+) -> Result<String> {
+    hybrid_source(config, options, &wmma_scope(options), true)
+}
+
+fn wmma_scope(options: InferenceOptions) -> String {
+    if options.wmma_prefill {
         std::env::var("CATENA_WMMA_COMPONENTS").unwrap_or_else(|_| "all".into())
     } else {
         "none".into()
-    };
-    source_with_scope(config, options, &scope)
+    }
 }
 
 fn source_with_scope(
@@ -538,6 +548,18 @@ fn source_with_scope(
     options: InferenceOptions,
     scope: &str,
 ) -> Result<String> {
+    hybrid_source(config, options, scope, false)
+}
+
+fn hybrid_source(
+    config: &ModelConfig,
+    options: InferenceOptions,
+    scope: &str,
+    positioned: bool,
+) -> Result<String> {
+    let qwen4 = config.qwen4.as_ref().map(|_| config);
+    let base_config = qwen4.map(crate::qwen4_checkpoint::qwen35_config);
+    let config = base_config.as_ref().unwrap_or(config);
     let mut wmma = wmma_stages(config, scope)?;
     wmma.fp8 = options.prefill_dtype == crate::catena::PrefillDtype::Fp8;
     wmma.nvfp4 = options.prefill_dtype == crate::catena::PrefillDtype::Nvfp4;
@@ -656,13 +678,30 @@ fn source_with_scope(
             include_str!("../catena/qwen35_register_delta.hex"),
         );
     }
+    let gated = include_str!("../catena/qwen35_batch_gated.hex");
+    // Qwen4 applies its configured sigmoid gate to DeltaNet as well as QSA.
+    let qwen4_gated = qwen4.map(|_| {
+        gated.replace(
+            "stdlib.models.math.silu [gate.]",
+            "stdlib.models.math.sigmoid [gate.]",
+        )
+    });
+    let full_prepare = include_str!("../catena/qwen35_batch_full_prepare.hex");
+    let positioned_full = positioned.then(|| {
+        // The positioned caller passes the coordinate base of this batch in
+        // the start argument. Cache destinations still use token offsets.
+        full_prepare.replace(
+            "  ({[.start] [.token]} stdlib.models.memory.u64.add [absolute.])",
+            "  ({[.cache] [.start] [.token] [.pair]} stdlib.qwen4.image-coordinate [absolute.])",
+        )
+    });
     let mut kernels = [
         include_str!("../catena/qwen35.hex"),
         include_str!("../catena/qwen35_batch_projection.hex"),
         include_str!("../catena/qwen35_batch_prepare.hex"),
-        include_str!("../catena/qwen35_batch_gated.hex"),
+        qwen4_gated.as_deref().unwrap_or(gated),
         include_str!("../catena/qwen35_batch_scan.hex"),
-        include_str!("../catena/qwen35_batch_full_prepare.hex"),
+        positioned_full.as_deref().unwrap_or(full_prepare),
         include_str!("../catena/qwen35_batch_staged_attention.hex"),
         include_str!("../catena/qwen35_attention.hex"),
         include_str!("../catena/qwen35_online.hex"),
@@ -844,6 +883,11 @@ fn source_with_scope(
             wmma.safe_experts,
             wmma.nvfp4,
         )?;
+        if let Some(qwen4) = qwen4 {
+            super::qwen4::append(&mut s, qwen4, wmma, positioned)?;
+            crate::session_graph::append_layout(&mut s, qwen4, options);
+            return Ok(s);
+        }
         emit_attention_branches(&mut s);
         replace_moe_decoder(&mut s, "qwen3.decoder-layer", false)?;
         replace_moe_decoder(&mut s, "qwen35.linear-decoder", true)?;
@@ -1176,7 +1220,7 @@ fn source_with_scope(
     }
     if key_dim == 128 {
         let mut batch = String::new();
-        prefill::emit(&mut batch, config, &full_tree, &linear_tree, wmma);
+        prefill::emit(&mut batch, config, &full_tree, &linear_tree, wmma, false);
         let entry = s.rfind("(def program qwen3 :").unwrap();
         s.insert_str(entry, &batch);
     }

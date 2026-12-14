@@ -2,7 +2,7 @@
 use anyhow::{Context, Result, ensure};
 use catena_models::{
     catena::InferenceOptions,
-    hfhub::{download_gguf, download_mmproj},
+    hfhub::{HubCheckpoint, download_gguf, download_mmproj, download_model_for_images},
     model::{Model, configured_gpu_dialect},
     tokenizer::QwenTokenizer,
     vision::{PreparedMultimodalPrompt, VisionModel},
@@ -185,4 +185,98 @@ fn native_images_prefill_and_cached_decode_match_reference() -> Result<()> {
     }
     eprintln!("all three greedy tokens match the reference");
     numerical
+}
+
+#[test]
+#[ignore = "requires a GPU and QWEN_SAFETENSORS_IMAGE_REFERENCE with a two-image Transformers fixture"]
+fn safetensors_images_prefill_and_resume_match_reference() -> Result<()> {
+    let dir = PathBuf::from(
+        std::env::var_os("QWEN_SAFETENSORS_IMAGE_REFERENCE")
+            .context("set QWEN_SAFETENSORS_IMAGE_REFERENCE")?,
+    );
+    let selector = std::env::var("QWEN_SAFETENSORS_IMAGE_MODEL")
+        .unwrap_or_else(|_| "Qwen/Qwen3.5-0.8B".into());
+    let meta: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("metadata.json"))?)?;
+    let checkpoint = download_model_for_images(&selector, Some(10))?;
+    let HubCheckpoint::Safetensors { path, .. } = &checkpoint else {
+        anyhow::bail!("expected an embedded safetensors vision tower");
+    };
+    let tokenizer = checkpoint.tokenizer()?;
+    let options = InferenceOptions::default().with_wmma_prefill(true);
+    let model = Model::load_checkpoint_with_multimodal_options(&checkpoint, options)?;
+    let vision = VisionModel::load_qwen_safetensors(path, model.gpu_dialect(), None)?;
+    let mut images = vec![];
+    for (i, name) in ["square", "portrait"].iter().enumerate() {
+        let image = vision.encode_image(dir.join(format!("{name}.png")))?;
+        compare_relative(
+            &image.to_f32_vec()?,
+            &f32_file(&dir.join(format!("image-{i}-embedding.f32")))?,
+            0.10,
+        )?;
+        images.push(image);
+    }
+    let prepared = PreparedMultimodalPrompt::qwen_chat(
+        &tokenizer,
+        meta["prompt"].as_str().context("missing prompt")?,
+        images,
+    )?;
+    assert_eq!(serde_json::json!(prepared.tokens()), meta["tokens"]);
+    assert_eq!(serde_json::json!(prepared.positions()), meta["positions"]);
+    assert_eq!(serde_json::json!(prepared.rope_delta()), meta["rope_delta"]);
+
+    let mut session = model.session(prepared.token_count() + 1)?;
+    let logits = session.prefill_multimodal_logits(&prepared)?;
+    compare_relative(&logits, &f32_file(&dir.join("prefill-logits.f32"))?, 0.15)?;
+    assert_eq!(session.position(), prepared.token_count());
+    let next = meta["generated"][0]
+        .as_u64()
+        .context("missing next token")?;
+    let saved = session.into_checkpoint()?;
+    let decoded = model.resume_checkpoint(&saved)?.decode_logits(next)?;
+    assert_eq!(
+        decoded,
+        model.resume_checkpoint(&saved)?.decode_logits(next)?
+    );
+    let reference = f32_file(&dir.join("decode-0-logits.f32"))?;
+    // The Qwen4 prefix amplifies BF16 differences on this decode step.
+    // Require greedy agreement as well as a bounded logit error.
+    let limit = if model.config().qwen4.is_some() {
+        0.23
+    } else {
+        0.15
+    };
+    compare_relative(&decoded, &reference, limit)?;
+    let top = |logits: &[f32]| {
+        logits
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.total_cmp(b))
+            .map(|(index, _)| index)
+    };
+    assert_eq!(top(&logits), Some(next as usize));
+    assert_eq!(top(&decoded), top(&reference));
+    Ok(())
+}
+
+fn compare_relative(actual: &[f32], expected: &[f32], limit: f64) -> Result<()> {
+    assert_eq!(actual.len(), expected.len());
+    let (error, signal) =
+        actual
+            .iter()
+            .zip(expected)
+            .fold((0.0, 0.0), |(error, signal), (&actual, &expected)| {
+                let expected = f64::from(expected);
+                (
+                    error + (f64::from(actual) - expected).powi(2),
+                    signal + expected.powi(2),
+                )
+            });
+    let relative = (error / signal).sqrt();
+    eprintln!("relative RMS error {relative:.4}");
+    ensure!(
+        relative < limit,
+        "relative RMS error {relative:.4} exceeds {limit}"
+    );
+    Ok(())
 }

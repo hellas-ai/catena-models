@@ -132,23 +132,7 @@ impl Model {
                 Self::load_lfm3_safetensors(path, config, options, false)
             }
             HubCheckpoint::Safetensors { path, config } => {
-                crate::qwen::validate(config, options)?;
-                let mut weights = QwenWeights::open(path, config, &weight_specs(config)?)?;
-                match options.prefill_dtype {
-                    PrefillDtype::Bf16 => {}
-                    PrefillDtype::Fp8 => weights.enable_fp8_prefill(config)?,
-                    PrefillDtype::Nvfp4 => weights.enable_nvfp4(config)?,
-                }
-                Self::load_impl(
-                    config.as_ref().clone(),
-                    options,
-                    configured_gpu_dialect()?,
-                    false,
-                    move |runtime, _, _| {
-                        let bytes = weights.prepare(runtime)?;
-                        Ok((ModelWeights::Safetensors(weights), bytes))
-                    },
-                )
+                Self::load_qwen_safetensors(path, config, options, false)
             }
         }
     }
@@ -166,10 +150,50 @@ impl Model {
             {
                 Self::load_lfm3_safetensors(path, config, options, true)
             }
-            _ => {
-                anyhow::bail!("image inputs require a full GGUF or LFM3-VL safetensors checkpoint")
+            HubCheckpoint::Safetensors { path, config }
+                if config.is_qwen35() || config.qwen4.is_some() =>
+            {
+                Self::load_qwen_safetensors(path, config, options, true)
             }
+            _ => anyhow::bail!("image inputs require a Qwen or LFM3-VL vision checkpoint"),
         }
+    }
+
+    fn load_qwen_safetensors(
+        path: &Path,
+        config: &ModelConfig,
+        options: InferenceOptions,
+        multimodal: bool,
+    ) -> Result<Self> {
+        crate::qwen::validate(config, options)?;
+        if multimodal {
+            ensure!(
+                options.prefill_dtype == PrefillDtype::Bf16,
+                "Qwen image inputs require BF16 prefill"
+            );
+            let root: serde_json::Value =
+                crate::hfhub::read_json(path.with_file_name("config.json"))?;
+            ensure!(
+                root["vision_config"].is_object() && root["language_model_only"] != true,
+                "Qwen checkpoint has no embedded vision tower"
+            );
+        }
+        let mut weights = QwenWeights::open(path, config, &weight_specs(config)?)?;
+        match options.prefill_dtype {
+            PrefillDtype::Bf16 => {}
+            PrefillDtype::Fp8 => weights.enable_fp8_prefill(config)?,
+            PrefillDtype::Nvfp4 => weights.enable_nvfp4(config)?,
+        }
+        Self::load_impl(
+            config.clone(),
+            options,
+            configured_gpu_dialect()?,
+            multimodal,
+            move |runtime, _, _| {
+                let bytes = weights.prepare(runtime)?;
+                Ok((ModelWeights::Safetensors(weights), bytes))
+            },
+        )
     }
 
     fn load_lfm3_safetensors(
@@ -294,6 +318,12 @@ impl Model {
             crate::catena::load_runtime(runtime_sources(&model_source), dialect)
                 .context("failed to compile the text-model Catena GPU program")?;
         let (weights, weight_byte_len) = load_weights(&runtime, &config, &specs)?;
+        let ngram_elements = match &weights {
+            ModelWeights::Safetensors(weights) => weights.ngram_elements(),
+            _ => 0,
+        };
+        let parameter_count = parameter_count + ngram_elements;
+        let weight_byte_len = weight_byte_len + ngram_elements * 2;
         Ok(Self {
             runtime,
             artifact,
@@ -320,6 +350,7 @@ impl Model {
                 ModelArchitecture::Qwen3Dense => "Qwen3 dense",
                 ModelArchitecture::Qwen35Dense => "Qwen3.5 dense",
                 ModelArchitecture::Qwen35Moe => "Qwen3.5/3.6 MoE",
+                ModelArchitecture::Qwen4Moe => "Qwen4 MoE",
             })
     }
 
@@ -357,6 +388,7 @@ impl Model {
             position: 0,
             capacity,
             next_rope_position: None,
+            ngram_history: [self.config.eos_token_id.unwrap_or(0); 2],
         })
     }
 
@@ -397,6 +429,7 @@ impl Model {
             position: checkpoint.position,
             capacity: checkpoint.capacity,
             next_rope_position: checkpoint.next_rope_position,
+            ngram_history: checkpoint.ngram_history,
         })
     }
 
@@ -418,6 +451,8 @@ impl Model {
         start: usize,
         capacity: usize,
         state: Vec<MemOwn>,
+        ngram_history: &mut [u64; 2],
+        image_batch: Option<Qwen4ImageBatch<'_>>,
     ) -> Result<(Vec<MemOwn>, MemOwn, u64)> {
         ensure!(!tokens.is_empty(), "the token prefix must not be empty");
         ensure!(
@@ -435,13 +470,36 @@ impl Model {
             self.config.vocabulary_size
         );
 
+        let ngram_buffer = match &self.weights {
+            ModelWeights::Safetensors(weights) if weights.ngram_elements() > 0 => {
+                let rows = weights.ngram_rows(tokens, ngram_history)?;
+                Some(self.runtime.mem_u16(&rows)?)
+            }
+            _ => None,
+        };
         let token_buffer = self.runtime.mem_u64(tokens)?;
+        let positions = image_batch
+            .as_ref()
+            .map(|batch| self.runtime.mem_u64(batch.positions.as_flattened()))
+            .transpose()?;
         let state_count = state.len();
         let mut inputs = vec![token_buffer.as_ref().into()];
         inputs.extend(state.into_iter().map(Value::MemOwn));
+        if let (Some(batch), Some(positions)) = (image_batch, &positions) {
+            let mut hidden = self.token_embeddings("qwen4.image-embedding", &token_buffer)?;
+            if let Some(prompt) = batch.prompt {
+                for (image, span) in prompt.images.iter().zip(&prompt.spans) {
+                    hidden = self.insert_image(hidden, image, span)?;
+                }
+            }
+            inputs.extend([positions.as_ref().into(), hidden.into()]);
+        }
         inputs.extend([(capacity as u64).into(), (start as u64).into()]);
         for index in 0..self.weights.len() {
             inputs.push(self.weights.gpu_ref(index)?.into());
+        }
+        if let Some(buffer) = &ngram_buffer {
+            inputs.push(buffer.as_ref().into());
         }
         Self::cached_result(
             self.artifact.exec_values("qwen3", inputs)?,
@@ -486,10 +544,38 @@ impl Model {
         self.dialect
     }
 
+    fn insert_image(
+        &self,
+        hidden: MemOwn,
+        image: &crate::vision::ImageEmbedding,
+        span: &crate::vision::ImageSpan,
+    ) -> Result<MemOwn> {
+        match self
+            .artifact
+            .exec_values(
+                "qwen3.mm-insert-image",
+                vec![
+                    hidden.into(),
+                    image.values.as_ref().into(),
+                    (span.start as u64).into(),
+                    (image.width as u64).into(),
+                ],
+            )?
+            .pop()
+        {
+            Some(Value::MemOwn(hidden)) => Ok(hidden),
+            _ => anyhow::bail!("image insertion ABI mismatch"),
+        }
+    }
+
     fn token_embedding(&self, token: u64) -> Result<MemOwn> {
         let tokens = self.runtime.mem_u64(&[token])?;
+        self.token_embeddings("qwen3.embedding", &tokens)
+    }
+
+    fn token_embeddings(&self, entry: &str, tokens: &MemOwn) -> Result<MemOwn> {
         let mut output = self.artifact.exec_values(
-            "qwen3.embedding",
+            entry,
             vec![tokens.as_ref().into(), self.weights.gpu_ref(0)?.into()],
         )?;
         ensure!(output.len() == 1, "embedding ABI mismatch");
@@ -555,6 +641,7 @@ pub struct SessionCheckpoint {
     position: usize,
     capacity: usize,
     next_rope_position: Option<u64>,
+    ngram_history: [u64; 2],
 }
 
 impl SessionCheckpoint {
@@ -576,6 +663,7 @@ pub struct Session<'model> {
     position: usize,
     capacity: usize,
     next_rope_position: Option<u64>,
+    ngram_history: [u64; 2],
 }
 
 impl Session<'_> {
@@ -594,6 +682,7 @@ impl Session<'_> {
             position: self.position,
             capacity: self.capacity,
             next_rope_position: self.next_rope_position,
+            ngram_history: self.ngram_history,
         })
     }
 
@@ -680,12 +769,13 @@ impl Session<'_> {
         ensure!(self.position == 0, "a session can only be prefilled once");
         ensure!(
             self.model.config.is_qwen35()
+                || self.model.config.qwen4.is_some()
                 || self.model.config.architecture == ModelArchitecture::Lfm3,
-            "image inputs require Qwen3.5 or LFM3"
+            "image inputs require Qwen3.5, Qwen4, or LFM3"
         );
         ensure!(
             self.model.multimodal,
-            "load the model with load_gguf_with_multimodal_options for image inputs"
+            "load the checkpoint with multimodal options for image inputs"
         );
         ensure!(
             !prompt.tokens.is_empty()
@@ -723,41 +813,22 @@ impl Session<'_> {
                 .all(|image| (image.kind == crate::vision::VisionKind::Lfm3) == lfm3),
             "projector family does not match language model"
         );
+        if self.model.config.qwen4.is_some() {
+            let result = self.forward_cached(
+                &prompt.tokens,
+                Some(Qwen4ImageBatch {
+                    positions: &prompt.positions,
+                    prompt: Some(prompt),
+                }),
+            )?;
+            self.next_rope_position = Some(prompt.next_rope_position);
+            return Ok(result);
+        }
         if lfm3 {
             let tokens = self.model.runtime.mem_u64(&prompt.tokens)?;
-            let mut hidden = match self
-                .model
-                .artifact
-                .exec_values(
-                    "qwen3.embedding",
-                    vec![
-                        tokens.as_ref().into(),
-                        self.model.weights.gpu_ref(0)?.into(),
-                    ],
-                )?
-                .pop()
-            {
-                Some(Value::MemOwn(hidden)) => hidden,
-                _ => anyhow::bail!("LFM3 embedding ABI mismatch"),
-            };
+            let mut hidden = self.model.token_embeddings("qwen3.embedding", &tokens)?;
             for (image, span) in prompt.images.iter().zip(&prompt.spans) {
-                hidden = match self
-                    .model
-                    .artifact
-                    .exec_values(
-                        "qwen3.mm-insert-image",
-                        vec![
-                            hidden.into(),
-                            image.values.as_ref().into(),
-                            (span.start as u64).into(),
-                            (image.width as u64).into(),
-                        ],
-                    )?
-                    .pop()
-                {
-                    Some(Value::MemOwn(hidden)) => hidden,
-                    _ => anyhow::bail!("LFM3 image insertion ABI mismatch"),
-                };
+                hidden = self.model.insert_image(hidden, image, span)?;
             }
             let state = self
                 .state
@@ -857,6 +928,23 @@ impl Session<'_> {
                 .all(|&t| t < self.model.config.vocabulary_size as u64),
             "token ID outside vocabulary"
         );
+        if self.model.multimodal && self.model.config.qwen4.is_some() {
+            let rope_position = self.next_rope_position.unwrap_or(self.position as u64);
+            let positions = (0..tokens.len())
+                .map(|offset| [rope_position + offset as u64; 3])
+                .collect::<Vec<_>>();
+            let result = self.forward_cached(
+                tokens,
+                Some(Qwen4ImageBatch {
+                    positions: &positions,
+                    prompt: None,
+                }),
+            )?;
+            if let Some(rope_position) = &mut self.next_rope_position {
+                *rope_position += tokens.len() as u64;
+            }
+            return Ok(result);
+        }
         if let Some(mut rope_position) = self.next_rope_position {
             let mut result = None;
             for &token in tokens {
@@ -867,17 +955,35 @@ impl Session<'_> {
             self.next_rope_position = Some(rope_position);
             return result.context("empty decode");
         }
+        self.forward_cached(tokens, None)
+    }
+
+    fn forward_cached(
+        &mut self,
+        tokens: &[u64],
+        image_batch: Option<Qwen4ImageBatch<'_>>,
+    ) -> Result<(MemOwn, u64)> {
         let state = self
             .state
             .take()
             .context("session state unavailable after failed execution")?;
-        let (state, logits, next_token) =
-            self.model
-                .cached_outputs(tokens, self.position, self.capacity, state)?;
+        let (state, logits, next_token) = self.model.cached_outputs(
+            tokens,
+            self.position,
+            self.capacity,
+            state,
+            &mut self.ngram_history,
+            image_batch,
+        )?;
         self.state = Some(state);
         self.position += tokens.len();
         Ok((logits, next_token))
     }
+}
+
+struct Qwen4ImageBatch<'a> {
+    positions: &'a [[u64; 3]],
+    prompt: Option<&'a crate::vision::PreparedMultimodalPrompt>,
 }
 
 fn read_logits(logits_output: MemOwn, vocabulary_size: usize) -> Result<Vec<f32>> {

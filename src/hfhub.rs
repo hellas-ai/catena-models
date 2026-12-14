@@ -67,8 +67,13 @@ impl HubCheckpoint {
                 QwenTokenizer::from_gguf(&gguf.primary)?
                     .context("HF checkpoint has no embedded tokenizer")
             }
-            Self::Safetensors { path, .. } => {
-                QwenTokenizer::from_hf_files(path.parent().context("missing checkpoint directory")?)
+            Self::Safetensors { path, config } => {
+                let dir = path.parent().context("missing checkpoint directory")?;
+                if config.qwen4.is_some() {
+                    QwenTokenizer::from_hf_files(&dir.join("tokenizer-compat"))
+                } else {
+                    QwenTokenizer::from_hf_files(dir)
+                }
             }
         }
     }
@@ -77,7 +82,7 @@ impl HubCheckpoint {
 /// Resolve `owner/model[:variant]`, list its GGUF files, select one checkpoint,
 /// and download every shard into the standard Hugging Face cache.
 pub fn download_gguf(model: &str) -> Result<HubGguf> {
-    match download_checkpoint(model, false, None)? {
+    match download_checkpoint(model, false, None, false)? {
         HubCheckpoint::Gguf(gguf) => Ok(gguf),
         HubCheckpoint::GgufPrefix { .. } | HubCheckpoint::Safetensors { .. } => unreachable!(),
     }
@@ -93,13 +98,19 @@ pub fn download_model_with_layer_limit(
     model: &str,
     num_layers: Option<usize>,
 ) -> Result<HubCheckpoint> {
-    download_checkpoint(model, true, num_layers)
+    download_checkpoint(model, true, num_layers, false)
+}
+
+/// Resolve a checkpoint and its still-image processor and weights, when embedded.
+pub fn download_model_for_images(model: &str, num_layers: Option<usize>) -> Result<HubCheckpoint> {
+    download_checkpoint(model, true, num_layers, true)
 }
 
 fn download_checkpoint(
     model: &str,
     allow_safetensors: bool,
     num_layers: Option<usize>,
+    images: bool,
 ) -> Result<HubCheckpoint> {
     let (repo_id, variant) = parse_model_selector(model)?;
     let (owner, name) = split_id(repo_id);
@@ -110,6 +121,23 @@ fn download_checkpoint(
 
     let client = HFClientSync::new().context("initializing Hugging Face Hub client")?;
     let repo = client.model(owner, name);
+    if allow_safetensors && variant.is_none() && repo_id == "Qwen/Qwen4-35B-A3B" {
+        return resolve_safetensors(
+            repo_id,
+            "model.safetensors.index.json",
+            num_layers,
+            images,
+            &[],
+            |path| {
+                repo.download_file()
+                    .filename(path)
+                    .local_files_only(true)
+                    .send()
+                    .or_else(|_| repo.download_file().filename(path).send())
+                    .with_context(|| format!("resolving {repo_id}/{path}"))
+            },
+        );
+    }
     let entries = repo
         .list_tree()
         .recursive(true)
@@ -132,6 +160,10 @@ fn download_checkpoint(
         .with_context(|| format!("selecting checkpoint from {repo_id}"))?
     {
         ModelFiles::Gguf(selected) => {
+            ensure!(
+                !images || num_layers.is_none(),
+                "--image with --num-layers requires a Qwen safetensors checkpoint"
+            );
             let gguf = download_gguf_files(&selected, fetch)?;
             if let Some(count) = num_layers {
                 let full = read_gguf_model_config(&gguf.primary)?;
@@ -153,55 +185,104 @@ fn download_checkpoint(
             Ok(HubCheckpoint::Gguf(gguf))
         }
         ModelFiles::Safetensors(checkpoint) => {
-            let config_path = fetch("config.json")?;
-            let root: serde_json::Value = read_json(&config_path)?;
-            let lfm3_vl = root["model_type"] == "lfm3_vl";
-            let mut config = if lfm3_vl || root["model_type"] == "lfm3" {
-                crate::lfm3_checkpoint::parse_config(&root, repo_id)?
-            } else {
-                crate::qwen_checkpoint::parse_config(root, repo_id).with_context(|| {
-                    format!("reading Qwen config from {}", config_path.display())
-                })?
-            };
-            if let Some(count) = num_layers {
-                limit_layers(&mut config, count)?;
-            }
-            let selection = num_layers
-                .map(|_| crate::qwen_checkpoint::TensorSelection::new(&config))
-                .transpose()?;
-            let mut filenames = vec![checkpoint, "tokenizer.json", "config.json"];
-            if lfm3_vl {
-                filenames.push("processor_config.json");
-            }
-            for name in ["tokenizer_config.json", "chat_template.jinja"] {
-                if paths.iter().any(|path| path == name) {
-                    filenames.push(name);
-                }
-            }
-            let selected = |name: &str| selection.as_ref().is_none_or(|s| s.contains(name));
-            let root = resolve_files_selected(
-                &filenames,
-                |name| {
-                    if name == "config.json" {
-                        Ok(config_path.clone())
-                    } else {
-                        fetch(name)
-                    }
-                },
-                &selected,
-            )?;
-            Ok(HubCheckpoint::Safetensors {
-                path: root.join(checkpoint),
-                config: Box::new(config),
-            })
+            resolve_safetensors(repo_id, checkpoint, num_layers, images, &paths, fetch)
         }
     }
 }
 
+fn resolve_safetensors(
+    repo_id: &str,
+    checkpoint: &str,
+    num_layers: Option<usize>,
+    images: bool,
+    paths: &[String],
+    mut fetch: impl FnMut(&str) -> Result<PathBuf>,
+) -> Result<HubCheckpoint> {
+    let config_path = fetch("config.json")?;
+    let root: serde_json::Value = read_json(&config_path)?;
+    let lfm3_vl = root["model_type"] == "lfm3_vl";
+    let has_vision = root["vision_config"].is_object() && root["language_model_only"] != true;
+    let mut config = if lfm3_vl || root["model_type"] == "lfm3" {
+        crate::lfm3_checkpoint::parse_config(&root, repo_id)?
+    } else {
+        crate::qwen_checkpoint::parse_config(root, repo_id)
+            .with_context(|| format!("reading Qwen config from {}", config_path.display()))?
+    };
+    let qwen_images = images && (config.is_qwen35() || config.qwen4.is_some());
+    ensure!(
+        !images || lfm3_vl || (qwen_images && has_vision),
+        "checkpoint has no supported embedded vision tower"
+    );
+    if let Some(count) = num_layers {
+        limit_layers(&mut config, count)?;
+    }
+    let selection = (num_layers.is_some() || config.qwen4.is_some())
+        .then(|| crate::qwen_checkpoint::TensorSelection::new(&config))
+        .transpose()?;
+    let mut filenames = vec![checkpoint, "config.json"];
+    if config.qwen4.is_some() {
+        filenames.extend([
+            "tokenizer-compat/tokenizer.json",
+            "tokenizer-compat/tokenizer_config.json",
+            "tokenizer-compat/chat_template.jinja",
+            "generation_config.json",
+        ]);
+    } else {
+        filenames.push("tokenizer.json");
+    }
+    if lfm3_vl {
+        filenames.push("processor_config.json");
+    }
+    if qwen_images {
+        filenames.push("preprocessor_config.json");
+    }
+    for name in ["tokenizer_config.json", "chat_template.jinja"] {
+        if paths.iter().any(|path| path == name) {
+            filenames.push(name);
+        }
+    }
+    let selected = |name: &str| {
+        (qwen_images && crate::vision::is_qwen_vision_tensor(name))
+            || selection.as_ref().is_none_or(|s| s.contains(name))
+    };
+    let root = resolve_files_selected(
+        &filenames,
+        |name| {
+            if name == "config.json" {
+                Ok(config_path.clone())
+            } else {
+                fetch(name)
+            }
+        },
+        &selected,
+    )?;
+    if let Some(qwen4) = &mut config.qwen4 {
+        let generation: serde_json::Value = read_json(root.join("generation_config.json"))?;
+        let eos = &generation["eos_token_id"];
+        qwen4.stop_token_ids = if let Some(id) = eos.as_u64() {
+            vec![id]
+        } else {
+            serde_json::from_value(eos.clone()).context("reading Qwen4 EOS IDs")?
+        };
+        ensure!(
+            !qwen4.stop_token_ids.is_empty()
+                && qwen4
+                    .stop_token_ids
+                    .iter()
+                    .all(|&id| id < config.vocabulary_size as u64),
+            "invalid Qwen4 EOS IDs"
+        );
+    }
+    Ok(HubCheckpoint::Safetensors {
+        path: root.join(checkpoint),
+        config: Box::new(config),
+    })
+}
+
 fn limit_layers(config: &mut ModelConfig, count: usize) -> Result<()> {
     ensure!(
-        config.is_qwen35(),
-        "--num-layers currently requires Qwen3.5 dense or MoE text safetensors"
+        config.is_qwen35() || config.qwen4.is_some(),
+        "--num-layers requires Qwen3.5 or Qwen4 text safetensors"
     );
     truncate_layers(config, count)
 }
