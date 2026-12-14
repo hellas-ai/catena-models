@@ -43,6 +43,10 @@ impl Request {
     pub fn has_images(&self) -> bool {
         !self.images.is_empty()
     }
+    /// The model name to check before dispatching a request, if supplied.
+    pub fn model(&self) -> Option<&str> {
+        self.model.as_deref()
+    }
     pub fn parse(body: Value) -> Result<Self> {
         Self::parse_inner(body).map_err(|e| invalid(format!("{e:#}")))
     }
@@ -281,25 +285,30 @@ impl Metadata {
     }
 }
 
-/// Loaded once on the owning GPU thread; image encodings live for one request.
-pub struct Runner {
-    model: Model,
+/// One complete text-only decision prompt with its readout parameters.
+#[derive(Debug)]
+pub struct Prepared {
+    pub tokens: Vec<u64>,
+    /// Single-token forms of each option, in option order. Logits are max-pooled per group.
+    pub groups: Vec<Vec<u64>>,
+    temperature: f64,
+}
+
+/// Prepare d1 text prompts and score the final logits without loading a GPU model.
+/// Run each prompt in a fresh session, then pass its full vocabulary logits
+/// to [`Decisions::respond`]. Use [`Runner`] for image requests.
+pub struct Decisions {
     tokenizer: QwenTokenizer,
-    vision: Option<VisionModel>,
     metadata: Metadata,
     environment: minijinja::Environment<'static>,
     controls: Vec<String>,
     limit: usize,
-    name: String,
+    vocabulary_size: usize,
 }
-impl Runner {
-    pub fn load(
-        path: &Path,
-        projector: Option<&Path>,
-        options: InferenceOptions,
-        limit: usize,
-        name: String,
-    ) -> Result<Self> {
+impl Decisions {
+    /// Load the GGUF tokenizer and decision metadata. Prompts must fit both
+    /// `limit` and the model's context window.
+    pub fn read(path: &Path, limit: usize) -> Result<Self> {
         let metadata = Metadata::read(path)?.context("this model does not support decisions")?;
         let tokenizer = QwenTokenizer::from_gguf(path)?.context("missing tokenizer")?;
         let mut environment = template_environment();
@@ -310,6 +319,128 @@ impl Runner {
         let config = read_gguf_model_config(path)?;
         let limit = limit.min(config.max_position_embeddings);
         ensure!(limit > 0, "context size must be positive");
+        Ok(Self {
+            tokenizer,
+            metadata,
+            environment,
+            controls,
+            limit,
+            vocabulary_size: config.vocabulary_size,
+        })
+    }
+    /// Return one prompt per question in request order. Images and prompts
+    /// that exceed the context limit return an [`InvalidRequest`].
+    pub fn prepare(&self, request: &Request) -> Result<Vec<Prepared>> {
+        if request.has_images() {
+            return Err(invalid("text decisions do not support images"));
+        }
+        request
+            .questions
+            .iter()
+            .map(|q| {
+                let (prompt, groups) = self.prompt(&request.state, q, &[]).with_context(|| {
+                    InvalidRequest(format!("preparing decision prompt for {:?}", q.name))
+                })?;
+                Ok(Prepared {
+                    tokens: prompt.tokens,
+                    groups,
+                    temperature: self.metadata.temperature(q, false),
+                })
+            })
+            .collect()
+    }
+    /// Pass the prompts from [`Self::prepare`] unchanged, with one row of
+    /// final logits per prompt in the same order.
+    pub fn respond(
+        &self,
+        model: &str,
+        request: &Request,
+        prepared: &[Prepared],
+        logits: &[Vec<f32>],
+    ) -> Result<Value> {
+        ensure!(
+            prepared.len() == request.questions.len() && logits.len() == prepared.len(),
+            "expected one prompt and one logits row per question, got {} prompts and {} rows for {} questions",
+            prepared.len(),
+            logits.len(),
+            request.questions.len()
+        );
+        let mut answers = Map::new();
+        let mut input_tokens = 0usize;
+        for ((q, prepared), logits) in request.questions.iter().zip(prepared).zip(logits) {
+            crate::model::check_logits(logits, self.vocabulary_size)
+                .with_context(|| format!("invalid logits for question {:?}", q.name))?;
+            input_tokens = input_tokens
+                .checked_add(prepared.tokens.len())
+                .context("usage overflow")?;
+            answers.insert(
+                q.name.clone(),
+                readout(q, &prepared.groups, logits, prepared.temperature)?,
+            );
+        }
+        Ok(envelope(model, answers, input_tokens))
+    }
+    fn prompt(
+        &self,
+        state: &Value,
+        q: &Question,
+        images: &[Rc<ImageEmbedding>],
+    ) -> Result<(PreparedMultimodalPrompt, Vec<Vec<u64>>)> {
+        let (rendered, groups) = render(
+            &self.environment,
+            &self.tokenizer,
+            &self.controls,
+            state,
+            q,
+            images.len(),
+        )?;
+        let prompt = PreparedMultimodalPrompt::from_rendered(&self.tokenizer, &rendered, images)?;
+        ensure!(
+            !prompt.tokens().is_empty() && prompt.tokens().len() <= self.limit,
+            "expanded decision prompt exceeds context limit {}",
+            self.limit
+        );
+        Ok((prompt, groups))
+    }
+}
+fn readout(q: &Question, groups: &[Vec<u64>], logits: &[f32], temperature: f64) -> Result<Value> {
+    ensure!(
+        groups.len() == q.options.len(),
+        "decision option count mismatch"
+    );
+    let mut scores = Vec::with_capacity(groups.len());
+    for group in groups {
+        let mut score = f64::NEG_INFINITY;
+        for &id in group {
+            let logit = logits
+                .get(id as usize)
+                .context("decision label outside vocabulary")?;
+            score = score.max(*logit as f64);
+        }
+        scores.push(score);
+    }
+    answer(q, &scores, temperature)
+}
+fn envelope(model: &str, answers: Map<String, Value>, input_tokens: usize) -> Value {
+    json!({"model":model,"answers":answers,"usage":{"input_tokens":input_tokens,"output_tokens":0}})
+}
+
+/// Loaded once on the owning GPU thread; image encodings live for one request.
+pub struct Runner {
+    model: Model,
+    vision: Option<VisionModel>,
+    decisions: Decisions,
+    name: String,
+}
+impl Runner {
+    pub fn load(
+        path: &Path,
+        projector: Option<&Path>,
+        options: InferenceOptions,
+        limit: usize,
+        name: String,
+    ) -> Result<Self> {
+        let decisions = Decisions::read(path, limit)?;
         let model = if projector.is_some() {
             Model::load_gguf_with_multimodal_options(path, options)?
         } else {
@@ -321,18 +452,14 @@ impl Runner {
         if let Some(vision) = &vision {
             ensure!(
                 vision.config().kind == crate::vision::VisionKind::Lfm3
-                    && vision.config().output_size == config.hidden_size,
+                    && vision.config().output_size == model.config().hidden_size,
                 "projector does not match LFM3 model"
             );
         }
         Ok(Self {
             model,
-            tokenizer,
             vision,
-            metadata,
-            environment,
-            controls,
-            limit,
+            decisions,
             name,
         })
     }
@@ -365,17 +492,7 @@ impl Runner {
         let prepared = request
             .questions
             .iter()
-            .map(|q| {
-                let (rendered, groups) = self.render(&request.state, q, images.len())?;
-                let prompt =
-                    PreparedMultimodalPrompt::from_rendered(&self.tokenizer, &rendered, &images)?;
-                ensure!(
-                    !prompt.tokens().is_empty() && prompt.tokens().len() <= self.limit,
-                    "expanded decision prompt exceeds context limit {}",
-                    self.limit
-                );
-                Ok((prompt, groups))
-            })
+            .map(|q| self.decisions.prompt(&request.state, q, &images))
             .collect::<Result<Vec<_>>>()
             .map_err(invalid)?;
         let mut answers = Map::new();
@@ -391,37 +508,10 @@ impl Runner {
             } else {
                 session.prefill_multimodal_logits(&prompt)?
             };
-            let scores = groups
-                .iter()
-                .map(|g| {
-                    g.iter()
-                        .map(|&id| logits[id as usize] as f64)
-                        .fold(f64::NEG_INFINITY, f64::max)
-                })
-                .collect::<Vec<_>>();
-            answers.insert(
-                q.name.clone(),
-                answer(q, &scores, self.metadata.temperature(q, !images.is_empty()))?,
-            );
+            let temperature = self.decisions.metadata.temperature(q, !images.is_empty());
+            answers.insert(q.name.clone(), readout(q, &groups, &logits, temperature)?);
         }
-        Ok(
-            json!({"model":self.name,"answers":answers,"usage":{"input_tokens":input_tokens,"output_tokens":0}}),
-        )
-    }
-    fn render(
-        &self,
-        state: &Value,
-        q: &Question,
-        images: usize,
-    ) -> Result<(String, Vec<Vec<u64>>)> {
-        render(
-            &self.environment,
-            &self.tokenizer,
-            &self.controls,
-            state,
-            q,
-            images,
-        )
+        Ok(envelope(&self.name, answers, input_tokens))
     }
 }
 // llama.cpp's tojson uses Python separators and does not HTML-escape model input.
@@ -654,7 +744,10 @@ mod tests {
     }
     #[test]
     fn requests_and_readout() -> Result<()> {
-        let request = Request::parse(sample())?;
+        let mut body = sample();
+        body["model"] = json!("d1");
+        let request = Request::parse(body)?;
+        assert_eq!(request.model(), Some("d1"));
         assert_eq!(
             request
                 .questions
@@ -663,7 +756,11 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["refund", "team", "urgency"]
         );
-        let binary = answer(&request.questions[0], &[2., 0.], 2.)?;
+        let q = &request.questions[0];
+        let groups = [vec![0, 1], vec![2]];
+        let binary = readout(q, &groups, &[1., 2., 0.], 2.)?;
+        assert!(readout(q, &groups, &[1., 2.], 2.).is_err());
+        assert!(readout(q, &groups[..1], &[1., 2.], 2.).is_err());
         assert!((binary["noul"].as_f64().unwrap() - 1. / (1. + (-1f64).exp())).abs() < 1e-12);
         let choice = answer(&request.questions[1], &[0., 2.], 1.)?;
         assert_eq!(choice["choice"], "support");
@@ -687,6 +784,18 @@ mod tests {
         }
         Ok(())
     }
+    fn image_request() -> Result<Request> {
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut bytes, 1, 1);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.write_header()?.write_image_data(&[255, 0, 0])?;
+        }
+        let image = format!("data:image/png;base64,{}", STANDARD.encode(bytes));
+        let mut request = sample();
+        request["state"] = json!({"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":image}},{"type":"text","text":"hello"}]}]});
+        Request::parse(request)
+    }
     #[test]
     fn media_validation_and_escaping() -> Result<()> {
         let controls = vec!["<|im_end|>".into(), "<|image|>".into()];
@@ -697,16 +806,7 @@ mod tests {
         let mut request = sample();
         request["images"] = json!(["https://example.com/photo.png"]);
         assert!(Request::parse(request).is_err());
-        let mut bytes = Vec::new();
-        {
-            let mut encoder = png::Encoder::new(&mut bytes, 1, 1);
-            encoder.set_color(png::ColorType::Rgb);
-            encoder.write_header()?.write_image_data(&[255, 0, 0])?;
-        }
-        let image = format!("data:image/png;base64,{}", STANDARD.encode(bytes));
-        let mut request = sample();
-        request["state"] = json!({"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":image}},{"type":"text","text":"hello"}]}]});
-        let request = Request::parse(request)?;
+        let request = image_request()?;
         assert!(request.has_images());
         assert_eq!(
             request.state["messages"][0]["content"]
@@ -776,6 +876,39 @@ mod tests {
             "<|startoftext|><|im_start|>user\nI was charged twice.\n\n\nQUESTION:\nRefund requested?\n\nReply with yes or no only.<|im_end|>\n<|im_start|>assistant\n<think></think>"
         );
         assert_eq!(groups.len(), 2);
+        let decisions = Decisions::read(&path, 8192)?;
+        let prepared = decisions.prepare(&request)?;
+        assert_eq!(prepared.len(), 3);
+        assert_eq!(
+            prepared[0].tokens,
+            tokenizer.encode_without_special_tokens(&prompt)?
+        );
+        assert_eq!(prepared[0].groups, groups);
+        let mut logits = vec![vec![0f32; decisions.vocabulary_size]; prepared.len()];
+        logits[0][groups[0][0] as usize] = 2.;
+        let respond = |rows: &[Vec<f32>]| decisions.respond("d1", &request, &prepared, rows);
+        let response = respond(&logits)?;
+        assert_eq!(response["model"], "d1");
+        assert_eq!(
+            response["usage"],
+            json!({"input_tokens": prepared.iter().map(|p| p.tokens.len()).sum::<usize>(), "output_tokens": 0})
+        );
+        let q = &request.questions[0];
+        let expected = answer(q, &[2., 0.], decisions.metadata.temperature(q, false))?;
+        assert_eq!(response["answers"]["refund"], expected);
+        assert_eq!(response["answers"]["urgency"]["type"], "score");
+        assert!(respond(&logits[..2]).is_err());
+        logits[1][0] = f32::NAN;
+        assert!(respond(&logits).is_err());
+        logits[1][0] = 0.;
+        logits[1].pop();
+        assert!(respond(&logits).is_err());
+        let error = decisions.prepare(&image_request()?).unwrap_err();
+        assert!(error.is::<InvalidRequest>());
+        let tiny = Decisions::read(&path, 4)?;
+        let error = tiny.prepare(&request).unwrap_err();
+        assert!(error.is::<InvalidRequest>());
+        assert!(error.root_cause().to_string().contains("context limit"));
         let mut many = request.questions[1].clone();
         many.options = (0..40).map(|i| (format!("opt{i}"), Value::Null)).collect();
         let (labels, groups) = label_groups(&tokenizer, &many)?;
