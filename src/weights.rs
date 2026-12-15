@@ -6,12 +6,45 @@ use catena_lang::{
     runtime::{MemOwn, MemRef, Runtime},
 };
 use memmap2::{Mmap, MmapOptions};
-use safetensors::{Dtype, SafeTensors};
+use safetensors::{Dtype, SafeTensorError, tensor::Metadata};
 use std::{
     collections::BTreeMap,
     fs::File,
+    io::Read,
     path::{Path, PathBuf},
 };
+
+/// Read the header at the start of a shard without reading any tensor data.
+/// Pass the full shard size as `file_bytes`. Returns the start of tensor data
+/// and the tensor index, whose offsets are relative to that position.
+pub fn read_safetensors_header(
+    mut reader: impl Read,
+    file_bytes: u64,
+) -> Result<(usize, Metadata)> {
+    let mut length = [0; 8];
+    reader
+        .read_exact(&mut length)
+        .context("reading safetensors header length")?;
+    let length = u64::from_le_bytes(length);
+    // Match SafeTensors::read_metadata's limit before allocating the header.
+    ensure!(length <= 100_000_000, SafeTensorError::HeaderTooLarge);
+    let data_start = 8 + length;
+    ensure!(
+        data_start <= file_bytes,
+        SafeTensorError::InvalidHeaderLength
+    );
+    let mut json = vec![0; length as usize];
+    reader
+        .read_exact(&mut json)
+        .context("reading safetensors header")?;
+    // Metadata validates the tensor shapes and contiguous ranges.
+    let metadata: Metadata = serde_json::from_slice(&json).context("parsing safetensors header")?;
+    ensure!(
+        metadata.data_len() as u64 == file_bytes - data_start,
+        SafeTensorError::MetadataIncompleteBuffer
+    );
+    Ok((data_start as usize, metadata))
+}
 
 #[derive(Clone, Debug)]
 pub struct TensorInfo {
@@ -207,10 +240,14 @@ impl Weights {
         for path in &paths {
             let file = File::open(path)
                 .with_context(|| format!("missing checkpoint {}", path.display()))?;
+            let file_bytes = file
+                .metadata()
+                .with_context(|| format!("reading file size for {}", path.display()))?
+                .len();
+            let (data_start, metadata) = read_safetensors_header(&file, file_bytes)
+                .with_context(|| format!("invalid safetensors {}", path.display()))?;
             // SAFETY: model files are immutable for the lifetime of this loader.
             let bytes = unsafe { MmapOptions::new().map(&file)? };
-            let (header, metadata) = SafeTensors::read_metadata(&bytes)
-                .with_context(|| format!("invalid safetensors {}", path.display()))?;
             for (name, t) in metadata.tensors() {
                 if !selected(&name) {
                     continue;
@@ -232,7 +269,7 @@ impl Weights {
                         shape: t.shape.clone(),
                         dtype: t.dtype,
                         file: shards.len(),
-                        offset: header + 8 + t.data_offsets.0,
+                        offset: data_start + t.data_offsets.0,
                         len: t.data_offsets.1 - t.data_offsets.0,
                     },
                 );
@@ -462,5 +499,48 @@ mod half_tests {
         assert_eq!(f16_to_f32(0x8000).to_bits(), (-0_f32).to_bits());
         assert_eq!(f16_to_f32(0x7c00), f32::INFINITY);
         assert!(f16_to_f32(0x7e00).is_nan());
+    }
+}
+
+#[cfg(test)]
+mod header_tests {
+    use super::*;
+
+    const INDEX: &[u8] = br#"{"v":{"dtype":"BF16","shape":[2],"data_offsets":[0,4]}}"#;
+
+    fn header(json: &[u8]) -> Vec<u8> {
+        [(json.len() as u64).to_le_bytes().as_slice(), json].concat()
+    }
+
+    #[test]
+    fn reads_the_index_without_consuming_tensor_data() {
+        let bytes = header(INDEX);
+        let mut payload = &[0; 4][..];
+        let reader = bytes.as_slice().chain(&mut payload);
+        let (start, metadata) = read_safetensors_header(reader, bytes.len() as u64 + 4).unwrap();
+        assert_eq!(payload.len(), 4);
+        assert_eq!(start, bytes.len());
+        assert_eq!(metadata.info("v").unwrap().data_offsets, (0, 4));
+    }
+
+    #[test]
+    fn rejects_invalid_headers_and_shard_sizes() {
+        let bytes = header(INDEX);
+        let size = bytes.len() as u64 + 4;
+        assert!(read_safetensors_header(&u64::MAX.to_le_bytes()[..], u64::MAX).is_err());
+        assert!(
+            read_safetensors_header(&bytes[..bytes.len() - 1], size)
+                .unwrap_err()
+                .is::<std::io::Error>()
+        );
+        for wrong_size in [bytes.len() as u64 - 1, size - 1, size + 1] {
+            assert!(read_safetensors_header(&bytes[..], wrong_size).is_err());
+        }
+        let bad = header(br#"{"v":{"dtype":"BF16","shape":[2],"data_offsets":[0,2]}}"#);
+        assert!(
+            read_safetensors_header(&bad[..], bad.len() as u64 + 2)
+                .unwrap_err()
+                .is::<serde_json::Error>()
+        );
     }
 }
