@@ -894,6 +894,10 @@ pub(super) fn build(
         call(&mut source, &names, "stdlib.omnivoice.decode", "raw");
         finish(&mut source, "raw");
     }
+    (source, codec.weights)
+}
+
+pub(super) fn exports(source: String) -> String {
     // Restrict the exported ABI to OmniVoice. Shared helpers are pruned by reachability.
     let mapping: BTreeMap<_, _> = source
         .split("(def program ")
@@ -904,5 +908,5 @@ pub(super) fn build(
                 .then(|| (name.to_owned(), format!("stdlib.omnivoice.shared.{name}")))
         })
         .collect();
-    (catena::rename_programs(&source, &mapping), codec.weights)
+    catena::rename_programs(&source, &mapping)
 }
