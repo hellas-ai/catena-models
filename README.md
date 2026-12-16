@@ -386,6 +386,32 @@ with `python3 tools/generate-flux-wmma-linear.py` and
 the VAE's F32-interface projections. Timings separate VAE decode, RGB
 readback, and PNG conversion/write.
 
+## ACE-Step 1.5 Turbo
+
+```bash
+cargo run -r --bin acestep-v15-turbo -- \
+  --prompt 'Instrumental jazz trio with brushed drums and acoustic piano' \
+  --duration 30 --bpm 105 --seed 42 --output music.wav
+```
+
+The CLI resolves `ACE-Music/Ace-Step1.5` through Hugging Face Hub and writes
+a 48 kHz stereo WAV. The Hex model runs Qwen3 conditioning, the eight-step
+Turbo ODE, and the Oobleck waveform decoder. The default is instrumental
+when lyrics are omitted. For a vocal track, describe the singer in the
+caption and supply lyrics with `--lyrics` or `--lyrics-file`.
+
+```bash
+cargo run -r --bin acestep-v15-turbo -- \
+  --prompt 'Acoustic folk song with clear lead vocals' \
+  --lyrics '[Verse]\nI watch the morning light\nAnd sing into the sky' \
+  --language en --duration 30 --output song.wav
+```
+
+`--duration` accepts whole seconds from 1 to 600.
+`--key`, `--time-signature`, and `--shift` control musical conditioning
+and the Turbo timestep schedule. HIP is the default backend. Set
+`CATENA_GPU_DIALECT=cuda` to select CUDA.
+
 ## Phonon TTS
 
 ```bash
