@@ -982,7 +982,7 @@ impl QwenWeights {
     pub(crate) fn ngram_rows(&self, tokens: &[u64], history: &mut [u64; 2]) -> Result<Vec<u16>> {
         self.ngrams.as_ref().map_or_else(
             || Ok(Vec::new()),
-            |table| table.gather(&self.weights, tokens, history),
+            |table| table.gather(tokens, history, |name| self.weights.raw_bytes(name)),
         )
     }
 

@@ -31,7 +31,7 @@ pub struct Lfm3Config {
     pub conv_kernel: usize,
 }
 
-/// Text-only Qwen4 metadata from the safetensors config.
+/// Qwen4 text model metadata.
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 pub struct Qwen4Config {
     pub hc_count: usize,

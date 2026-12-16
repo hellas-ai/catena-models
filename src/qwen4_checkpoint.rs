@@ -1,5 +1,7 @@
-//! Text weight layout and pageable n-gram lookup for the Qwen4 checkpoint.
+//! Text weight layout and pageable n-gram lookup for Qwen4.
+mod gguf;
 use anyhow::{Context, Result, ensure};
+pub(crate) use gguf::{GgufWeights, gguf_inventory};
 use safetensors::Dtype;
 
 use crate::{
@@ -24,52 +26,73 @@ pub(crate) fn weight_specs(config: &ModelConfig) -> Result<Vec<TensorSpec>> {
             && !spec.name.ends_with(".input_layernorm.weight")
             && !spec.name.ends_with(".post_attention_layernorm.weight")
     });
-    let mut add = |name: String, dtype, shape| {
-        specs.push(TensorSpec::one(name.clone(), name, dtype, shape));
+    let mut add = |name, gguf_name, dtype, shape| {
+        specs.push(TensorSpec::one(name, gguf_name, dtype, shape));
     };
-    let mut mixer = |prefix: &str, inject| {
-        for (suffix, dtype, shape) in [
-            ("hc_norm.weight", WeightDtype::F32, vec![wide]),
+    let mut mixer = |prefix: &str, gguf: &str, inject| {
+        for (suffix, gguf_suffix, dtype, shape) in [
+            ("hc_norm.weight", "norm", WeightDtype::F32, vec![wide]),
             (
                 "input_mix_weight_down.weight",
+                "down",
                 WeightDtype::Bf16,
                 vec![q.hc_lowrank, wide],
             ),
             (
                 "input_mix_weight_up.weight",
+                "up",
                 WeightDtype::Bf16,
                 vec![wide, q.hc_lowrank],
             ),
         ] {
-            add(format!("{prefix}.{suffix}"), dtype, shape);
+            add(
+                format!("{prefix}.{suffix}"),
+                format!("{gguf}_{gguf_suffix}.weight"),
+                dtype,
+                shape,
+            );
         }
         if inject {
             add(
                 format!("{prefix}.block_inject_weight.weight"),
+                format!("{gguf}_inject.weight"),
                 WeightDtype::Bf16,
                 vec![q.hc_count, wide],
             );
         }
     };
-    mixer("model.hyper_connection_mixer", false);
+    mixer("model.hyper_connection_mixer", "output_hc", false);
     for layer in 0..config.num_layers {
-        mixer(&format!("model.layers.{layer}.attn_hyper_connection"), true);
-        mixer(&format!("model.layers.{layer}.mlp_hyper_connection"), true);
+        mixer(
+            &format!("model.layers.{layer}.attn_hyper_connection"),
+            &format!("blk.{layer}.hc_attn"),
+            true,
+        );
+        mixer(
+            &format!("model.layers.{layer}.mlp_hyper_connection"),
+            &format!("blk.{layer}.hc_ffn"),
+            true,
+        );
     }
     for layer in 0..config.num_layers {
         if config.layer_type(layer) != LayerType::FullAttention {
             continue;
         }
         let prefix = format!("model.layers.{layer}.self_attn.indexer");
-        for name in ["q_layernorm.weight", "k_layernorm.weight"] {
+        for (name, gguf) in [
+            ("q_layernorm.weight", "q_norm"),
+            ("k_layernorm.weight", "k_norm"),
+        ] {
             add(
                 format!("{prefix}.{name}"),
+                format!("blk.{layer}.indexer.{gguf}.weight"),
                 WeightDtype::F32,
                 vec![q.indexer_head_dim],
             );
         }
         add(
             format!("{prefix}.index_qk_proj.weight"),
+            format!("blk.{layer}.indexer.qk_proj.weight"),
             WeightDtype::Bf16,
             vec![
                 (q.indexer_n_heads + q.indexer_kv_heads) * q.indexer_head_dim,
@@ -79,15 +102,29 @@ pub(crate) fn weight_specs(config: &ModelConfig) -> Result<Vec<TensorSpec>> {
     }
     if let Some(layer) = q.ple_layer(config.num_layers) {
         let prefix = format!("model.layers.{layer}.ple");
-        for name in ["norm_conv.weight", "norm_key.weight", "norm_query.weight"] {
-            add(format!("{prefix}.{name}"), WeightDtype::F32, vec![wide]);
+        for name in ["conv", "key", "query"] {
+            add(
+                format!("{prefix}.norm_{name}.weight"),
+                format!("blk.{layer}.ple_norm_{name}.weight"),
+                WeightDtype::F32,
+                vec![wide],
+            );
         }
-        for (name, shape) in [
-            ("conv1d.weight", vec![wide, 1, q.ple_conv_kernel_size]),
-            ("key_proj.weight", vec![wide, q.ple_embed_dim]),
-            ("value_proj.weight", vec![hidden, q.ple_embed_dim]),
+        for (name, gguf, shape) in [
+            (
+                "conv1d.weight",
+                "conv1d",
+                vec![wide, 1, q.ple_conv_kernel_size],
+            ),
+            ("key_proj.weight", "key", vec![wide, q.ple_embed_dim]),
+            ("value_proj.weight", "value", vec![hidden, q.ple_embed_dim]),
         ] {
-            add(format!("{prefix}.{name}"), WeightDtype::Bf16, shape);
+            add(
+                format!("{prefix}.{name}"),
+                format!("blk.{layer}.ple_{gguf}.weight"),
+                WeightDtype::Bf16,
+                shape,
+            );
         }
     }
     Ok(specs)
@@ -161,7 +198,6 @@ impl Ngrams {
         let offsets = read(METADATA[1], heads)?;
         let sizes = read(METADATA[2], heads)?;
         let row_width = q.ple_embed_dim / heads;
-        let mut rows = 0usize;
         let mut parts = Vec::with_capacity(q.split_ngram_parts);
         for suffix in ngram_suffixes(q.split_ngram_parts).skip(METADATA.len()) {
             let name = format!("{prefix}.{suffix}");
@@ -177,15 +213,41 @@ impl Ngrams {
                 "{name}: invalid BF16 n-gram shard shape {:?}",
                 info.shape
             );
+            parts.push((info.shape[0], name));
+        }
+        Ok(Some(Self::new(
+            config,
+            multipliers,
+            &offsets,
+            &sizes,
+            parts,
+        )?))
+    }
+
+    fn new(
+        config: &ModelConfig,
+        multipliers: [i64; 3],
+        offsets: &[i64],
+        sizes: &[i64],
+        mut parts: Vec<(usize, String)>,
+    ) -> Result<Self> {
+        let q = config.qwen4.as_ref().context("missing Qwen4 config")?;
+        ensure!(
+            offsets.len() == q.ngram_heads() && offsets.len() == sizes.len(),
+            "invalid n-gram head count"
+        );
+        let mut rows = 0usize;
+        for (end, _) in &mut parts {
             rows = rows
-                .checked_add(info.shape[0])
+                .checked_add(*end)
                 .context("n-gram row count overflow")?;
-            parts.push((rows, name));
+            *end = rows;
         }
         let mut next = 0;
         let heads: Vec<_> = offsets
-            .into_iter()
-            .zip(sizes)
+            .iter()
+            .copied()
+            .zip(sizes.iter().copied())
             .map(|(offset, size)| {
                 ensure!(
                     offset == next && size >= q.ngram_vocab_size_base as i64,
@@ -201,25 +263,25 @@ impl Ngrams {
             rows.is_multiple_of(divisor) && rows - (next as usize) < divisor,
             "invalid n-gram padding"
         );
-        Ok(Some(Self {
+        Ok(Self {
             multipliers,
             heads,
-            row_width,
+            row_width: q.ple_embed_dim / q.ngram_heads(),
             parts,
             heads_per_ngram: q.heads_per_ngram,
             eos: config.eos_token_id.context("missing n-gram EOS token")?,
-        }))
+        })
     }
 
     pub(crate) fn elements(&self) -> usize {
         self.parts.last().unwrap().0 * self.row_width
     }
 
-    pub(crate) fn gather(
+    pub(crate) fn gather<'a>(
         &self,
-        weights: &Weights,
         tokens: &[u64],
         history: &mut [u64; 2],
+        raw_bytes: impl Fn(&str) -> Result<&'a [u8]>,
     ) -> Result<Vec<u16>> {
         let mut result = Vec::with_capacity(tokens.len() * self.heads.len() * self.row_width);
         for &token in tokens {
@@ -228,7 +290,7 @@ impl Ngrams {
                 let row = offset + hashes[head / self.heads_per_ngram].rem_euclid(size) as usize;
                 let part = self.parts.partition_point(|(end, _)| *end <= row);
                 let first = if part == 0 { 0 } else { self.parts[part - 1].0 };
-                let bytes = weights.raw_bytes(&self.parts[part].1)?;
+                let bytes = raw_bytes(&self.parts[part].1)?;
                 let width = self.row_width * 2;
                 let start = (row - first) * width;
                 result.extend(

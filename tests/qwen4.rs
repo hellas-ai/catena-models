@@ -4,6 +4,43 @@ use catena_models::{
 };
 
 #[test]
+#[ignore = "requires the Qwen4 BF16 GGUF and Qwen4 tokenizer cache; no GPU needed"]
+fn validates_bf16_gguf_and_tokenizer() -> Result<()> {
+    use catena_models::{
+        checkpoint::{read_gguf_model_config, validate_gguf_tensors},
+        hfhub::download_gguf,
+        tokenizer::QwenTokenizer,
+    };
+
+    let path = if let Some(path) = std::env::var_os("QWEN4_GGUF_PATH") {
+        std::path::PathBuf::from(path)
+    } else {
+        download_gguf("unsloth/Qwen4-35B-A3B-GGUF:BF16")?.primary
+    };
+    let config = read_gguf_model_config(&path)?;
+    assert_eq!(config.num_layers, 40);
+    assert_eq!(config.num_nextn_layers, 1);
+    assert_eq!(config.eos_token_id, Some(248044));
+    assert_eq!(
+        config.qwen4.as_ref().unwrap().stop_token_ids,
+        [248046, 248044]
+    );
+    validate_gguf_tensors(&path, &config)?;
+
+    let tokenizer = QwenTokenizer::from_gguf(&path)?.unwrap();
+    let reference = download_model_with_layer_limit("Qwen/Qwen4-35B-A3B", Some(1))?.tokenizer()?;
+    for text in [
+        "Gravity is",
+        "Cafe\u{301}, 123! 你好",
+        "<|im_start|>user\nHello<|im_end|>",
+    ] {
+        assert_eq!(tokenizer.encode(text)?, reference.encode(text)?, "{text}");
+    }
+    assert!(tokenizer.chat_template().is_some());
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires the cached Qwen4 safetensors checkpoint and a HIP or CUDA GPU"]
 fn ten_layer_prefill_decode_and_resume() -> Result<()> {
     let checkpoint = download_model_with_layer_limit("Qwen/Qwen4-35B-A3B", Some(10))?;

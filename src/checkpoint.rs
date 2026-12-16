@@ -144,6 +144,28 @@ impl Checkpoint {
     ) -> Result<Self> {
         let files = open_gguf_files(path)?;
         let (tensor_files, views) = select_prefix_views(&files, full, specs)?;
+        Self::prepare_views(files, tensor_files, views, dialect)
+    }
+
+    pub(crate) fn open_selected(
+        path: &Path,
+        config: &ModelConfig,
+        inventory: &[TensorSpec],
+        resident: &[TensorSpec],
+        dialect: GpuDialect,
+    ) -> Result<Self> {
+        let files = open_gguf_files(path)?;
+        let tensor_files = validate_files(&files, inventory, Some(config), &[])?;
+        let views = group_views(&files, &tensor_files, resident)?;
+        Self::prepare_views(files, tensor_files, views, dialect)
+    }
+
+    fn prepare_views(
+        files: Vec<GgufFile>,
+        tensor_files: HashMap<String, usize>,
+        views: Vec<Vec<TensorView>>,
+        dialect: GpuDialect,
+    ) -> Result<Self> {
         let files = files
             .into_iter()
             .zip(views)
@@ -237,9 +259,7 @@ impl Checkpoint {
         }
     }
 
-    /// Small F16 vision patchifiers are widened once at load time.
-    pub(crate) fn f16_values(&self, view: &TensorView) -> Result<Vec<f32>> {
-        ensure!(view.dtype == GgufDtype::F16, "expected an F16 tensor");
+    pub(crate) fn raw_bytes(&self, view: &TensorView) -> Result<&[u8]> {
         let file = self
             .files
             .get(view.file_index)
@@ -248,12 +268,17 @@ impl Checkpoint {
             .file_offset
             .checked_add(view.byte_len)
             .context("tensor range overflow")?;
-        let bytes = file
-            .file
+        file.file
             .bytes
             .get(view.file_offset..end)
-            .context("tensor range out of bounds")?;
-        Ok(bytes
+            .context("tensor range out of bounds")
+    }
+
+    /// Small F16 vision patchifiers are widened once at load time.
+    pub(crate) fn f16_values(&self, view: &TensorView) -> Result<Vec<f32>> {
+        ensure!(view.dtype == GgufDtype::F16, "expected an F16 tensor");
+        Ok(self
+            .raw_bytes(view)?
             .chunks_exact(2)
             .map(|b| crate::weights::f16_to_f32(u16::from_le_bytes([b[0], b[1]])))
             .collect())
@@ -281,20 +306,28 @@ fn select_prefix_views(
     specs: &[TensorSpec],
 ) -> Result<(HashMap<String, usize>, Vec<Vec<TensorView>>)> {
     let full_inventory = validate_files(files, &weight_specs(full)?, Some(full), &[])?;
-    let mut selected = HashMap::with_capacity(specs.len());
+    let views = group_views(files, &full_inventory, specs)?;
+    let selected = specs
+        .iter()
+        .map(|spec| (spec.gguf_name.clone(), full_inventory[&spec.gguf_name]))
+        .collect();
+    Ok((selected, views))
+}
+
+fn group_views(
+    files: &[GgufFile],
+    inventory: &HashMap<String, usize>,
+    specs: &[TensorSpec],
+) -> Result<Vec<Vec<TensorView>>> {
+    let mut seen = HashSet::new();
     let mut views = vec![Vec::new(); files.len()];
-    for spec in specs {
-        let &file_index = full_inventory
+    for spec in specs.iter().filter(|spec| seen.insert(&spec.gguf_name)) {
+        let &file_index = inventory
             .get(&spec.gguf_name)
             .with_context(|| format!("GGUF is missing retained tensor {}", spec.gguf_name))?;
-        if selected
-            .insert(spec.gguf_name.clone(), file_index)
-            .is_none()
-        {
-            views[file_index].push(files[file_index].tensor_view(spec, file_index)?);
-        }
+        views[file_index].push(files[file_index].tensor_view(spec, file_index)?);
     }
-    Ok((selected, views))
+    Ok(views)
 }
 
 fn prepare_selected(
@@ -320,7 +353,7 @@ fn prepare_selected(
         .collect()
 }
 
-fn resolve_gguf_paths(path: &Path) -> Result<Vec<PathBuf>> {
+pub(crate) fn resolve_gguf_paths(path: &Path) -> Result<Vec<PathBuf>> {
     if path.is_dir() {
         let mut paths = fs::read_dir(path)
             .with_context(|| format!("failed to read GGUF directory {}", path.display()))?
@@ -415,6 +448,12 @@ pub(crate) fn read_metadata(path: &Path) -> Result<HashMap<String, serde_json::V
             || key == "lfm3.attention.causal"
             || key.starts_with("lfm3.decision.")
             || key == "tokenizer.chat_template.systemone"
+            || matches!(
+                key.as_str(),
+                "qwen4exp.ple.layer_multipliers"
+                    | "qwen4exp.ple.head_offsets"
+                    | "qwen4exp.ple.head_vocab_sizes"
+            )
         {
             out.insert(key, c.json_value(ty)?);
         } else {
@@ -464,11 +503,13 @@ pub fn read_gguf_model_config(path: impl AsRef<Path>) -> Result<ModelConfig> {
 /// Validate every tensor header in a shard set without registering or reading
 /// the tensor payloads.
 pub fn validate_gguf_tensors(path: impl AsRef<Path>, config: &ModelConfig) -> Result<()> {
-    let specs = weight_specs(config)?;
-    let files = resolve_gguf_paths(path.as_ref())?
-        .iter()
-        .map(GgufFile::open)
-        .collect::<Result<Vec<_>>>()?;
+    let path = path.as_ref();
+    let specs = if config.qwen4.is_some() {
+        crate::qwen4_checkpoint::gguf_inventory(path, config)?
+    } else {
+        weight_specs(config)?
+    };
+    let files = open_gguf_files(path)?;
     validate_files(&files, &specs, Some(config), &[])?;
     Ok(())
 }
@@ -489,6 +530,7 @@ fn parse_gguf_model_config(bytes: &[u8]) -> Result<ModelConfig> {
     let _tensor_count = cursor.usize_u64("tensor count")?;
     let metadata_count = cursor.usize_u64("metadata count")?;
     let mut lfm_arrays = HashMap::new();
+    let mut qwen4_arrays = HashMap::new();
     let mut mrope_sections = None;
     let mut architecture = None;
     let mut model_name = None;
@@ -526,6 +568,13 @@ fn parse_gguf_model_config(bytes: &[u8]) -> Result<ModelConfig> {
                 sections[i] = usize::try_from(array[i].as_u64().context("invalid RoPE section")?)?;
             }
             mrope_sections = Some(sections);
+        } else if matches!(
+            key.as_str(),
+            "qwen4exp.attention.compress_ratios"
+                | "qwen4exp.attention.recurrent_layers"
+                | "qwen4exp.ple.layers"
+        ) {
+            qwen4_arrays.insert(key, cursor.json_value(ty)?);
         } else if key == "lfm3.attention.causal" {
             lfm_arrays.insert(key, cursor.json_value(ty)?);
         } else if key == "lfm3.attention.head_count_kv"
@@ -549,9 +598,10 @@ fn parse_gguf_model_config(bytes: &[u8]) -> Result<ModelConfig> {
         "qwen3" => ModelArchitecture::Qwen3Dense,
         "qwen35" => ModelArchitecture::Qwen35Dense,
         "qwen35moe" => ModelArchitecture::Qwen35Moe,
+        "qwen4exp" => ModelArchitecture::Qwen4Moe,
         other => {
             bail!(
-                "unsupported GGUF architecture {other:?}; expected qwen3, qwen35, qwen35moe, or lfm3"
+                "unsupported GGUF architecture {other:?}; expected qwen3, qwen35, qwen35moe, qwen4exp, or lfm3"
             )
         }
     };
@@ -624,8 +674,77 @@ fn parse_gguf_model_config(bytes: &[u8]) -> Result<ModelConfig> {
     } else {
         None
     };
+    let num_layers = total_layers - num_nextn_layers;
+    let qwen4 = if architecture == ModelArchitecture::Qwen4Moe {
+        let array = |key| -> Result<&Vec<serde_json::Value>> {
+            qwen4_arrays
+                .get(key)
+                .and_then(|value| value.as_array())
+                .with_context(|| format!("GGUF is missing array {key}"))
+        };
+        let interval = u("full_attention_interval")?;
+        let ratios = array("qwen4exp.attention.compress_ratios")?;
+        let recurrent = array("qwen4exp.attention.recurrent_layers")?;
+        ensure!(
+            interval >= 2 && ratios.len() == total_layers && recurrent.len() == total_layers,
+            "invalid Qwen4 GGUF attention metadata"
+        );
+        let compress_ratio = ratios
+            .get(interval - 1)
+            .and_then(|value| value.as_u64())
+            .context("missing Qwen4 GGUF indexer compression ratio")?;
+        for layer in 0..num_layers {
+            let linear = (layer + 1) % interval != 0;
+            ensure!(
+                recurrent[layer].as_bool() == Some(linear)
+                    && ratios[layer].as_u64() == Some(if linear { 0 } else { compress_ratio }),
+                "unsupported Qwen4 GGUF attention layout at layer {layer}"
+            );
+        }
+        let ple_layer_ids = array("qwen4exp.ple.layers")?
+            .iter()
+            .map(|value| {
+                let layer = value.as_u64().context("invalid Qwen4 GGUF PLE layer")?;
+                usize::try_from(layer)?
+                    .checked_add(1)
+                    .context("Qwen4 GGUF PLE layer overflow")
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let ple_eos = u("ple.eos_token_id")? as u64;
+        let stop_token_ids = eos_token_id.into_iter().chain([ple_eos]).collect();
+        eos_token_id = Some(ple_eos);
+        let ngram_size = u("ple.ngram_size")?;
+        let heads_per_ngram = u("ple.heads_per_ngram")?;
+        let row_width = u("embedding_length_per_layer_input")?;
+        let ple_embed_dim = ngram_size
+            .checked_sub(1)
+            .and_then(|orders| orders.checked_mul(heads_per_ngram))
+            .and_then(|heads| heads.checked_mul(row_width))
+            .context("invalid Qwen4 GGUF PLE embedding size")?;
+        Some(crate::spec::Qwen4Config {
+            hc_count: u("hyper_connection.count")?,
+            hc_lowrank: u("hyper_connection.low_rank")?,
+            indexer_n_heads: u("attention.indexer.head_count")?,
+            indexer_kv_heads: 1,
+            indexer_head_dim: u("attention.indexer.key_length")?,
+            indexer_budget: u("attention.indexer.top_k")?,
+            indexer_compress_ratio: usize::try_from(compress_ratio)?,
+            ple_layer_ids,
+            ple_embed_dim,
+            ple_conv_kernel_size: u("ple.conv_kernel")?,
+            ngram_size,
+            heads_per_ngram,
+            split_ngram_parts: 1,
+            // The GGUF exporter omits these PLE settings from its metadata.
+            make_ngram_vocab_size_divisible_by: 512,
+            ngram_vocab_size_base: 10_000_000,
+            stop_token_ids,
+        })
+    } else {
+        None
+    };
     let config = ModelConfig {
-        qwen4: None,
+        qwen4,
         model_name,
         architecture,
         vocabulary_size: optional_u("vocab_size")?
@@ -642,7 +761,7 @@ fn parse_gguf_model_config(bytes: &[u8]) -> Result<ModelConfig> {
         } else {
             u("expert_feed_forward_length")?
         },
-        num_layers: total_layers - num_nextn_layers,
+        num_layers,
         num_nextn_layers,
         num_attention_heads: u("attention.head_count")?,
         num_key_value_heads: if let Some(l) = &lfm3 {
@@ -658,7 +777,9 @@ fn parse_gguf_model_config(bytes: &[u8]) -> Result<ModelConfig> {
         rope_dimension_count: optional_u("rope.dimension_count")?.unwrap_or(head_dim),
         mrope_sections: if matches!(
             architecture,
-            ModelArchitecture::Qwen35Dense | ModelArchitecture::Qwen35Moe
+            ModelArchitecture::Qwen35Dense
+                | ModelArchitecture::Qwen35Moe
+                | ModelArchitecture::Qwen4Moe
         ) {
             mrope_sections.unwrap_or([11, 11, 10])
         } else {
@@ -681,6 +802,13 @@ fn parse_gguf_model_config(bytes: &[u8]) -> Result<ModelConfig> {
         ),
         eos_token_id,
     };
+    ensure!(
+        config.qwen4.as_ref().is_none_or(|q| q
+            .stop_token_ids
+            .iter()
+            .all(|&id| id < config.vocabulary_size as u64)),
+        "invalid Qwen4 GGUF stop token ID"
+    );
     config.validate()?;
     Ok(config)
 }
@@ -712,6 +840,16 @@ fn is_model_scalar_key(key: &str) -> bool {
         ".ssm.group_count",
         ".ssm.time_step_rank",
         ".ssm.inner_size",
+        ".hyper_connection.count",
+        ".hyper_connection.low_rank",
+        ".attention.indexer.head_count",
+        ".attention.indexer.key_length",
+        ".attention.indexer.top_k",
+        ".ple.ngram_size",
+        ".ple.heads_per_ngram",
+        ".ple.conv_kernel",
+        ".ple.eos_token_id",
+        ".embedding_length_per_layer_input",
     ]
     .iter()
     .any(|suffix| key.ends_with(suffix))

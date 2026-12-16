@@ -160,13 +160,13 @@ fn download_checkpoint(
         .with_context(|| format!("selecting checkpoint from {repo_id}"))?
     {
         ModelFiles::Gguf(selected) => {
-            ensure!(
-                !images || num_layers.is_none(),
-                "--image with --num-layers requires a Qwen safetensors checkpoint"
-            );
             let gguf = download_gguf_files(&selected, fetch)?;
             if let Some(count) = num_layers {
                 let full = read_gguf_model_config(&gguf.primary)?;
+                ensure!(
+                    !images || full.qwen4.is_some(),
+                    "--image with --num-layers requires a Qwen4 GGUF or a Qwen safetensors checkpoint"
+                );
                 ensure!(
                     full.lfm3.is_none()
                         || crate::systemone::Metadata::read(&gguf.primary)?.is_none(),
