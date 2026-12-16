@@ -242,8 +242,9 @@ fn main() -> Result<()> {
         let config = checkpoint.config()?;
         ensure!(
             config.is_qwen35()
+                || config.qwen4.is_some()
                 || config.architecture == catena_models::spec::ModelArchitecture::Lfm3,
-            "image inputs require a Qwen3.5 or LFM3 model"
+            "image inputs require a Qwen3.5, Qwen4, or LFM3 model"
         );
         let path = download_mmproj(args.mmproj_model.as_deref().unwrap_or(&args.model))?;
         let vision_config = catena_models::vision::VisionConfig::from_gguf(&path)?;
@@ -310,7 +311,8 @@ fn main() -> Result<()> {
             .iter()
             .map(|path| vision.encode_image(path))
             .collect::<Result<Vec<_>>>()?;
-        let prepared = if matches!(&checkpoint, HubCheckpoint::Safetensors { config, .. } if config.lfm3.is_none())
+        let prepared = if model.config().qwen4.is_some()
+            || matches!(&checkpoint, HubCheckpoint::Safetensors { config, .. } if config.lfm3.is_none())
         {
             PreparedMultimodalPrompt::qwen_chat(&tokenizer, prompt, images)?
         } else {

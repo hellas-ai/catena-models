@@ -152,9 +152,11 @@ impl QwenTokenizer {
         let split_pattern = match metadata.pre.as_deref() {
             Some("lfm2") => LFM2_SPLIT_PATTERN,
             Some("qwen2") => QWEN2_SPLIT_PATTERN,
-            Some("qwen35") => QWEN35_SPLIT_PATTERN,
+            Some("qwen35" | "qwen4") => QWEN35_SPLIT_PATTERN,
             other => {
-                bail!("unsupported GGUF pre-tokenizer {other:?}; expected qwen2, qwen35, or lfm2")
+                bail!(
+                    "unsupported GGUF pre-tokenizer {other:?}; expected qwen2, qwen35, qwen4, or lfm2"
+                )
             }
         };
         ensure!(
@@ -191,16 +193,16 @@ impl QwenTokenizer {
                 Ok((left.to_owned(), right.to_owned()))
             })
             .collect::<Result<Vec<_>>>()?;
-        let is_lfm = metadata.pre.as_deref() == Some("lfm2");
+        let tiktoken = matches!(metadata.pre.as_deref(), Some("lfm2" | "qwen4"));
         let bpe = BPE::builder()
-            .ignore_merges(is_lfm)
+            .ignore_merges(tiktoken)
             .vocab_and_merges(vocab, merges)
             .build()
             .map_err(|error| anyhow::anyhow!(error.to_string()))
             .context("failed to build GGUF BPE model")?;
 
         let byte_level = ByteLevel::new(false, false, false);
-        let mut inner = byte_level_tokenizer(bpe, split_pattern, !is_lfm)?;
+        let mut inner = byte_level_tokenizer(bpe, split_pattern, !tiktoken)?;
 
         let template = special_token_template(&metadata)?;
         if let Some(template) = template {

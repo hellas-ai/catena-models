@@ -36,6 +36,7 @@ enum ModelWeights {
         checkpoint: Checkpoint,
         views: Vec<TensorView>,
     },
+    Qwen4Gguf(crate::qwen4_checkpoint::GgufWeights),
     Safetensors(QwenWeights),
     Lfm3Safetensors(Lfm3Weights),
 }
@@ -44,6 +45,7 @@ impl ModelWeights {
     fn len(&self) -> usize {
         match self {
             Self::Gguf { views, .. } => views.len(),
+            Self::Qwen4Gguf(weights) => weights.len(),
             Self::Safetensors(weights) => weights.len(),
             Self::Lfm3Safetensors(weights) => weights.len(),
         }
@@ -52,6 +54,7 @@ impl ModelWeights {
     fn gpu_ref(&self, index: usize) -> Result<MemRef<'_>> {
         match self {
             Self::Gguf { checkpoint, views } => checkpoint.gpu_ref(&views[index]),
+            Self::Qwen4Gguf(weights) => weights.gpu_ref(index),
             Self::Safetensors(weights) => weights.gpu_ref(index),
             Self::Lfm3Safetensors(weights) => weights.gpu_ref(index),
         }
@@ -144,6 +147,15 @@ impl Model {
         match checkpoint {
             HubCheckpoint::Gguf(gguf) => {
                 Self::load_gguf_with_multimodal_options(&gguf.primary, options)
+            }
+            HubCheckpoint::GgufPrefix { gguf, config, full } if config.qwen4.is_some() => {
+                Self::load_gguf_impl(
+                    &gguf.primary,
+                    options,
+                    configured_gpu_dialect()?,
+                    true,
+                    Some((config, full)),
+                )
             }
             HubCheckpoint::Safetensors { path, config }
                 if config.architecture == ModelArchitecture::Lfm3 =>
@@ -275,9 +287,26 @@ impl Model {
             Some((config, full)) => (config.clone(), Some(full)),
             None => (read_gguf_model_config(path)?, None),
         };
-        Self::load_impl(config, options, dialect, multimodal, |_, config, specs| {
-            ModelWeights::load_gguf(path, config, full, specs, dialect)
-        })
+        Self::load_impl(
+            config,
+            options,
+            dialect,
+            multimodal,
+            |runtime, config, specs| {
+                if config.qwen4.is_some() {
+                    let (weights, bytes) = crate::qwen4_checkpoint::GgufWeights::open(
+                        path,
+                        config,
+                        full.unwrap_or(config),
+                        specs,
+                        runtime,
+                    )?;
+                    Ok((ModelWeights::Qwen4Gguf(weights), bytes))
+                } else {
+                    ModelWeights::load_gguf(path, config, full, specs, dialect)
+                }
+            },
+        )
     }
 
     fn load_impl(
@@ -319,6 +348,7 @@ impl Model {
                 .context("failed to compile the text-model Catena GPU program")?;
         let (weights, weight_byte_len) = load_weights(&runtime, &config, &specs)?;
         let ngram_elements = match &weights {
+            ModelWeights::Qwen4Gguf(weights) => weights.ngram_elements(),
             ModelWeights::Safetensors(weights) => weights.ngram_elements(),
             _ => 0,
         };
@@ -470,13 +500,14 @@ impl Model {
             self.config.vocabulary_size
         );
 
-        let ngram_buffer = match &self.weights {
-            ModelWeights::Safetensors(weights) if weights.ngram_elements() > 0 => {
-                let rows = weights.ngram_rows(tokens, ngram_history)?;
-                Some(self.runtime.mem_u16(&rows)?)
-            }
-            _ => None,
+        let ngram_rows = match &self.weights {
+            ModelWeights::Qwen4Gguf(weights) => weights.ngram_rows(tokens, ngram_history)?,
+            ModelWeights::Safetensors(weights) => weights.ngram_rows(tokens, ngram_history)?,
+            _ => Vec::new(),
         };
+        let ngram_buffer = (!ngram_rows.is_empty())
+            .then(|| self.runtime.mem_u16(&ngram_rows))
+            .transpose()?;
         let token_buffer = self.runtime.mem_u64(tokens)?;
         let positions = image_batch
             .as_ref()
