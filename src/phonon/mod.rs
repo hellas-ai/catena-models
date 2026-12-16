@@ -1,7 +1,8 @@
 //! Gradium Phonon speech generation and Mimi decoding through Catena.
+pub mod preparation;
 use crate::{
     catena, hfhub, model,
-    weights::{Weights, bf16},
+    weights::{Weights, preparation::Binding as Operand},
 };
 use anyhow::{Context, Result, bail, ensure};
 use catena_lang::runtime::{Artifact, MemOwn, Runtime, Value};
@@ -17,18 +18,42 @@ pub use crate::tts::Audio;
 
 pub const DEFAULT_MODEL: &str = "gradium/phonon-31m-en";
 pub const DEFAULT_VOICE: &str = "Easton";
-const CODEC: &str = "gradium/phonon-mimi";
-const VOICE_REPO: &str = "gradium/phonon-voices";
-const VOICE_CATALOG: &str = "voices.jsonl";
-const TOKENIZER: &str = "tokenizer.5.0.0.json";
+pub const CODEC: &str = "gradium/phonon-mimi";
+pub const CODEC_REVISION: &str = "33519be1a8e61c6fa00c6e154e2d38e76a367919";
+pub const VOICE_REPO: &str = "gradium/phonon-voices";
+pub const VOICE_REPO_REVISION: &str = "0ee17205f254b5abc43b266c8a0f215565c352f7";
+pub const VOICE_CATALOG: &str = "voices.jsonl";
+pub const TOKENIZER: &str = "tokenizer.5.0.0.json";
+/// Checkpoint files read from the model and codec repositories.
+pub const MODEL_FILES: [&str; 5] = [
+    "config.json",
+    "generation_config.json",
+    "processor_config.json",
+    TOKENIZER,
+    "model.safetensors",
+];
+pub const CODEC_FILES: [&str; 2] = ["config.json", "model.safetensors"];
+/// Model tensors passed to `phonon.synthesize` as BF16, besides its bindings.
+const LATENT_STD: &str = "flow_lm.emb_std";
+const LATENT_MEAN: &str = "flow_lm.emb_mean";
 const HIDDEN: usize = 512;
+/// Elements of the `LATENT_STD` and `LATENT_MEAN` tensors.
 const LATENT: usize = 32;
 const CONTEXT: usize = 8192;
-const SAMPLE_RATE: u32 = 24_000;
+pub const SAMPLE_RATE: u32 = 24_000;
+/// Values per frame of a voice's `speaker_wavs`.
+const VOICE_CHANNELS: usize = HIDDEN;
+/// F32 samples per generated frame.
+const FRAME_SAMPLES: usize = 1920;
+/// Elements of the zeroed F32 scratch `phonon.synthesize` takes.
+pub const SCRATCH: usize = 2048;
+/// Longer text is split into utterances of at most this many tokens.
 const UTTERANCE_TOKENS: usize = 50;
-const PAUSE_SAMPLES: usize = SAMPLE_RATE as usize * 120 / 1000;
+/// Silence between consecutive utterances.
+pub const PAUSE_SAMPLES: usize = SAMPLE_RATE as usize * 120 / 1000;
 
-struct Backbone {
+/// Validated model and codec configuration.
+pub struct Config {
     layers: u64,
     source: &'static str,
 }
@@ -61,6 +86,7 @@ impl std::fmt::Display for UnknownVoice {
 
 impl std::error::Error for UnknownVoice {}
 
+/// The checkpoint filename of a voice in the `VOICE_CATALOG` text.
 fn voice_filename(catalog: &str, name: &str) -> Result<String> {
     let mut filename = None;
     for (index, line) in catalog.lines().enumerate() {
@@ -84,44 +110,34 @@ fn voice_filename(catalog: &str, name: &str) -> Result<String> {
 fn resolve_voice(name: &str) -> Result<PathBuf> {
     let name = name.trim();
     ensure!(!name.is_empty(), "Phonon voice name must not be blank");
-    let root = hfhub::resolve_model_files(VOICE_REPO, &[VOICE_CATALOG])?;
+    let root = hfhub::resolve_revision(VOICE_REPO, VOICE_REPO_REVISION, &[VOICE_CATALOG])?;
     let catalog = root.join(VOICE_CATALOG);
     let data = std::fs::read_to_string(&catalog)
         .with_context(|| format!("reading {}", catalog.display()))?;
     let filename = voice_filename(&data, name)?;
-    let snapshot = hfhub::resolve_model_files(VOICE_REPO, &[&filename])
+    let snapshot = hfhub::resolve_revision(VOICE_REPO, VOICE_REPO_REVISION, &[&filename])
         .with_context(|| format!("resolving Phonon voice {name:?}"))?;
-    ensure!(
-        snapshot == root,
-        "Phonon voice catalog changed snapshots during resolution. Retry loading the voice"
-    );
     Ok(snapshot.join(filename))
 }
 
 impl Assets {
     fn resolve(model: &str, voice: &str) -> Result<Self> {
         let voice = resolve_voice(voice)?;
-        let model = hfhub::resolve_model_files(
-            model,
-            &[
-                "config.json",
-                "generation_config.json",
-                "processor_config.json",
-                TOKENIZER,
-                "model.safetensors",
-            ],
-        )?;
-        let codec = hfhub::resolve_model_files(CODEC, &["config.json", "model.safetensors"])?;
+        let model = hfhub::resolve_model_files(model, &MODEL_FILES)?;
+        let codec = hfhub::resolve_revision(CODEC, CODEC_REVISION, &CODEC_FILES)?;
         Ok(Self {
             model,
             codec,
             voice,
         })
     }
+}
 
-    fn validate(&self) -> Result<Backbone> {
+impl Config {
+    /// Read and validate the model and codec snapshot directories.
+    pub fn read(model: &Path, codec: &Path) -> Result<Self> {
         use serde_json::{Value, json};
-        let path = self.model.join("config.json");
+        let path = model.join("config.json");
         let config: Value = hfhub::read_json(&path)?;
         let (layers, source) = match config["num_hidden_layers"].as_u64() {
             Some(6) => (6, include_str!("../catena/phonon-6.hex")),
@@ -153,14 +169,14 @@ impl Assets {
             "",
         ).with_context(|| path.display().to_string())?;
         check_config(
-            self.model.join("generation_config.json"),
+            model.join("generation_config.json"),
             json!({
                 "do_sample": true, "eos_threshold": 4.0, "min_frames_before_eos": 0,
                 "num_flow_steps": 1, "temperature": 0.3,
             }),
         )?;
         check_config(
-            self.model.join("processor_config.json"),
+            model.join("processor_config.json"),
             json!({
                 "audio_tokenizer": {"audio_tokenizer_name_or_path": CODEC},
                 "frames_after_eos": 1, "frames_after_eos_short_text": 3, "short_text_max_words": 4,
@@ -168,7 +184,7 @@ impl Assets {
             }),
         )?;
         check_config(
-            self.codec.join("config.json"),
+            codec.join("config.json"),
             json!({
                 "model_type": "pocket_tts_audio_tokenizer", "audio_channels": 1, "latent_dim": LATENT,
                 "sampling_rate": SAMPLE_RATE, "latent_stride": 16, "upsample_groups": HIDDEN,
@@ -181,8 +197,22 @@ impl Assets {
                 "compress": 2, "use_conv_shortcut": false, "kernel_size": 7, "last_kernel_size": 3,
             }),
         )?;
-        Ok(Backbone { layers, source })
+        Ok(Self { layers, source })
     }
+}
+
+/// The text budget `phonon.setup` returns for a voice of `frames` frames,
+/// which must be positive.
+fn text_limit(frames: usize) -> Result<usize> {
+    ensure!((1..CONTEXT).contains(&frames), "invalid voice frame count");
+    let limit = (((CONTEXT - 1 - frames) * 6).max(150) - 150) / 31;
+    ensure!(limit > 0, "Phonon voice leaves no room for text");
+    Ok(limit)
+}
+
+/// The most F32 samples `phonon.synthesize` returns for `tokens` text tokens.
+pub fn waveform_samples(tokens: usize) -> usize {
+    ((tokens + 6) * 25).div_ceil(6) * FRAME_SAMPLES
 }
 
 fn check_config(path: PathBuf, expected: serde_json::Value) -> Result<()> {
@@ -213,7 +243,7 @@ fn check_config_fields(
     Ok(())
 }
 
-fn bundle(backbone_source: &str) -> String {
+fn bundle(config: &Config) -> String {
     let mut source = include_str!("../catena/memory.hex").to_owned();
     for fragment in [
         include_str!("../catena/numeric.hex"),
@@ -223,7 +253,7 @@ fn bundle(backbone_source: &str) -> String {
         &crate::weights::cast_to_bf16_source(),
         include_str!("../catena/whisper.hex"),
         include_str!("../catena/phonon.hex"),
-        backbone_source,
+        config.source,
     ] {
         crate::qwen::fused::append_hex(&mut source, fragment);
     }
@@ -243,124 +273,38 @@ struct Binding {
     names: Vec<String>,
     shape: Vec<usize>,
     packing: Option<Packing>,
+    /// Read from the codec checkpoint and stored as F32. Model tensors are BF16.
     #[serde(default)]
     codec: bool,
 }
 
-impl Binding {
-    fn upload_f32(&self, runtime: &Runtime, weights: &Weights) -> Result<MemOwn> {
-        let mut values = Vec::new();
-        for name in &self.names {
-            values.extend(weights.host_f32(name)?);
-        }
-        if let Some(packing) = &self.packing {
-            // Device convolution reads weights with the output channel as the fastest axis.
-            let packed = match packing {
-                Packing::Conv | Packing::Qkv => {
-                    let co = self.shape[0] * self.names.len();
-                    let ci = self.shape[1];
-                    let taps = self.shape.get(2).copied().unwrap_or(1);
-                    let mut packed = vec![0.0; values.len()];
-                    for tap in 0..taps {
-                        for i in 0..ci {
-                            for o in 0..co {
-                                packed[(tap * ci + i) * co + o] = values[(o * ci + i) * taps + tap];
-                            }
-                        }
-                    }
-                    packed
-                }
-                Packing::Transposed => {
-                    let (ci, co, taps) = (self.shape[0], self.shape[1], self.shape[2]);
-                    let mut packed = vec![0.0; values.len()];
-                    for tap in 0..taps {
-                        for i in 0..ci {
-                            for o in 0..co {
-                                packed[(tap * ci + i) * co + o] = values[(i * co + o) * taps + tap];
-                            }
-                        }
-                    }
-                    packed
-                }
-            };
-            return Ok(runtime.mem_f32(&packed)?);
-        }
-        Ok(runtime.mem_f32(&values)?)
-    }
+/// The weight arguments that follow the inputs of `setup` or `synthesize`, in order.
+fn bindings(config: &Config, entry: &str) -> Result<Vec<Binding>> {
+    let key = match entry {
+        "setup" => "setup".to_owned(),
+        "synthesize" => format!("synthesize-{}", config.layers),
+        _ => bail!("unknown Phonon entry {entry}"),
+    };
+    serde_json::from_str::<Bindings>(include_str!("weights.json"))?
+        .remove(&key)
+        .with_context(|| format!("missing generated Phonon bindings for {key}"))
 }
 
 type Bindings = BTreeMap<String, Vec<Binding>>;
 
-struct Checkpoints {
-    model: Weights,
-    codec: Weights,
-    voice: Vec<f32>,
-    voice_frames: usize,
-    bindings: Bindings,
+/// Validate the catalog voice tensor and return the number of conditioning frames.
+pub fn voice_frames(shape: &[usize]) -> Result<usize> {
+    let [1, VOICE_CHANNELS, frames] = *shape else {
+        bail!("expected speaker_wavs with shape [1, {VOICE_CHANNELS}, frames]");
+    };
+    text_limit(frames)?;
+    Ok(frames)
 }
 
-impl Checkpoints {
-    fn load(assets: &Assets, layers: u64) -> Result<Self> {
-        let model = Weights::open(&assets.model.join("model.safetensors"))?;
-        let codec = Weights::open(&assets.codec.join("model.safetensors"))?;
-        let voice = Weights::open(&assets.voice)?;
-        let voice_tensor = voice
-            .tensors
-            .get("speaker_wavs")
-            .context("voice is missing speaker_wavs")?;
-        let [1, HIDDEN, voice_frames] = voice_tensor.shape.as_slice() else {
-            bail!("expected speaker_wavs with shape [1, {HIDDEN}, frames]");
-        };
-        let voice_frames = *voice_frames;
-        ensure!(
-            (1..CONTEXT).contains(&voice_frames),
-            "invalid voice frame count"
-        );
-        let voice = voice.host_f32("speaker_wavs")?;
-        ensure!(
-            voice.iter().all(|x| x.is_finite()),
-            "voice contains non-finite values"
-        );
-        let mut generated: Bindings = serde_json::from_str(include_str!("weights.json"))?;
-        let mut bindings = Bindings::new();
-        for (name, key) in [
-            ("setup", "setup".to_owned()),
-            ("synthesize", format!("synthesize-{layers}")),
-        ] {
-            bindings.insert(
-                name.to_owned(),
-                generated
-                    .remove(&key)
-                    .with_context(|| format!("missing generated Phonon bindings for {key}"))?,
-            );
-        }
-        for entry in bindings.values() {
-            for binding in entry {
-                let weights = if binding.codec { &codec } else { &model };
-                for name in &binding.names {
-                    weights.validate(name, &binding.shape)?;
-                }
-            }
-        }
-        for (name, shape) in [
-            ("flow_lm.emb_mean", &[LATENT][..]),
-            ("flow_lm.emb_std", &[LATENT][..]),
-        ] {
-            model.validate(name, shape)?;
-        }
-        Ok(Self {
-            model,
-            codec,
-            voice,
-            voice_frames,
-            bindings,
-        })
-    }
-}
-
-struct Prompt {
-    ids: Vec<u64>,
-    words: usize,
+/// Token IDs and spoken word count for one utterance.
+pub struct Prompt {
+    pub ids: Vec<u64>,
+    pub words: usize,
 }
 
 impl Prompt {
@@ -389,7 +333,8 @@ impl Prompt {
         })
     }
 
-    fn split(tokenizer: &Tokenizer, text: &str) -> Result<Vec<Self>> {
+    /// Split text into utterances of at most `UTTERANCE_TOKENS` tokens.
+    pub fn split(tokenizer: &Tokenizer, text: &str) -> Result<Vec<Self>> {
         let text = text.trim();
         let encoded = Self::tokenize(tokenizer, text)?;
         if encoded.len() <= UTTERANCE_TOKENS {
@@ -443,7 +388,7 @@ fn boundary_rank(text: &str, end: usize) -> u8 {
     }
 }
 
-fn read_tokenizer(dir: &Path) -> Result<Tokenizer> {
+pub fn read_tokenizer(dir: &Path) -> Result<Tokenizer> {
     Tokenizer::from_file(dir.join(TOKENIZER))
         .map_err(anyhow::Error::msg)
         .context("loading Phonon tokenizer")
@@ -461,58 +406,103 @@ fn outputs<const N: usize>(values: Vec<Value<'static>>) -> Result<[MemOwn; N]> {
         .map_err(|_| anyhow::anyhow!("invalid Phonon entrypoint result count"))
 }
 
+type Key = (bool, String);
+
 struct Graphs {
     runtime: Runtime,
     artifact: Artifact,
-    weights: BTreeMap<Vec<String>, MemOwn>,
-    bindings: Bindings,
+    direct: BTreeMap<Key, MemOwn>,
+    prepared: Vec<MemOwn>,
+    setup: Vec<Operand<Key>>,
+    synth: Vec<Operand<Key>>,
+    latents: [Operand<Key>; 2],
 }
 
 impl Graphs {
-    fn load(checkpoints: &mut Checkpoints, backbone_source: &str) -> Result<Self> {
-        let source = bundle(backbone_source);
+    fn load(
+        model: &Weights,
+        codec: &Weights,
+        voice_dtype: safetensors::Dtype,
+        config: &Config,
+    ) -> Result<Self> {
+        let shard = |is_codec: bool| if is_codec { codec } else { model };
+        let program = preparation::build(config, voice_dtype, |is_codec, name, shape| {
+            let weights = shard(is_codec);
+            weights.validate(name, shape)?;
+            let info = &weights.tensors[name];
+            Ok(((is_codec, name.to_owned()), info.dtype, info.offset))
+        })?;
         let (runtime, artifact) = catena::load_runtime(
-            catena::runtime_sources(&source),
+            catena::runtime_sources(&program.source),
             model::configured_gpu_dialect()?,
-        )
-        .context("compiling and loading Phonon Hex")?;
-        let mut weights = BTreeMap::new();
-        for bindings in checkpoints.bindings.values() {
-            for binding in bindings {
-                if weights.contains_key(&binding.names) {
-                    continue;
-                }
-                let mem = if binding.codec {
-                    binding.upload_f32(&runtime, &checkpoints.codec)?
-                } else {
-                    runtime.mem_u16(&bf16(&checkpoints.model.host_f32(&binding.names[0])?))?
-                };
-                weights.insert(binding.names.clone(), mem);
+        )?;
+        let upload = |key: &Key| shard(key.0).upload_raw(&runtime, &key.1);
+        let raw = program.raw.iter().map(upload).collect::<Result<Vec<_>>>()?;
+        let prepared = artifact
+            .exec_values(
+                preparation::WEIGHT_ENTRY,
+                raw.iter().map(|m| m.as_ref().into()).collect(),
+            )?
+            .into_iter()
+            .map(|v| match v {
+                Value::MemOwn(m) => Ok(m),
+                _ => bail!("expected prepared weight"),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        ensure!(
+            prepared.len() == program.outputs,
+            "wrong number of prepared weights"
+        );
+        drop(raw);
+        let mut direct = BTreeMap::new();
+        for operand in program
+            .setup
+            .iter()
+            .chain(&program.synth)
+            .chain(&program.latents)
+        {
+            if let Operand::Asset(key) = operand
+                && !direct.contains_key(key)
+            {
+                direct.insert(key.clone(), upload(key)?);
             }
         }
         Ok(Self {
             runtime,
             artifact,
-            weights,
-            bindings: std::mem::take(&mut checkpoints.bindings),
+            direct,
+            prepared,
+            setup: program.setup,
+            synth: program.synth,
+            latents: program.latents,
         })
     }
 
+    fn weight(&self, operand: &Operand<Key>) -> &MemOwn {
+        match operand {
+            Operand::Asset(key) => &self.direct[key],
+            Operand::Prepared(index) => &self.prepared[*index],
+        }
+    }
     fn execute<'a>(
         &'a self,
         entry: &str,
         mut inputs: Vec<Value<'a>>,
     ) -> Result<Vec<Value<'static>>> {
+        let weights = match entry {
+            "setup" => &self.setup,
+            "synthesize" => &self.synth,
+            _ => bail!("unknown Phonon entry"),
+        };
         inputs.extend(
-            self.bindings[entry]
+            weights
                 .iter()
-                .map(|binding| self.weights[&binding.names].as_ref().into()),
+                .map(|operand| self.weight(operand).as_ref().into()),
         );
         Ok(self
             .artifact
             .exec_values(&format!("phonon.{entry}"), inputs)?)
     }
-
     fn run<'a, const N: usize>(
         &'a self,
         entry: &str,
@@ -533,8 +523,6 @@ pub struct Phonon {
     bos: MemOwn,
     time: MemOwn,
     zero: MemOwn,
-    latent_std: MemOwn,
-    latent_mean: MemOwn,
 }
 
 impl Phonon {
@@ -550,39 +538,43 @@ impl Phonon {
     /// Load a compatible Phonon checkpoint and a voice by its catalog name.
     pub fn load_model_with_voice(model: &str, voice: &str) -> Result<Self> {
         let assets = Assets::resolve(model, voice)?;
-        let backbone = assets.validate()?;
+        let config = Config::read(&assets.model, &assets.codec)?;
         let tokenizer = read_tokenizer(&assets.model)?;
-        let mut checkpoints = Checkpoints::load(&assets, backbone.layers)?;
-        let graphs = Graphs::load(&mut checkpoints, backbone.source)?;
+        let model = Weights::open(&assets.model.join("model.safetensors"))?;
+        let codec = Weights::open(&assets.codec.join("model.safetensors"))?;
+        let voice_weights = Weights::open(&assets.voice)?;
+        let voice = voice_weights
+            .tensors
+            .get("speaker_wavs")
+            .context("missing speaker_wavs")?;
+        let frames = voice_frames(&voice.shape)?;
+        let graphs = Graphs::load(&model, &codec, voice.dtype, &config)?;
         let runtime = &graphs.runtime;
-        let model = &checkpoints.model;
-        let voice = runtime.mem_u16(&bf16(&checkpoints.voice))?;
+        let raw_voice = voice_weights.upload_raw(runtime, "speaker_wavs")?;
+        let [conditioning] = outputs(
+            graphs
+                .artifact
+                .exec_values(preparation::VOICE_ENTRY, vec![raw_voice.as_ref().into()])?,
+        )?;
         let mut setup = graphs.execute(
             "setup",
-            vec![
-                voice.as_ref().into(),
-                (checkpoints.voice_frames as u64).into(),
-            ],
+            vec![conditioning.as_ref().into(), (frames as u64).into()],
         )?;
         let Some(Value::U64(text_limit)) = setup.pop() else {
             bail!("invalid Phonon setup result");
         };
         ensure!(text_limit > 0, "Phonon voice leaves no room for text");
         let [voice, cond, bos, time] = outputs(setup)?;
-        let zero = runtime.mem_f32(&[0.0; 2048])?;
-        let latent_std = runtime.mem_u16(&bf16(&model.host_f32("flow_lm.emb_std")?))?;
-        let latent_mean = runtime.mem_u16(&bf16(&model.host_f32("flow_lm.emb_mean")?))?;
+        let zero = runtime.mem_f32(&[0.0; SCRATCH])?;
         Ok(Self {
             graphs,
             tokenizer,
-            voice_frames: checkpoints.voice_frames,
+            voice_frames: frames,
             voice,
             cond,
             bos,
             time,
             zero,
-            latent_std,
-            latent_mean,
         })
     }
 
@@ -628,8 +620,8 @@ impl Phonon {
                 self.cond.as_ref().into(),
                 self.time.as_ref().into(),
                 self.zero.as_ref().into(),
-                self.latent_std.as_ref().into(),
-                self.latent_mean.as_ref().into(),
+                self.graphs.weight(&self.graphs.latents[0]).as_ref().into(),
+                self.graphs.weight(&self.graphs.latents[1]).as_ref().into(),
                 (self.voice_frames as u64).into(),
                 (prompt.ids.len() as u64).into(),
                 (prompt.words as u64).into(),
@@ -637,42 +629,133 @@ impl Phonon {
                 index.into(),
             ],
         )?;
-        let result = descriptor.try_to_u64_vec()?;
-        let [sample_count, error] = result.as_slice() else {
-            bail!("invalid Phonon result descriptor");
-        };
-        match error {
-            0 => {}
-            1 => bail!("text and audio frame budget exceed Phonon's context window"),
-            2 => bail!("Phonon produced an invalid end-of-speech score"),
-            _ => bail!("invalid Phonon generation status"),
-        }
-        let valid = usize::try_from(*sample_count).context("invalid Phonon sample count")?;
-        let mut samples = waveform.try_to_f32_vec()?;
+        let samples = waveform.try_to_f32_vec()?;
         ensure!(
-            valid > 0 && valid <= samples.len(),
-            "invalid Phonon sample count"
+            samples.len() <= waveform_samples(prompt.ids.len()),
+            "Phonon returned more audio than its frame budget"
         );
-        samples.truncate(valid);
-        ensure!(
-            samples.iter().all(|x| x.is_finite()),
-            "Mimi produced non-finite audio"
-        );
-        Ok(samples)
+        decode_utterance(&descriptor.try_to_u64_vec()?, samples)
     }
+}
+
+/// The samples of one `phonon.synthesize` result. The descriptor is
+/// `[sample_count, status]`, and only status 0 carries audio.
+pub fn decode_utterance(descriptor: &[u64], mut samples: Vec<f32>) -> Result<Vec<f32>> {
+    let [sample_count, error] = descriptor else {
+        bail!("invalid Phonon result descriptor");
+    };
+    match error {
+        0 => {}
+        1 => bail!("text and audio frame budget exceed Phonon's context window"),
+        2 => bail!("Phonon produced an invalid end-of-speech score"),
+        _ => bail!("invalid Phonon generation status"),
+    }
+    let valid = usize::try_from(*sample_count).context("invalid Phonon sample count")?;
+    ensure!(
+        valid > 0 && valid <= samples.len(),
+        "invalid Phonon sample count"
+    );
+    samples.truncate(valid);
+    ensure!(
+        samples.iter().all(|x| x.is_finite()),
+        "Mimi produced non-finite audio"
+    );
+    Ok(samples)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const CONFIGS: [Config; 2] = [
+        Config {
+            layers: 6,
+            source: include_str!("../catena/phonon-6.hex"),
+        },
+        Config {
+            layers: 9,
+            source: include_str!("../catena/phonon-9.hex"),
+        },
+    ];
+
+    #[test]
+    fn voice_and_waveform_budgets() -> Result<()> {
+        assert_eq!(text_limit(125)?, 1556);
+        assert_eq!(text_limit(8135)?, 6);
+        for frames in [0, 8161, CONTEXT] {
+            assert!(text_limit(frames).is_err());
+        }
+        assert_eq!(waveform_samples(50), 234 * FRAME_SAMPLES);
+        Ok(())
+    }
+
+    #[test]
+    fn bindings_match_entry_signatures() -> Result<()> {
+        for (config, synthesize) in CONFIGS.iter().zip([154, 178]) {
+            let source = bundle(config);
+            for (entry, inputs, count) in [("setup", 1, 17), ("synthesize", 8, synthesize)] {
+                let bindings = bindings(config, entry)?;
+                assert_eq!(bindings.len(), count);
+                // Model arguments are single unpacked tensors.
+                assert!(
+                    bindings
+                        .iter()
+                        .all(|b| b.codec || (b.names.len() == 1 && b.packing.is_none()))
+                );
+                let signature = source
+                    .lines()
+                    .find(|line| line.starts_with(&format!("(def program phonon.{entry} ")))
+                    .and_then(|line| line.split(" -> ").next())
+                    .context("missing entry")?;
+                assert_eq!(
+                    signature.matches("((cap.ref mem) val)").count(),
+                    inputs + count
+                );
+            }
+            assert!(bindings(config, "decode").is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn catalog_and_result_validation() -> Result<()> {
+        let catalog = "{\"name\":\"A\",\"filename\":\"a.safetensors\"}\n\n\
+            {\"name\":\"B\",\"filename\":\"b.bin\"}\n\
+            {\"name\":\"C\",\"filename\":\"c.safetensors\"}\n\
+            {\"name\":\"C\",\"filename\":\"d.safetensors\"}";
+        assert_eq!(voice_filename(catalog, "A")?, "a.safetensors");
+        assert!(voice_filename(catalog, "B").is_err());
+        assert!(voice_filename(catalog, "C").is_err());
+        assert!(
+            voice_filename(catalog, "D")
+                .unwrap_err()
+                .is::<UnknownVoice>()
+        );
+
+        assert_eq!(decode_utterance(&[2, 0], vec![0.5, -0.5, 9.])?, [0.5, -0.5]);
+        for descriptor in [&[2, 1][..], &[2, 2], &[2, 3], &[0, 0], &[4, 0], &[2]] {
+            assert!(decode_utterance(descriptor, vec![0.; 3]).is_err());
+        }
+        assert!(decode_utterance(&[1, 0], vec![f32::NAN]).is_err());
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires the three cached Gradium repositories"]
     fn cached_assets_and_prompt() -> Result<()> {
         let assets = Assets::resolve(DEFAULT_MODEL, DEFAULT_VOICE)?;
-        let backbone = assets.validate()?;
-        let checkpoint = Checkpoints::load(&assets, backbone.layers)?;
-        assert_eq!(checkpoint.voice_frames, 125);
+        let config = Config::read(&assets.model, &assets.codec)?;
+        let model = Weights::open(&assets.model.join("model.safetensors"))?;
+        let codec = Weights::open(&assets.codec.join("model.safetensors"))?;
+        let voice = Weights::open(&assets.voice)?;
+        let info = &voice.tensors["speaker_wavs"];
+        assert_eq!(voice_frames(&info.shape)?, 125);
+        preparation::build(&config, info.dtype, |is_codec, name, shape| {
+            let checkpoint = if is_codec { &codec } else { &model };
+            checkpoint.validate(name, shape)?;
+            let t = &checkpoint.tensors[name];
+            Ok(((), t.dtype, t.offset))
+        })?;
         let tokenizer = read_tokenizer(&assets.model)?;
         let prompts = Prompt::split(&tokenizer, " Hello from Phonon. ")?;
         let [prompt] = prompts.as_slice() else {
@@ -711,13 +794,16 @@ mod tests {
     #[ignore = "compiles both Phonon backbones for HIP and CUDA"]
     fn synthesis_compiles_without_host_reads() -> Result<()> {
         use catena_lang::runtime::GpuDialect;
-        for backbone in [
-            include_str!("../catena/phonon-6.hex"),
-            include_str!("../catena/phonon-9.hex"),
-        ] {
-            let source = bundle(backbone);
+        for config in CONFIGS {
+            let program = preparation::build(&config, safetensors::Dtype::F32, |codec, _, _| {
+                // Exercise the halfword copy for unaligned backbone tensors and
+                // the codec's BF16 widening and convolution permutations.
+                let offset = if codec { 0 } else { 2 };
+                Ok(((), safetensors::Dtype::BF16, offset))
+            })?;
             for dialect in [GpuDialect::Hip, GpuDialect::Cuda] {
-                let module = catena::compile_sources(catena::runtime_sources(&source), dialect)?;
+                let module =
+                    catena::compile_sources(catena::runtime_sources(&program.source), dialect)?;
                 assert!(!module.source.contains("= catena_host_read("));
             }
         }
