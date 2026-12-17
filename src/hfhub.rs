@@ -677,8 +677,16 @@ fn relative_path(name: &str) -> Result<&std::path::Path> {
 /// Resolve model-owned filenames using an HF name. Cache paths and revisions
 /// are owned by hf-hub; safetensors indices bring their referenced shards.
 pub fn resolve_model_files(model: &str, filenames: &[&str]) -> Result<PathBuf> {
+    resolve_model_files_selected(model, filenames, &|_| true)
+}
+
+pub(crate) fn resolve_model_files_selected(
+    model: &str,
+    filenames: &[&str],
+    selected: &dyn Fn(&str) -> bool,
+) -> Result<PathBuf> {
     let client = HFClientSync::new().context("initializing Hugging Face Hub client")?;
-    resolve_hub_files(&client, model, filenames)
+    resolve_hub_files_selected(&client, model, filenames, selected)
 }
 #[cfg(test)]
 fn resolve_local_files(
@@ -693,7 +701,12 @@ fn resolve_local_files(
         Ok(path)
     })
 }
-fn resolve_hub_files(client: &HFClientSync, model: &str, filenames: &[&str]) -> Result<PathBuf> {
+fn resolve_hub_files_selected(
+    client: &HFClientSync,
+    model: &str,
+    filenames: &[&str],
+    selected: &dyn Fn(&str) -> bool,
+) -> Result<PathBuf> {
     validate_model_name(model)?;
     let (owner, name) = split_id(model);
     ensure!(
@@ -701,13 +714,18 @@ fn resolve_hub_files(client: &HFClientSync, model: &str, filenames: &[&str]) -> 
         "model must be owner/name"
     );
     let repo = client.model(owner, name);
-    resolve_files(filenames, |filename| {
-        repo.download_file()
-            .filename(filename)
-            .send()
-            .with_context(|| format!("resolving {model}/{filename}"))
-    })
+    resolve_files_selected(
+        filenames,
+        |filename| {
+            repo.download_file()
+                .filename(filename)
+                .send()
+                .with_context(|| format!("resolving {model}/{filename}"))
+        },
+        selected,
+    )
 }
+#[cfg(test)]
 fn resolve_files(
     filenames: &[&str],
     fetch: impl FnMut(&str) -> Result<PathBuf>,

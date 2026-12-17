@@ -1,0 +1,7 @@
+{
+  "entries": [
+    {"program":"qwen3.encoder-embed","group":"embedding","inputs":["&tokens"],"outputs":["scratch","hidden"],"clear":["tokens"]},
+    {"program":"qwen3.encoder-layer","group":"layer","inputs":["scratch","hidden","&rows","&instance"],"outputs":["scratch","hidden"]}
+  ],
+  "outputs": ["hidden"]
+}

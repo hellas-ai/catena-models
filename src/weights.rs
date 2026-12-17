@@ -354,14 +354,18 @@ impl Weights {
             .tensors
             .get(name)
             .with_context(|| format!("missing tensor {name}"))?;
-        if t.dtype != Dtype::BF16 {
-            return Ok(bf16(&self.host_f32(name)?));
-        }
         let bytes = &self.shards[t.file].bytes[t.offset..t.offset + t.len];
-        Ok(bytes
-            .chunks_exact(2)
-            .map(|b| u16::from_le_bytes([b[0], b[1]]))
-            .collect())
+        match t.dtype {
+            Dtype::BF16 => Ok(bytes
+                .chunks_exact(2)
+                .map(|b| u16::from_le_bytes([b[0], b[1]]))
+                .collect()),
+            Dtype::F32 => Ok(bytes
+                .chunks_exact(4)
+                .map(|b| f32_to_bf16(f32::from_le_bytes(b.try_into().unwrap())))
+                .collect()),
+            _ => Ok(bf16(&self.host_f32(name)?)),
+        }
     }
     pub fn prepare(
         &mut self,
@@ -417,6 +421,14 @@ impl Weights {
         ensure!(self.tensors.contains_key(name), "missing tensor {name}");
         self.converted.insert(name.to_owned(), mem);
         Ok(())
+    }
+    /// Release device buffers and GPU registrations while retaining the checkpoint mmaps.
+    pub(crate) fn release_prepared(&mut self) {
+        self.converted.clear();
+        self.mapped.clear();
+        for shard in &mut self.shards {
+            shard.registration = None;
+        }
     }
     /// Map only the tensor's pages so unused or repacked tensors stay pageable.
     pub(crate) fn prepare_bf16_mapping(&mut self, name: &str) -> Result<()> {

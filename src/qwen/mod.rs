@@ -13,7 +13,7 @@ pub(crate) mod fused;
 mod qwen35;
 mod qwen4;
 mod simt;
-mod wmma_prefill;
+pub(crate) mod wmma_prefill;
 
 const SOURCES: &[&str] = &[
     include_str!("../catena/memory.hex"),
