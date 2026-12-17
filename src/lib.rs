@@ -17,6 +17,7 @@ mod qwen4_checkpoint;
 mod session_graph;
 pub mod spec;
 pub mod systemone;
+pub mod text;
 pub mod tokenizer;
 pub mod tts;
 pub mod vision;

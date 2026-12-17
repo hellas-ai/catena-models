@@ -27,7 +27,7 @@ use std::{
 };
 
 #[derive(Debug, Args)]
-#[group(conflicts_with_all = ["prompt", "image", "bench", "generate_entrypoint"])]
+#[group(conflicts_with_all = ["prompt", "bench", "generate_entrypoint"])]
 pub struct ServeOptions {
     /// Serve Phonon speech only, loading its model on the first request.
     #[arg(long, requires = "serve", conflicts_with = "model")]
@@ -79,15 +79,8 @@ pub fn run(
             if let Some(path) = checkpoint.gguf_path()
                 && catena_models::systemone::Metadata::read(path)?.is_some()
             {
-                let projector = catena_models::hfhub::download_mmproj(&model)?;
                 Ok(engine::ModelBackend::Decision(
-                    catena_models::systemone::Runner::load(
-                        path,
-                        Some(&projector),
-                        options,
-                        config.ctx_size,
-                        model,
-                    )?,
+                    catena_models::systemone::Runner::load(path, options, config.ctx_size, model)?,
                 ))
             } else {
                 Ok(engine::ModelBackend::Chat(engine::QwenBackend::load(

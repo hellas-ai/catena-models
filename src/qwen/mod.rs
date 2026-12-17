@@ -212,21 +212,6 @@ pub(crate) fn validate(config: &ModelConfig, options: InferenceOptions) -> Resul
     Ok(())
 }
 
-pub(crate) fn multimodal_source(config: &ModelConfig, options: InferenceOptions) -> Result<String> {
-    validate(config, options)?;
-    ensure!(
-        config.is_qwen35() || config.qwen4.is_some(),
-        "image inputs require Qwen3.5 or Qwen4"
-    );
-    let mut s = if config.qwen4.is_some() {
-        qwen35::qwen4_image_source(config, options)?
-    } else {
-        qwen35::multimodal_source(config, options)?
-    };
-    crate::session_graph::append(&mut s, config, options);
-    Ok(s)
-}
-
 pub(crate) fn c(n: usize) -> String {
     format!("(const.u64.0x{n:016X})")
 }

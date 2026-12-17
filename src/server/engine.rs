@@ -439,7 +439,7 @@ impl QwenBackend {
         if !started && !sink.send(Event::Started) {
             return Ok(None);
         }
-        let Some((mut session, mut next, cached_tokens, cache_write_tokens)) = prefill(
+        let Some((mut session, next, cached_tokens, cache_write_tokens)) = prefill(
             &self.model,
             &mut self.prefix_cache,
             self.prefix_cache_enabled,
@@ -467,21 +467,19 @@ impl QwenBackend {
         };
         let mut generated = 0;
         let mut reasoning_tokens = 0;
-        let mut length = true;
-        for index in 0..max_tokens {
+        // What one generated token decides.
+        enum Flow {
+            Continue,
+            Stop,
+            Cancel,
+        }
+        let mut token = |next: u64| -> Result<Flow, Failure> {
             if sink.cancelled() {
-                return Ok(None);
-            }
-            if index > 0 {
-                next = session.decode_next_token(next).map_err(internal)?;
-            }
-            if sink.cancelled() {
-                return Ok(None);
+                return Ok(Flow::Cancel);
             }
             generated += 1;
             if self.stop_ids.contains(&next) {
-                length = false;
-                break;
+                return Ok(Flow::Stop);
             }
             let was_reasoning = parser.is_reasoning();
             let chunk = decoder
@@ -491,17 +489,48 @@ impl QwenBackend {
             let text = stop.push(&chunk);
             for delta in parser.push(&text).map_err(Failure::internal)? {
                 if !emit(delta) {
-                    return Ok(None);
+                    return Ok(Flow::Cancel);
                 }
             }
             if was_reasoning || parser.is_reasoning() {
                 reasoning_tokens += 1;
             }
-            if stop.stopped {
-                length = false;
-                break;
+            Ok(if stop.stopped {
+                Flow::Stop
+            } else {
+                Flow::Continue
+            })
+        };
+        // The prefill's token, then the rest in one decode.
+        let mut flow = if max_tokens > 0 {
+            token(next)?
+        } else {
+            Flow::Continue
+        };
+        if matches!(flow, Flow::Continue) && max_tokens > 1 {
+            let mut failure = None;
+            session
+                .generate(next, max_tokens as u64 - 1, &mut |next| match token(next) {
+                    Ok(Flow::Continue) => true,
+                    Ok(decided) => {
+                        flow = decided;
+                        false
+                    }
+                    Err(error) => {
+                        failure = Some(error);
+                        false
+                    }
+                })
+                .map_err(internal)?;
+            if let Some(failure) = failure {
+                return Err(failure);
             }
         }
+        let length = match flow {
+            Flow::Continue => true,
+            Flow::Stop => false,
+            Flow::Cancel => return Ok(None),
+        };
         for delta in parser.push(&stop.finish()).map_err(Failure::internal)? {
             if !emit(delta) {
                 return Ok(None);

@@ -434,17 +434,6 @@ impl Weights {
         self.converted.insert(name.to_owned(), mem);
         Ok(())
     }
-    /// Map only the tensor's pages so unused or repacked tensors stay pageable.
-    pub(crate) fn prepare_bf16_mapping(&mut self, name: &str) -> Result<()> {
-        let t = &self.tensors[name];
-        ensure!(
-            t.dtype == Dtype::BF16 && t.offset % 2 == 0,
-            "{name}: expected aligned BF16"
-        );
-        let mapping = MappedWeight::from_file(&self.shards[t.file].file, t.offset, t.len)?;
-        self.mapped.insert(name.to_owned(), mapping);
-        Ok(())
-    }
     pub fn gpu_ref(&self, name: &str) -> Result<MemRef<'_>> {
         if let Some(m) = self.converted.get(name) {
             return Ok(m.as_ref());

@@ -8,11 +8,8 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use catena_models::{
     catena::{InferenceOptions, KernelKind, PrefillDtype, generated_model_source_for_options},
-    hfhub::{
-        HubCheckpoint, download_mmproj, download_model_for_images, download_model_with_layer_limit,
-    },
+    hfhub::{HubCheckpoint, download_model_with_layer_limit},
     model::Model,
-    vision::{PreparedMultimodalPrompt, VisionModel},
 };
 use clap::{CommandFactory, FromArgMatches, Parser};
 
@@ -22,7 +19,7 @@ mod server;
 #[command(about = "Qwen and LFM3 generation and decisions with native Catena GPU execution")]
 struct Args {
     /// Serve Chat Completions/Responses or System One decisions, depending on model.
-    #[arg(long, conflicts_with_all = ["prompt", "image", "bench", "generate_entrypoint", "ignore_eos", "max_new_tokens", "systemone"])]
+    #[arg(long, conflicts_with_all = ["prompt", "bench", "generate_entrypoint", "ignore_eos", "max_new_tokens", "systemone"])]
     serve: bool,
 
     #[command(flatten)]
@@ -47,12 +44,12 @@ struct Args {
     #[arg(long, conflicts_with = "wmma_prefill")]
     no_wmma_prefill: bool,
 
-    /// Text prefix, or user-message text when images are supplied.
-    #[arg(long, required_unless_present_any = ["generate_entrypoint", "bench", "image", "serve", "systemone"])]
+    /// Text prefix.
+    #[arg(long, required_unless_present_any = ["generate_entrypoint", "bench", "serve", "systemone"])]
     prompt: Option<String>,
 
     /// Read a System One JSON request from a file, or - for stdin; print JSON.
-    #[arg(long, value_name = "REQUEST", conflicts_with_all = ["prompt", "image", "bench", "generate_entrypoint", "ignore_eos", "max_new_tokens", "serve"])]
+    #[arg(long, value_name = "REQUEST", conflicts_with_all = ["prompt", "bench", "generate_entrypoint", "ignore_eos", "max_new_tokens", "serve"])]
     systemone: Option<PathBuf>,
 
     /// Write the generated model-specific Hex source under target/, then exit.
@@ -86,18 +83,6 @@ struct Args {
         default_value = "unsloth/Qwen3.6-35B-A3B-GGUF:BF16"
     )]
     model: String,
-
-    /// Still images, in order, preceding the text in one user message.
-    #[arg(long, value_name = "PATH", conflicts_with_all = ["bench", "generate_entrypoint"])]
-    image: Vec<PathBuf>,
-
-    /// Optional HF repository for the companion projector (defaults to --model).
-    #[arg(long, value_name = "MODEL", requires = "image")]
-    mmproj_model: Option<String>,
-
-    /// Override the projector's maximum resized image pixel area.
-    #[arg(long, value_parser = parse_positive_usize, requires = "image")]
-    image_max_pixels: Option<usize>,
 
     /// Maximum number of tokens to generate.
     #[arg(short = 'n', long, default_value_t = 20)]
@@ -143,11 +128,7 @@ fn main() -> Result<()> {
     if args.server.tts_only() {
         return server::run(args.server, None, options);
     }
-    let checkpoint = if args.image.is_empty() {
-        download_model_with_layer_limit(&args.model, args.num_layers)?
-    } else {
-        download_model_for_images(&args.model, args.num_layers)?
-    };
+    let checkpoint = download_model_with_layer_limit(&args.model, args.num_layers)?;
     match &checkpoint {
         HubCheckpoint::Gguf(gguf) | HubCheckpoint::GgufPrefix { gguf, .. } => eprintln!(
             "selected {} GGUF file(s) from the Hugging Face cache",
@@ -174,18 +155,7 @@ fn main() -> Result<()> {
             std::fs::read(path)?
         };
         let request = catena_models::systemone::Request::parse(serde_json::from_slice(&bytes)?)?;
-        let projector = if request.has_images() {
-            Some(download_mmproj(&args.model)?)
-        } else {
-            None
-        };
-        let runner = catena_models::systemone::Runner::load(
-            gguf,
-            projector.as_deref(),
-            options,
-            usize::MAX,
-            args.model,
-        )?;
+        let runner = catena_models::systemone::Runner::load(gguf, options, usize::MAX, args.model)?;
         println!("{}", runner.run(&request)?);
         return Ok(());
     }
@@ -234,45 +204,12 @@ fn main() -> Result<()> {
     let tokenizer = checkpoint.tokenizer()?;
     let mut tokens = tokenizer.encode(prompt)?;
     ensure!(
-        !tokens.is_empty() || !args.image.is_empty(),
+        !tokens.is_empty(),
         "the prompt encoded to an empty token prefix"
     );
 
-    let projector = if !args.image.is_empty() && checkpoint.gguf_path().is_some() {
-        let config = checkpoint.config()?;
-        ensure!(
-            config.is_qwen35()
-                || config.qwen4.is_some()
-                || config.architecture == catena_models::spec::ModelArchitecture::Lfm3,
-            "image inputs require a Qwen3.5, Qwen4, or LFM3 model"
-        );
-        let path = download_mmproj(args.mmproj_model.as_deref().unwrap_or(&args.model))?;
-        let vision_config = catena_models::vision::VisionConfig::from_gguf(&path)?;
-        ensure!(
-            (vision_config.kind == catena_models::vision::VisionKind::Lfm3)
-                == (config.architecture == catena_models::spec::ModelArchitecture::Lfm3),
-            "projector family does not match language model"
-        );
-        ensure!(
-            vision_config.output_size == config.hidden_size,
-            "projector output width does not match language model"
-        );
-        Some(path)
-    } else {
-        None
-    };
     let load_started = Instant::now();
-    if !args.image.is_empty() && projector.is_none() {
-        ensure!(
-            args.mmproj_model.is_none(),
-            "safetensors use their embedded vision projector"
-        );
-    }
-    let model = if !args.image.is_empty() {
-        Model::load_checkpoint_with_multimodal_options(&checkpoint, options)?
-    } else {
-        Model::load_checkpoint_with_options(&checkpoint, options)?
-    };
+    let model = Model::load_checkpoint_with_options(&checkpoint, options)?;
     let is_eos = |token| {
         model.config().eos_token_id == Some(token)
             || model
@@ -285,44 +222,6 @@ fn main() -> Result<()> {
         "loaded Catena runtime and weights in {:.2?}",
         load_started.elapsed()
     );
-    let multimodal = if !args.image.is_empty() {
-        let vision = if let Some(path) = projector {
-            VisionModel::load_gguf(&path, model.gpu_dialect(), args.image_max_pixels)?
-        } else {
-            let HubCheckpoint::Safetensors { path, config } = &checkpoint else {
-                anyhow::bail!("image inputs require a vision checkpoint");
-            };
-            if config.lfm3.is_some() {
-                VisionModel::load_lfm3_safetensors(
-                    path,
-                    model.gpu_dialect(),
-                    args.image_max_pixels,
-                )?
-            } else {
-                VisionModel::load_qwen_safetensors(
-                    path,
-                    model.gpu_dialect(),
-                    args.image_max_pixels,
-                )?
-            }
-        };
-        let images = args
-            .image
-            .iter()
-            .map(|path| vision.encode_image(path))
-            .collect::<Result<Vec<_>>>()?;
-        let prepared = if model.config().qwen4.is_some()
-            || matches!(&checkpoint, HubCheckpoint::Safetensors { config, .. } if config.lfm3.is_none())
-        {
-            PreparedMultimodalPrompt::qwen_chat(&tokenizer, prompt, images)?
-        } else {
-            PreparedMultimodalPrompt::new(&tokenizer, prompt, images)?
-        };
-        tokens = prepared.tokens().to_vec();
-        Some(prepared)
-    } else {
-        None
-    };
     if let Some(fifo_path) = std::env::var_os("CATENA_QWEN3_PROFILE_FIFO") {
         let pid_path = std::env::var_os("CATENA_QWEN3_PROFILE_PID_FILE").ok_or_else(|| {
             anyhow::anyhow!(
@@ -368,16 +267,12 @@ fn main() -> Result<()> {
 
     let mut stdout = io::stdout().lock();
     let mut decode_stream = tokenizer.decode_stream(true);
-    if multimodal.is_some() {
-        writeln!(stdout, "{prompt}")?;
-    } else {
-        for &token in &tokens {
-            if let Some(chunk) = decode_stream
-                .step(u32::try_from(token)?)
-                .map_err(|error| anyhow::anyhow!(error.to_string()))?
-            {
-                write!(stdout, "{chunk}")?;
-            }
+    for &token in &tokens {
+        if let Some(chunk) = decode_stream
+            .step(u32::try_from(token)?)
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?
+        {
+            write!(stdout, "{chunk}")?;
         }
     }
     stdout.flush()?;
@@ -394,11 +289,7 @@ fn main() -> Result<()> {
     let mut session = model.session(capacity)?;
     let generation_started = Instant::now();
     let prompt_started = Instant::now();
-    let mut next_token = if let Some(prepared) = &multimodal {
-        session.prefill_multimodal_next_token(prepared)?
-    } else {
-        session.prefill_next_token(&tokens)?
-    };
+    let mut next_token = session.prefill_next_token(&tokens)?;
     let prompt_elapsed = prompt_started.elapsed();
     let mut eval_elapsed = std::time::Duration::ZERO;
     let mut generated = 0_usize;
@@ -623,18 +514,6 @@ mod cli_tests {
             assert!(Args::try_parse_from(["app", "--prompt", "hi", "--num-layers", n]).is_err());
         }
         assert!(
-            Args::try_parse_from([
-                "app",
-                "--prompt",
-                "hi",
-                "--num-layers",
-                "4",
-                "--image",
-                "a.png"
-            ])
-            .is_ok()
-        );
-        assert!(
             Args::try_parse_from(["app", "--systemone", "a.json", "--num-layers", "4"]).is_err()
         );
         for mode in ["--bench", "--generate-entrypoint", "--serve"] {
@@ -732,7 +611,6 @@ mod cli_tests {
             vec!["--prompt", "hi"],
             vec!["--bench"],
             vec!["--generate-entrypoint"],
-            vec!["--image", "a.png"],
             vec!["--max-new-tokens", "5"],
             vec!["--ignore-eos"],
         ] {

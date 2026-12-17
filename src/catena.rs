@@ -138,16 +138,6 @@ pub fn generated_model_source_for_options(
         crate::qwen::source(config, options)
     }
 }
-pub(crate) fn generated_multimodal_source(
-    config: &ModelConfig,
-    options: InferenceOptions,
-) -> Result<String> {
-    if config.architecture == crate::spec::ModelArchitecture::Lfm3 {
-        crate::lfm3::multimodal_source(config, options)
-    } else {
-        crate::qwen::multimodal_source(config, options)
-    }
-}
 /// Keep primitive declarations and exported programs, following callback dependencies.
 pub fn prepare_sources(
     raw: metacat::theory::RawTheorySet,

@@ -1,5 +1,5 @@
 //! LFM3 d1 System One decisions: one complete prompt per question, no generation.
-use std::{collections::HashSet, fmt, path::Path, rc::Rc};
+use std::{collections::HashSet, fmt, path::Path};
 
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -10,7 +10,6 @@ use crate::{
     checkpoint::{read_gguf_model_config, read_metadata},
     model::Model,
     tokenizer::QwenTokenizer,
-    vision::{ImageEmbedding, PreparedMultimodalPrompt, VisionModel, image::ImagePatches},
 };
 
 #[derive(Debug)]
@@ -338,11 +337,11 @@ impl Decisions {
             .questions
             .iter()
             .map(|q| {
-                let (prompt, groups) = self.prompt(&request.state, q, &[]).with_context(|| {
+                let (tokens, groups) = self.prompt(&request.state, q).with_context(|| {
                     InvalidRequest(format!("preparing decision prompt for {:?}", q.name))
                 })?;
                 Ok(Prepared {
-                    tokens: prompt.tokens,
+                    tokens,
                     groups,
                     temperature: self.metadata.temperature(q, false),
                 })
@@ -380,23 +379,19 @@ impl Decisions {
         }
         Ok(envelope(model, answers, input_tokens))
     }
-    fn prompt(
-        &self,
-        state: &Value,
-        q: &Question,
-        images: &[Rc<ImageEmbedding>],
-    ) -> Result<(PreparedMultimodalPrompt, Vec<Vec<u64>>)> {
+    /// The prompt's tokens and each option's label tokens.
+    fn prompt(&self, state: &Value, q: &Question) -> Result<(Vec<u64>, Vec<Vec<u64>>)> {
         let (rendered, groups) = render(
             &self.environment,
             &self.tokenizer,
             &self.controls,
             state,
             q,
-            images.len(),
+            0,
         )?;
-        let prompt = PreparedMultimodalPrompt::from_rendered(&self.tokenizer, &rendered, images)?;
+        let prompt = self.tokenizer.encode_without_special_tokens(&rendered)?;
         ensure!(
-            !prompt.tokens().is_empty() && prompt.tokens().len() <= self.limit,
+            !prompt.is_empty() && prompt.len() <= self.limit,
             "expanded decision prompt exceeds context limit {}",
             self.limit
         );
@@ -425,41 +420,22 @@ fn envelope(model: &str, answers: Map<String, Value>, input_tokens: usize) -> Va
     json!({"model":model,"answers":answers,"usage":{"input_tokens":input_tokens,"output_tokens":0}})
 }
 
-/// Loaded once on the owning GPU thread; image encodings live for one request.
+/// Loaded once on the owning GPU thread.
 pub struct Runner {
     model: Model,
-    vision: Option<VisionModel>,
     decisions: Decisions,
     name: String,
 }
 impl Runner {
     pub fn load(
         path: &Path,
-        projector: Option<&Path>,
         options: InferenceOptions,
         limit: usize,
         name: String,
     ) -> Result<Self> {
-        let decisions = Decisions::read(path, limit)?;
-        let model = if projector.is_some() {
-            Model::load_gguf_with_multimodal_options(path, options)?
-        } else {
-            Model::load_gguf_with_options(path, options)?
-        };
-        let vision = projector
-            .map(|path| VisionModel::load_gguf(path, model.gpu_dialect(), None))
-            .transpose()?;
-        if let Some(vision) = &vision {
-            ensure!(
-                vision.config().kind == crate::vision::VisionKind::Lfm3
-                    && vision.config().output_size == model.config().hidden_size,
-                "projector does not match LFM3 model"
-            );
-        }
         Ok(Self {
-            model,
-            vision,
-            decisions,
+            decisions: Decisions::read(path, limit)?,
+            model: Model::load_gguf_with_options(path, options)?,
             name,
         })
     }
@@ -474,25 +450,14 @@ impl Runner {
         if request.model.as_ref().is_some_and(|m| m != &self.name) {
             return Err(invalid("unknown model"));
         }
-        ensure!(
-            request.images.is_empty() || self.vision.is_some(),
-            "this server has no image projector"
-        );
-        let mut images: Vec<Rc<ImageEmbedding>> = Vec::new();
-        if let Some(vision) = &self.vision {
-            for bytes in &request.images {
-                ensure!(!cancelled(), "request cancelled");
-                let (rgb, w, h) = crate::vision::image::decode_bytes(bytes).map_err(invalid)?;
-                let patches =
-                    ImagePatches::from_rgb(&rgb, w, h, vision.config()).map_err(invalid)?;
-                images.push(Rc::new(vision.encode_patches(&patches)?));
-            }
+        if request.has_images() {
+            return Err(crate::harness::Error::Unsupported("image input").into());
         }
         // Validate every expanded prompt before running the language model.
         let prepared = request
             .questions
             .iter()
-            .map(|q| self.decisions.prompt(&request.state, q, &images))
+            .map(|q| self.decisions.prompt(&request.state, q))
             .collect::<Result<Vec<_>>>()
             .map_err(invalid)?;
         let mut answers = Map::new();
@@ -500,15 +465,11 @@ impl Runner {
         for (q, (prompt, groups)) in request.questions.iter().zip(prepared) {
             ensure!(!cancelled(), "request cancelled");
             input_tokens = input_tokens
-                .checked_add(prompt.tokens().len())
+                .checked_add(prompt.len())
                 .context("usage overflow")?;
-            let mut session = self.model.session(prompt.tokens().len())?;
-            let logits = if images.is_empty() {
-                session.prefill_logits(prompt.tokens())?
-            } else {
-                session.prefill_multimodal_logits(&prompt)?
-            };
-            let temperature = self.decisions.metadata.temperature(q, !images.is_empty());
+            let mut session = self.model.session(prompt.len())?;
+            let logits = session.prefill_logits(&prompt)?;
+            let temperature = self.decisions.metadata.temperature(q, false);
             answers.insert(q.name.clone(), readout(q, &groups, &logits, temperature)?);
         }
         Ok(envelope(&self.name, answers, input_tokens))
@@ -922,7 +883,7 @@ mod tests {
         assert!(!config.lfm3.as_ref().unwrap().causal_attention);
         crate::checkpoint::validate_gguf_tensors(&path, &config)?;
         // The default graph contains both native batch and scalar fallback attention.
-        let source = catena::generated_multimodal_source(
+        let source = catena::generated_model_source_for_options(
             &config,
             InferenceOptions::default().with_wmma_prefill(true),
         )?;
@@ -933,13 +894,11 @@ mod tests {
         Ok(())
     }
     #[test]
-    #[ignore = "requires HIP/CUDA GPU and cached d1 BF16 model/projector"]
+    #[ignore = "requires HIP/CUDA GPU and cached d1 BF16 model"]
     fn decisions_match_reference() -> Result<()> {
         let path = cached("d1-2B-BF16.gguf")?;
-        let projector = cached("mmproj-d1-2B-BF16.gguf")?;
         let runner = Runner::load(
             &path,
-            Some(&projector),
             InferenceOptions::default().with_wmma_prefill(std::env::var_os("D1_SIMT").is_none()),
             8192,
             "d1".into(),
@@ -954,19 +913,6 @@ mod tests {
             "Ordinary account history. ".repeat(80)
         ));
         requests.push(long);
-        let mut urls = Vec::new();
-        for rgb in [[255u8, 0, 0], [0, 0, 255]] {
-            let mut bytes = Vec::new();
-            {
-                let mut encoder = png::Encoder::new(&mut bytes, 256, 256);
-                encoder.set_color(png::ColorType::Rgb);
-                encoder
-                    .write_header()?
-                    .write_image_data(&rgb.repeat(256 * 256))?;
-            }
-            urls.push(format!("data:image/png;base64,{}", STANDARD.encode(bytes)));
-        }
-        requests.push(json!({"state":null,"images":urls,"questions":{"color":{"type":"choice","instructions":"What is the color of the first image?","criteria":{"red":"Red","blue":"Blue","green":"Green"}}}}));
         let mut outputs = Vec::new();
         for request in &requests {
             let response = runner.run(&Request::parse(request.clone())?)?;
@@ -974,7 +920,6 @@ mod tests {
             assert!(response["usage"]["input_tokens"].as_u64().unwrap() > 0);
             outputs.push(response);
         }
-        assert_eq!(outputs[3]["answers"]["color"]["choice"], "red");
         if let Ok(directory) = std::env::var("D1_TEST_OUTPUT") {
             std::fs::create_dir_all(&directory)?;
             std::fs::write(

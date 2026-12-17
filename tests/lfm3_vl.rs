@@ -1,6 +1,5 @@
 use catena_models::{
-    catena::InferenceOptions,
-    model::{Model, configured_gpu_dialect},
+    model::configured_gpu_dialect,
     tokenizer::QwenTokenizer,
     vision::{VisionConfig, VisionKind, VisionModel, image::ImagePatches},
 };
@@ -97,48 +96,5 @@ fn image_embeddings_match_reference() -> anyhow::Result<()> {
             );
         }
     }
-    Ok(())
-}
-#[test]
-#[ignore = "requires a supported HIP/CUDA GPU and cached LFM3-VL BF16 model/projector"]
-fn image_prefill_decode_and_resume() -> anyhow::Result<()> {
-    let vision = VisionModel::load_gguf(
-        cached("mmproj-LFM3-VL-2B-BF16.gguf")?,
-        configured_gpu_dialect()?,
-        None,
-    )?;
-    let path = cached("LFM3-VL-2B-BF16.gguf")?;
-    let tokenizer = QwenTokenizer::from_gguf(&path)?.unwrap();
-    let model = Model::load_gguf_with_multimodal_options(
-        &path,
-        InferenceOptions::default().with_wmma_prefill(true),
-    )?;
-    let rgb = [255, 0, 0].repeat(256 * 256);
-    let patches = ImagePatches::from_rgb(&rgb, 256, 256, vision.config())?;
-    let prompt = catena_models::vision::PreparedMultimodalPrompt::new(
-        &tokenizer,
-        "What color is the image?",
-        vec![vision.encode_patches(&patches)?],
-    )?;
-    assert_eq!(prompt.rope_delta(), 0);
-    assert_eq!(
-        prompt.positions().last(),
-        Some(&[(prompt.token_count() - 1) as u64; 3])
-    );
-    let mut session = model.session(prompt.token_count() + 32)?;
-    let mut next = session.prefill_multimodal_next_token(&prompt)?;
-    let checkpoint = session.into_checkpoint()?;
-    let mut session = model.resume_checkpoint(&checkpoint)?;
-    let mut generated = vec![next];
-    for _ in 0..12 {
-        if Some(next) == model.config().eos_token_id {
-            break;
-        }
-        next = session.decode_next_token(next)?;
-        generated.push(next);
-    }
-    let decoded = tokenizer.decode(&generated, true)?;
-    eprintln!("red image answer: {decoded}");
-    assert!(decoded.to_lowercase().contains("red"));
     Ok(())
 }

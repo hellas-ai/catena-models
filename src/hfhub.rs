@@ -82,7 +82,7 @@ impl HubCheckpoint {
 /// Resolve `owner/model[:variant]`, list its GGUF files, select one checkpoint,
 /// and download every shard into the standard Hugging Face cache.
 pub fn download_gguf(model: &str) -> Result<HubGguf> {
-    match download_checkpoint(model, false, None, false)? {
+    match download_checkpoint(model, false, None)? {
         HubCheckpoint::Gguf(gguf) => Ok(gguf),
         HubCheckpoint::GgufPrefix { .. } | HubCheckpoint::Safetensors { .. } => unreachable!(),
     }
@@ -98,19 +98,13 @@ pub fn download_model_with_layer_limit(
     model: &str,
     num_layers: Option<usize>,
 ) -> Result<HubCheckpoint> {
-    download_checkpoint(model, true, num_layers, false)
-}
-
-/// Resolve a checkpoint and its still-image processor and weights, when embedded.
-pub fn download_model_for_images(model: &str, num_layers: Option<usize>) -> Result<HubCheckpoint> {
-    download_checkpoint(model, true, num_layers, true)
+    download_checkpoint(model, true, num_layers)
 }
 
 fn download_checkpoint(
     model: &str,
     allow_safetensors: bool,
     num_layers: Option<usize>,
-    images: bool,
 ) -> Result<HubCheckpoint> {
     let (repo_id, variant) = parse_model_selector(model)?;
     let (owner, name) = split_id(repo_id);
@@ -126,7 +120,6 @@ fn download_checkpoint(
             repo_id,
             "model.safetensors.index.json",
             num_layers,
-            images,
             &[],
             |path| {
                 repo.download_file()
@@ -164,10 +157,6 @@ fn download_checkpoint(
             if let Some(count) = num_layers {
                 let full = read_gguf_model_config(&gguf.primary)?;
                 ensure!(
-                    !images || full.qwen4.is_some(),
-                    "--image with --num-layers requires a Qwen4 GGUF or a Qwen safetensors checkpoint"
-                );
-                ensure!(
                     full.lfm3.is_none()
                         || crate::systemone::Metadata::read(&gguf.primary)?.is_none(),
                     "--num-layers is unavailable for System One checkpoints"
@@ -185,7 +174,7 @@ fn download_checkpoint(
             Ok(HubCheckpoint::Gguf(gguf))
         }
         ModelFiles::Safetensors(checkpoint) => {
-            resolve_safetensors(repo_id, checkpoint, num_layers, images, &paths, fetch)
+            resolve_safetensors(repo_id, checkpoint, num_layers, &paths, fetch)
         }
     }
 }
@@ -194,25 +183,18 @@ fn resolve_safetensors(
     repo_id: &str,
     checkpoint: &str,
     num_layers: Option<usize>,
-    images: bool,
     paths: &[String],
     mut fetch: impl FnMut(&str) -> Result<PathBuf>,
 ) -> Result<HubCheckpoint> {
     let config_path = fetch("config.json")?;
     let root: serde_json::Value = read_json(&config_path)?;
     let lfm3_vl = root["model_type"] == "lfm3_vl";
-    let has_vision = root["vision_config"].is_object() && root["language_model_only"] != true;
     let mut config = if lfm3_vl || root["model_type"] == "lfm3" {
         crate::lfm3_checkpoint::parse_config(&root, repo_id)?
     } else {
         crate::qwen_checkpoint::parse_config(root, repo_id)
             .with_context(|| format!("reading Qwen config from {}", config_path.display()))?
     };
-    let qwen_images = images && (config.is_qwen35() || config.qwen4.is_some());
-    ensure!(
-        !images || lfm3_vl || (qwen_images && has_vision),
-        "checkpoint has no supported embedded vision tower"
-    );
     if let Some(count) = num_layers {
         limit_layers(&mut config, count)?;
     }
@@ -230,21 +212,12 @@ fn resolve_safetensors(
     } else {
         filenames.push("tokenizer.json");
     }
-    if lfm3_vl {
-        filenames.push("processor_config.json");
-    }
-    if qwen_images {
-        filenames.push("preprocessor_config.json");
-    }
     for name in ["tokenizer_config.json", "chat_template.jinja"] {
         if paths.iter().any(|path| path == name) {
             filenames.push(name);
         }
     }
-    let selected = |name: &str| {
-        (qwen_images && crate::vision::is_qwen_vision_tensor(name))
-            || selection.as_ref().is_none_or(|s| s.contains(name))
-    };
+    let selected = |name: &str| selection.as_ref().is_none_or(|s| s.contains(name));
     let root = resolve_files_selected(
         &filenames,
         |name| {

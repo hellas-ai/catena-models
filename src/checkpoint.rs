@@ -12,10 +12,7 @@ use catena_lang::{codegen::GpuDialect, runtime::MemRef};
 use libloading::{Library, Symbol};
 use memmap2::{Mmap, MmapOptions};
 
-use crate::{
-    spec::{ModelArchitecture, ModelConfig, TensorSpec, WeightDtype, weight_specs},
-    weights::MappedWeight,
-};
+use crate::spec::{ModelArchitecture, ModelConfig, TensorSpec, WeightDtype, weight_specs};
 
 const GGUF_MAGIC: u32 = 0x4655_4747;
 const GGUF_VERSION: u32 = 3;
@@ -112,12 +109,6 @@ struct GpuGgufFile {
 enum GpuStorage {
     HostMapped(GpuRegistration),
     CudaDevice(CudaDeviceCopy),
-    Selected(HashMap<usize, ResidentTensor>),
-}
-
-enum ResidentTensor {
-    Hip(MappedWeight),
-    Cuda(CudaDeviceCopy),
 }
 
 impl Checkpoint {
@@ -134,55 +125,6 @@ impl Checkpoint {
     ) -> Result<Self> {
         let specs = weight_specs(config)?;
         Self::open_inventory(path, &specs, Some(config), &[], dialect)
-    }
-
-    pub(crate) fn open_prefix(
-        path: &Path,
-        full: &ModelConfig,
-        specs: &[TensorSpec],
-        dialect: GpuDialect,
-    ) -> Result<Self> {
-        let files = open_gguf_files(path)?;
-        let (tensor_files, views) = select_prefix_views(&files, full, specs)?;
-        Self::prepare_views(files, tensor_files, views, dialect)
-    }
-
-    pub(crate) fn open_selected(
-        path: &Path,
-        config: &ModelConfig,
-        inventory: &[TensorSpec],
-        resident: &[TensorSpec],
-        dialect: GpuDialect,
-    ) -> Result<Self> {
-        let files = open_gguf_files(path)?;
-        let tensor_files = validate_files(&files, inventory, Some(config), &[])?;
-        let views = group_views(&files, &tensor_files, resident)?;
-        Self::prepare_views(files, tensor_files, views, dialect)
-    }
-
-    fn prepare_views(
-        files: Vec<GgufFile>,
-        tensor_files: HashMap<String, usize>,
-        views: Vec<Vec<TensorView>>,
-        dialect: GpuDialect,
-    ) -> Result<Self> {
-        let files = files
-            .into_iter()
-            .zip(views)
-            .map(|(file, views)| {
-                let resident = prepare_selected(&file, views, dialect).with_context(|| {
-                    format!("preparing retained tensors from {}", file.path.display())
-                })?;
-                Ok(GpuGgufFile {
-                    storage: GpuStorage::Selected(resident),
-                    file,
-                })
-            })
-            .collect::<Result<_>>()?;
-        Ok(Self {
-            files,
-            tensor_files,
-        })
     }
 
     pub(crate) fn open_inventory(
@@ -249,13 +191,6 @@ impl Checkpoint {
         match &gpu_file.storage {
             GpuStorage::HostMapped(mapping) => mapping.reference(view.file_offset, view.byte_len),
             GpuStorage::CudaDevice(copy) => copy.reference(view.file_offset, view.byte_len),
-            GpuStorage::Selected(tensors) => match tensors
-                .get(&view.file_offset)
-                .context("GGUF tensor was not retained")?
-            {
-                ResidentTensor::Hip(mapping) => mapping.gpu_ref(),
-                ResidentTensor::Cuda(copy) => copy.reference(0, view.byte_len),
-            },
         }
     }
 
@@ -283,73 +218,37 @@ impl Checkpoint {
             .map(|b| crate::weights::f16_to_f32(u16::from_le_bytes([b[0], b[1]])))
             .collect())
     }
+}
 
-    pub fn storage_byte_len(&self) -> usize {
-        self.files.iter().map(|file| file.file.bytes.len()).sum()
-    }
-
-    pub fn file_count(&self) -> usize {
-        self.files.len()
-    }
+/// The shard holding each of `specs`, after the inventory, shape and dtype
+/// checks of loading. A prefix model is checked against its `full` model.
+pub(crate) fn tensor_paths(
+    path: &Path,
+    config: &ModelConfig,
+    full: Option<&ModelConfig>,
+    specs: &[TensorSpec],
+) -> Result<Vec<PathBuf>> {
+    let files = open_gguf_files(path)?;
+    let inventory = match full {
+        Some(full) => validate_files(&files, &weight_specs(full)?, Some(full), &[])?,
+        None => validate_files(&files, specs, Some(config), &[])?,
+    };
+    specs
+        .iter()
+        .map(|spec| {
+            let &index = inventory
+                .get(&spec.gguf_name)
+                .with_context(|| format!("GGUF is missing {}", spec.gguf_name))?;
+            files[index].tensor_view(spec, index)?;
+            Ok(files[index].path.clone())
+        })
+        .collect()
 }
 
 fn open_gguf_files(path: &Path) -> Result<Vec<GgufFile>> {
     resolve_gguf_paths(path)?
         .iter()
         .map(GgufFile::open)
-        .collect()
-}
-
-fn select_prefix_views(
-    files: &[GgufFile],
-    full: &ModelConfig,
-    specs: &[TensorSpec],
-) -> Result<(HashMap<String, usize>, Vec<Vec<TensorView>>)> {
-    let full_inventory = validate_files(files, &weight_specs(full)?, Some(full), &[])?;
-    let views = group_views(files, &full_inventory, specs)?;
-    let selected = specs
-        .iter()
-        .map(|spec| (spec.gguf_name.clone(), full_inventory[&spec.gguf_name]))
-        .collect();
-    Ok((selected, views))
-}
-
-fn group_views(
-    files: &[GgufFile],
-    inventory: &HashMap<String, usize>,
-    specs: &[TensorSpec],
-) -> Result<Vec<Vec<TensorView>>> {
-    let mut seen = HashSet::new();
-    let mut views = vec![Vec::new(); files.len()];
-    for spec in specs.iter().filter(|spec| seen.insert(&spec.gguf_name)) {
-        let &file_index = inventory
-            .get(&spec.gguf_name)
-            .with_context(|| format!("GGUF is missing retained tensor {}", spec.gguf_name))?;
-        views[file_index].push(files[file_index].tensor_view(spec, file_index)?);
-    }
-    Ok(views)
-}
-
-fn prepare_selected(
-    file: &GgufFile,
-    views: Vec<TensorView>,
-    dialect: GpuDialect,
-) -> Result<HashMap<usize, ResidentTensor>> {
-    let host_file = (dialect == GpuDialect::Hip && !views.is_empty())
-        .then(|| File::open(&file.path))
-        .transpose()?;
-    views
-        .into_iter()
-        .map(|view| {
-            let start = view.file_offset;
-            let len = view.byte_len;
-            let tensor = if let Some(host_file) = &host_file {
-                ResidentTensor::Hip(MappedWeight::from_file(host_file, start, len)?)
-            } else {
-                ResidentTensor::Cuda(CudaDeviceCopy::new(&file.bytes[start..start + len])?)
-            };
-            Ok((start, tensor))
-        })
         .collect()
 }
 
@@ -1787,84 +1686,6 @@ mod tests {
             paths,
             ["part-00001.gguf", "part-00002.gguf"].map(|name| directory.join(name))
         );
-        Ok(())
-    }
-
-    #[test]
-    fn gguf_prefix_selects_globals_and_retained_tensors_across_shards() -> Result<()> {
-        let mut full = ModelConfig::qwen3_0_6b();
-        full.num_layers = 2;
-        full.num_nextn_layers = 1;
-        full.vocabulary_size = 16;
-        full.hidden_size = 64;
-        full.intermediate_size = 128;
-        full.num_attention_heads = 1;
-        full.num_key_value_heads = 1;
-        full.head_dim = 64;
-        full.rope_dimension_count = 64;
-        let mut prefix = full.clone();
-        prefix.num_layers = 1;
-        prefix.num_nextn_layers = 0;
-
-        let mut specs = weight_specs(&full)?;
-        specs.push(TensorSpec {
-            name: "nextn".into(),
-            gguf_name: "blk.2.nextn.weight".into(),
-            dtype: WeightDtype::F32,
-            shape: vec![1],
-            sources: Vec::new(),
-        });
-        let write_shard = |path: &Path, specs: &[&TensorSpec]| -> Result<()> {
-            let mut bytes = Vec::new();
-            push_u32(&mut bytes, GGUF_MAGIC);
-            push_u32(&mut bytes, GGUF_VERSION);
-            push_u64(&mut bytes, specs.len() as u64);
-            push_u64(&mut bytes, 0);
-            let mut offset = 0;
-            for spec in specs {
-                push_string(&mut bytes, &spec.gguf_name);
-                push_u32(&mut bytes, spec.shape.len() as u32);
-                for &dim in spec.shape.iter().rev() {
-                    push_u64(&mut bytes, dim as u64);
-                }
-                let (dtype, size) = if spec.dtype == WeightDtype::F32 {
-                    (0, 4)
-                } else {
-                    (30, 2)
-                };
-                push_u32(&mut bytes, dtype);
-                push_u64(&mut bytes, offset as u64);
-                offset += (spec.element_count() * size).next_multiple_of(DEFAULT_ALIGNMENT);
-            }
-            bytes.resize(bytes.len().next_multiple_of(DEFAULT_ALIGNMENT) + offset, 0);
-            fs::write(path, bytes)?;
-            Ok(())
-        };
-        let unique = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-        let temp = std::env::temp_dir();
-        let paths = [1, 2].map(|n| temp.join(format!("gguf-prefix-{unique}-{n:05}-of-00002.gguf")));
-        let mut seen = HashSet::new();
-        let (first, second) = specs
-            .iter()
-            .filter(|spec| seen.insert(&spec.gguf_name))
-            .partition::<Vec<_>, _>(|spec| spec.gguf_name.starts_with("blk.0."));
-        write_shard(&paths[0], &first)?;
-        write_shard(&paths[1], &second)?;
-        let result = open_gguf_files(&paths[0])
-            .and_then(|files| select_prefix_views(&files, &full, &weight_specs(&prefix)?));
-        for path in paths {
-            fs::remove_file(path)?;
-        }
-        let (selected, views) = result?;
-        assert_eq!(selected["token_embd.weight"], 1);
-        assert_eq!(selected["output_norm.weight"], 1);
-        assert_eq!(selected["blk.0.attn_q.weight"], 0);
-        assert!(
-            selected
-                .keys()
-                .all(|name| !name.starts_with("blk.1.") && !name.starts_with("blk.2."))
-        );
-        assert_eq!(views.iter().map(Vec::len).sum::<usize>(), selected.len());
         Ok(())
     }
 

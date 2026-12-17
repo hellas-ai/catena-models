@@ -21,13 +21,6 @@ pub(crate) fn fp8_projection(spec: &TensorSpec) -> bool {
         .any(|suffix| spec.gguf_name.ends_with(suffix))
 }
 
-pub(crate) fn nvfp4_projection(spec: &TensorSpec) -> bool {
-    spec.gguf_name.starts_with("blk.")
-        && [".ffn_gate.weight", ".ffn_up.weight", ".ffn_down.weight"]
-            .iter()
-            .any(|suffix| spec.gguf_name.ends_with(suffix))
-}
-
 pub(super) fn arguments(specs: &[TensorSpec], dtype: PrefillDtype) -> Vec<String> {
     if dtype != PrefillDtype::Fp8 {
         return Vec::new();
