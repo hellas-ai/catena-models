@@ -12,14 +12,429 @@ use crate::{
         generated_multimodal_source, runtime_sources,
     },
     checkpoint::{Checkpoint, GgufDtype, TensorView, read_gguf_model_config},
+    harness::{
+        Executor,
+        local::{self, Loaded, Local},
+        text::{self, Text},
+    },
     hfhub::HubCheckpoint,
     lfm3_checkpoint::Lfm3Weights,
     qwen_checkpoint::QwenWeights,
-    spec::{ModelArchitecture, ModelConfig, TensorSpec, weight_specs},
+    spec::{ModelArchitecture, ModelConfig, TensorSpec, WeightDtype, weight_specs},
 };
 
-/// Loaded text-model runtime and GPU-visible checkpoint weights.
-pub struct Model {
+/// A loaded text model. Plain GGUF Qwen3, Qwen3.5 and LFM3 checkpoints run
+/// as [`harness`](crate::harness) plans on a local executor. Formats whose
+/// weights still need host-side transforms (safetensors, Qwen4 GGUF) and
+/// image-conditioned models use the direct path until those transforms are
+/// device setup entries.
+pub struct Model(Engine);
+
+enum Engine {
+    Harness(Harness),
+    Legacy(Legacy),
+}
+
+struct Harness {
+    text: Text,
+    local: Local,
+    program: Loaded,
+    parameter_count: usize,
+    weight_byte_len: usize,
+    identity: Arc<()>,
+}
+
+impl Harness {
+    fn open(
+        path: &Path,
+        config: ModelConfig,
+        full: Option<&ModelConfig>,
+        options: InferenceOptions,
+        dialect: GpuDialect,
+    ) -> Result<Self> {
+        let text = Text::open_gguf(path, config, full, options)?;
+        // Tensors are named by file name within the shards' directory.
+        let dir = if path.is_dir() {
+            path
+        } else {
+            path.parent().unwrap_or(Path::new(""))
+        };
+        let local = Local::new(local::Checkpoint::new(dir), dialect)?;
+        let program = local.load(text.program())?;
+        local.prepare(text.weights())?;
+        let mut physical = HashSet::new();
+        let (mut parameter_count, mut weight_byte_len) = (0, 0);
+        for spec in weight_specs(text.config())? {
+            if physical.insert(spec.gguf_name.clone()) {
+                let elements = spec.element_count();
+                parameter_count += elements;
+                weight_byte_len += elements * if spec.dtype == WeightDtype::F32 { 4 } else { 2 };
+            }
+        }
+        Ok(Self {
+            text,
+            local,
+            program,
+            parameter_count,
+            weight_byte_len,
+            identity: Arc::new(()),
+        })
+    }
+}
+
+impl Model {
+    pub fn load(model: &str) -> Result<Self> {
+        Self::load_hf_with_options(model, InferenceOptions::default())
+    }
+
+    /// Resolve an HF name through hf-hub, including all checkpoint shards.
+    pub fn load_hf_with_options(model: &str, options: InferenceOptions) -> Result<Self> {
+        Self::load_checkpoint_with_options(&crate::hfhub::download_model(model)?, options)
+    }
+
+    pub fn load_checkpoint_with_options(
+        checkpoint: &HubCheckpoint,
+        options: InferenceOptions,
+    ) -> Result<Self> {
+        match checkpoint {
+            HubCheckpoint::Gguf(gguf) => Self::load_gguf_with_options(&gguf.primary, options),
+            HubCheckpoint::GgufPrefix { gguf, config, full } => Self::gguf(
+                &gguf.primary,
+                options,
+                configured_gpu_dialect()?,
+                Some((config, full)),
+            ),
+            HubCheckpoint::Safetensors { path, config }
+                if config.architecture == ModelArchitecture::Lfm3 =>
+            {
+                Legacy::load_lfm3_safetensors(path, config, options, false).map(Self::legacy)
+            }
+            HubCheckpoint::Safetensors { path, config } => {
+                Legacy::load_qwen_safetensors(path, config, options, false).map(Self::legacy)
+            }
+        }
+    }
+
+    pub fn load_checkpoint_with_multimodal_options(
+        checkpoint: &HubCheckpoint,
+        options: InferenceOptions,
+    ) -> Result<Self> {
+        Legacy::load_checkpoint_with_multimodal_options(checkpoint, options).map(Self::legacy)
+    }
+
+    pub fn load_gguf(gguf_path: impl AsRef<Path>) -> Result<Self> {
+        Self::load_gguf_with_options(gguf_path, InferenceOptions::default())
+    }
+
+    pub fn load_gguf_with_options(
+        gguf_path: impl AsRef<Path>,
+        options: InferenceOptions,
+    ) -> Result<Self> {
+        Self::load_gguf_with_options_and_dialect(gguf_path, options, configured_gpu_dialect()?)
+    }
+
+    pub fn load_gguf_with_options_and_dialect(
+        gguf_path: impl AsRef<Path>,
+        options: InferenceOptions,
+        dialect: GpuDialect,
+    ) -> Result<Self> {
+        Self::gguf(gguf_path.as_ref(), options, dialect, None)
+    }
+
+    /// Compile the additional embedding-input entrypoint for image-conditioned sessions.
+    pub fn load_gguf_with_multimodal_options(
+        gguf_path: impl AsRef<Path>,
+        options: InferenceOptions,
+    ) -> Result<Self> {
+        Self::load_gguf_with_multimodal_options_and_dialect(
+            gguf_path,
+            options,
+            configured_gpu_dialect()?,
+        )
+    }
+
+    pub fn load_gguf_with_multimodal_options_and_dialect(
+        gguf_path: impl AsRef<Path>,
+        options: InferenceOptions,
+        dialect: GpuDialect,
+    ) -> Result<Self> {
+        Legacy::load_gguf_impl(gguf_path.as_ref(), options, dialect, true, None).map(Self::legacy)
+    }
+
+    /// Qwen4 gathers its n-gram rows on the host, so it stays on the direct path.
+    fn gguf(
+        path: &Path,
+        options: InferenceOptions,
+        dialect: GpuDialect,
+        prefix: Option<(&ModelConfig, &ModelConfig)>,
+    ) -> Result<Self> {
+        let config = match prefix {
+            Some((config, _)) => config.clone(),
+            None => read_gguf_model_config(path)?,
+        };
+        if config.qwen4.is_some() {
+            return Legacy::load_gguf_impl(path, options, dialect, false, prefix).map(Self::legacy);
+        }
+        let full = prefix.map(|(_, full)| full);
+        Ok(Self(Engine::Harness(Harness::open(
+            path, config, full, options, dialect,
+        )?)))
+    }
+
+    fn legacy(model: Legacy) -> Self {
+        Self(Engine::Legacy(model))
+    }
+
+    pub fn config(&self) -> &ModelConfig {
+        match &self.0 {
+            Engine::Harness(h) => h.text.config(),
+            Engine::Legacy(l) => &l.config,
+        }
+    }
+
+    pub fn display_name(&self) -> &str {
+        let config = self.config();
+        config
+            .model_name
+            .as_deref()
+            .unwrap_or(match config.architecture {
+                ModelArchitecture::Lfm3 => "LFM3 text",
+                ModelArchitecture::Qwen3Dense => "Qwen3 dense",
+                ModelArchitecture::Qwen35Dense => "Qwen3.5 dense",
+                ModelArchitecture::Qwen35Moe => "Qwen3.5/3.6 MoE",
+                ModelArchitecture::Qwen4Moe => "Qwen4 MoE",
+            })
+    }
+
+    pub fn parameter_count(&self) -> usize {
+        match &self.0 {
+            Engine::Harness(h) => h.parameter_count,
+            Engine::Legacy(l) => l.parameter_count,
+        }
+    }
+
+    pub fn weight_byte_len(&self) -> usize {
+        match &self.0 {
+            Engine::Harness(h) => h.weight_byte_len,
+            Engine::Legacy(l) => l.weight_byte_len,
+        }
+    }
+
+    pub fn is_decision(&self) -> bool {
+        match &self.0 {
+            Engine::Harness(h) => h.text.is_decision(),
+            Engine::Legacy(l) => l.is_decision(),
+        }
+    }
+
+    pub fn gpu_dialect(&self) -> GpuDialect {
+        match &self.0 {
+            Engine::Harness(h) => h.local.dialect(),
+            Engine::Legacy(l) => l.dialect,
+        }
+    }
+
+    /// Run a full prefill and return final-position vocabulary logits.
+    pub fn logits(&self, tokens: &[u64]) -> Result<Vec<f32>> {
+        let mut session = self.session(tokens.len())?;
+        session.prefill_logits(tokens)
+    }
+
+    pub fn next_token(&self, tokens: &[u64]) -> Result<u64> {
+        let mut session = self.session(tokens.len())?;
+        session.prefill_next_token(tokens)
+    }
+
+    pub fn session(&self, capacity: usize) -> Result<Session<'_>> {
+        Ok(Session(match &self.0 {
+            Engine::Harness(h) => SessionEngine::Harness {
+                session: h.text.session(&h.local, &h.program, capacity)?,
+                model: h,
+            },
+            Engine::Legacy(l) => SessionEngine::Legacy(l.session(capacity)?),
+        }))
+    }
+
+    /// Restore an independent GPU copy; the immutable checkpoint remains reusable.
+    pub fn resume_checkpoint(&self, checkpoint: &SessionCheckpoint) -> Result<Session<'_>> {
+        Ok(Session(match (&self.0, &checkpoint.0) {
+            (Engine::Harness(h), CheckpointEngine::Harness { identity, state })
+                if Arc::ptr_eq(&h.identity, identity) =>
+            {
+                SessionEngine::Harness {
+                    session: h.text.resume(&h.local, &h.program, state)?,
+                    model: h,
+                }
+            }
+            (Engine::Legacy(l), CheckpointEngine::Legacy(state)) => {
+                SessionEngine::Legacy(l.resume_checkpoint(state)?)
+            }
+            _ => anyhow::bail!("session checkpoint belongs to another loaded model"),
+        }))
+    }
+}
+
+/// Immutable, owned GPU state. Includes KV, recurrence, convolution and workspaces.
+/// Checkpoints can outlive sessions, but can only be resumed by their original model.
+pub struct SessionCheckpoint(CheckpointEngine);
+
+enum CheckpointEngine {
+    Harness {
+        identity: Arc<()>,
+        state: text::Checkpoint<Local>,
+    },
+    Legacy(LegacyCheckpoint),
+}
+
+impl SessionCheckpoint {
+    pub fn position(&self) -> usize {
+        match &self.0 {
+            CheckpointEngine::Harness { state, .. } => state.position(),
+            CheckpointEngine::Legacy(state) => state.position(),
+        }
+    }
+    pub fn capacity(&self) -> usize {
+        match &self.0 {
+            CheckpointEngine::Harness { state, .. } => state.capacity(),
+            CheckpointEngine::Legacy(state) => state.capacity(),
+        }
+    }
+    pub fn byte_len(&self) -> u64 {
+        match &self.0 {
+            CheckpointEngine::Harness { state, .. } => state.byte_len(),
+            CheckpointEngine::Legacy(state) => state.byte_len(),
+        }
+    }
+}
+
+/// Opaque, persistent model state for one generation sequence.
+pub struct Session<'model>(SessionEngine<'model>);
+
+enum SessionEngine<'model> {
+    Harness {
+        session: text::Session<'model, Local>,
+        model: &'model Harness,
+    },
+    Legacy(LegacySession<'model>),
+}
+
+/// Forward a session call to whichever path the model runs on.
+macro_rules! each {
+    ($session:expr, $s:ident => $call:expr) => {
+        match $session {
+            SessionEngine::Harness { session: $s, .. } => Ok($call?),
+            SessionEngine::Legacy($s) => $call,
+        }
+    };
+}
+
+impl<'model> Session<'model> {
+    /// Freeze this session without copying or retaining a borrow of the model.
+    pub fn into_checkpoint(self) -> Result<SessionCheckpoint> {
+        Ok(SessionCheckpoint(match self.0 {
+            SessionEngine::Harness { session, model } => CheckpointEngine::Harness {
+                identity: model.identity.clone(),
+                state: session.into_checkpoint()?,
+            },
+            SessionEngine::Legacy(session) => CheckpointEngine::Legacy(session.into_checkpoint()?),
+        }))
+    }
+
+    /// Append a nonempty prefill batch at the current position, including position zero.
+    pub fn append_next_token(&mut self, tokens: &[u64]) -> Result<u64> {
+        each!(&mut self.0, s => s.append_next_token(tokens))
+    }
+
+    /// Append a nonempty prefill batch and read final-position logits.
+    pub fn append_logits(&mut self, tokens: &[u64]) -> Result<Vec<f32>> {
+        each!(&mut self.0, s => s.append_logits(tokens))
+    }
+
+    pub fn position(&self) -> usize {
+        match &self.0 {
+            SessionEngine::Harness { session, .. } => session.position(),
+            SessionEngine::Legacy(session) => session.position(),
+        }
+    }
+
+    pub fn capacity(&self) -> usize {
+        match &self.0 {
+            SessionEngine::Harness { session, .. } => session.capacity(),
+            SessionEngine::Legacy(session) => session.capacity(),
+        }
+    }
+
+    pub fn prefill_logits(&mut self, tokens: &[u64]) -> Result<Vec<f32>> {
+        each!(&mut self.0, s => s.prefill_logits(tokens))
+    }
+
+    pub fn decode_logits(&mut self, token: u64) -> Result<Vec<f32>> {
+        each!(&mut self.0, s => s.decode_logits(token))
+    }
+
+    pub fn prefill_next_token(&mut self, tokens: &[u64]) -> Result<u64> {
+        each!(&mut self.0, s => s.prefill_next_token(tokens))
+    }
+
+    pub fn decode_next_token(&mut self, token: u64) -> Result<u64> {
+        each!(&mut self.0, s => s.decode_next_token(token))
+    }
+
+    /// Decode from `token`, emitting each next token until `emit` declines
+    /// one or `max_new` are emitted. Every emitted token but the last is
+    /// appended; the last is the next to decode, as from
+    /// [`Session::decode_next_token`].
+    pub fn generate(
+        &mut self,
+        token: u64,
+        max_new: u64,
+        emit: &mut dyn FnMut(u64) -> bool,
+    ) -> Result<()> {
+        match &mut self.0 {
+            SessionEngine::Harness { session, .. } => Ok(session.generate(token, max_new, emit)?),
+            SessionEngine::Legacy(session) => {
+                let mut token = token;
+                for _ in 0..max_new {
+                    token = session.decode_next_token(token)?;
+                    if !emit(token) {
+                        break;
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub fn prefill_multimodal_logits(
+        &mut self,
+        prompt: &crate::vision::PreparedMultimodalPrompt,
+    ) -> Result<Vec<f32>> {
+        self.legacy()?.prefill_multimodal_logits(prompt)
+    }
+
+    pub fn prefill_multimodal_next_token(
+        &mut self,
+        prompt: &crate::vision::PreparedMultimodalPrompt,
+    ) -> Result<u64> {
+        self.legacy()?.prefill_multimodal_next_token(prompt)
+    }
+
+    /// Image prompts need a model loaded with multimodal options, which
+    /// always takes the direct path.
+    fn legacy(&mut self) -> Result<&mut LegacySession<'model>> {
+        match &mut self.0 {
+            SessionEngine::Legacy(session) => Ok(session),
+            SessionEngine::Harness { .. } => {
+                anyhow::bail!("image inputs require a model loaded with multimodal options")
+            }
+        }
+    }
+}
+
+/// The direct path: a compiled program and checkpoint weights prepared on the
+/// host, for formats whose weights still need host-side transforms and for
+/// image prompts.
+struct Legacy {
     runtime: Runtime,
     artifact: Artifact,
     weights: ModelWeights,
@@ -106,48 +521,19 @@ impl ModelWeights {
     }
 }
 
-impl Model {
-    pub fn load(model: &str) -> Result<Self> {
-        Self::load_hf_with_options(model, InferenceOptions::default())
-    }
-
-    /// Resolve an HF name through hf-hub, including all checkpoint shards.
-    pub fn load_hf_with_options(model: &str, options: InferenceOptions) -> Result<Self> {
-        Self::load_checkpoint_with_options(&crate::hfhub::download_model(model)?, options)
-    }
-
-    pub fn load_checkpoint_with_options(
+impl Legacy {
+    fn load_checkpoint_with_multimodal_options(
         checkpoint: &HubCheckpoint,
         options: InferenceOptions,
     ) -> Result<Self> {
         match checkpoint {
-            HubCheckpoint::Gguf(gguf) => Self::load_gguf_with_options(&gguf.primary, options),
-            HubCheckpoint::GgufPrefix { gguf, config, full } => Self::load_gguf_impl(
+            HubCheckpoint::Gguf(gguf) => Self::load_gguf_impl(
                 &gguf.primary,
                 options,
                 configured_gpu_dialect()?,
-                false,
-                Some((config, full)),
+                true,
+                None,
             ),
-            HubCheckpoint::Safetensors { path, config }
-                if config.architecture == ModelArchitecture::Lfm3 =>
-            {
-                Self::load_lfm3_safetensors(path, config, options, false)
-            }
-            HubCheckpoint::Safetensors { path, config } => {
-                Self::load_qwen_safetensors(path, config, options, false)
-            }
-        }
-    }
-
-    pub fn load_checkpoint_with_multimodal_options(
-        checkpoint: &HubCheckpoint,
-        options: InferenceOptions,
-    ) -> Result<Self> {
-        match checkpoint {
-            HubCheckpoint::Gguf(gguf) => {
-                Self::load_gguf_with_multimodal_options(&gguf.primary, options)
-            }
             HubCheckpoint::GgufPrefix { gguf, config, full } if config.qwen4.is_some() => {
                 Self::load_gguf_impl(
                     &gguf.primary,
@@ -231,45 +617,6 @@ impl Model {
                 Ok((ModelWeights::Lfm3Safetensors(weights), bytes))
             },
         )
-    }
-
-    pub fn load_gguf(gguf_path: impl AsRef<Path>) -> Result<Self> {
-        Self::load_gguf_with_options(gguf_path, InferenceOptions::default())
-    }
-
-    pub fn load_gguf_with_options(
-        gguf_path: impl AsRef<Path>,
-        options: InferenceOptions,
-    ) -> Result<Self> {
-        Self::load_gguf_with_options_and_dialect(gguf_path, options, configured_gpu_dialect()?)
-    }
-
-    pub fn load_gguf_with_options_and_dialect(
-        gguf_path: impl AsRef<Path>,
-        options: InferenceOptions,
-        dialect: GpuDialect,
-    ) -> Result<Self> {
-        Self::load_gguf_impl(gguf_path.as_ref(), options, dialect, false, None)
-    }
-
-    /// Compile the additional embedding-input entrypoint for image-conditioned sessions.
-    pub fn load_gguf_with_multimodal_options(
-        gguf_path: impl AsRef<Path>,
-        options: InferenceOptions,
-    ) -> Result<Self> {
-        Self::load_gguf_with_multimodal_options_and_dialect(
-            gguf_path,
-            options,
-            configured_gpu_dialect()?,
-        )
-    }
-
-    pub fn load_gguf_with_multimodal_options_and_dialect(
-        gguf_path: impl AsRef<Path>,
-        options: InferenceOptions,
-        dialect: GpuDialect,
-    ) -> Result<Self> {
-        Self::load_gguf_impl(gguf_path.as_ref(), options, dialect, true, None)
     }
 
     fn load_gguf_impl(
@@ -367,52 +714,21 @@ impl Model {
         })
     }
 
-    pub fn config(&self) -> &ModelConfig {
-        &self.config
-    }
-
-    pub fn display_name(&self) -> &str {
-        self.config
-            .model_name
-            .as_deref()
-            .unwrap_or(match self.config.architecture {
-                ModelArchitecture::Lfm3 => "LFM3 text",
-                ModelArchitecture::Qwen3Dense => "Qwen3 dense",
-                ModelArchitecture::Qwen35Dense => "Qwen3.5 dense",
-                ModelArchitecture::Qwen35Moe => "Qwen3.5/3.6 MoE",
-                ModelArchitecture::Qwen4Moe => "Qwen4 MoE",
-            })
-    }
-
-    pub fn parameter_count(&self) -> usize {
-        self.parameter_count
-    }
-
-    pub fn weight_byte_len(&self) -> usize {
-        self.weight_byte_len
-    }
-
-    pub fn is_decision(&self) -> bool {
+    fn is_decision(&self) -> bool {
         self.config
             .lfm3
             .as_ref()
             .is_some_and(|l| !l.causal_attention)
     }
 
-    /// Run a full prefill and return final-position vocabulary logits.
-    pub fn logits(&self, tokens: &[u64]) -> Result<Vec<f32>> {
-        let mut session = self.session(tokens.len())?;
-        session.prefill_logits(tokens)
-    }
-
-    pub fn session(&self, capacity: usize) -> Result<Session<'_>> {
+    pub fn session(&self, capacity: usize) -> Result<LegacySession<'_>> {
         ensure!(capacity > 0, "cache capacity must be non-zero");
         ensure!(
             capacity <= self.config.max_position_embeddings,
             "cache capacity {capacity} exceeds the model maximum {}",
             self.config.max_position_embeddings
         );
-        Ok(Session {
+        Ok(LegacySession {
             model: self,
             state: Some(self.initial_state(capacity)?),
             position: 0,
@@ -423,7 +739,7 @@ impl Model {
     }
 
     /// Restore an independent GPU copy; the immutable checkpoint remains reusable.
-    pub fn resume_checkpoint(&self, checkpoint: &SessionCheckpoint) -> Result<Session<'_>> {
+    pub fn resume_checkpoint(&self, checkpoint: &LegacyCheckpoint) -> Result<LegacySession<'_>> {
         ensure!(
             Arc::ptr_eq(&self.identity, &checkpoint.identity),
             "session checkpoint belongs to another loaded model"
@@ -453,7 +769,7 @@ impl Model {
                 }
             })
             .collect::<Result<Vec<_>>>()?;
-        Ok(Session {
+        Ok(LegacySession {
             model: self,
             state: Some(state),
             position: checkpoint.position,
@@ -571,10 +887,6 @@ impl Model {
         Ok((state, logits_output, *next_token))
     }
 
-    pub fn gpu_dialect(&self) -> GpuDialect {
-        self.dialect
-    }
-
     fn insert_image(
         &self,
         hidden: MemOwn,
@@ -643,11 +955,6 @@ impl Model {
             self.config.vocabulary_size,
         )
     }
-
-    pub fn next_token(&self, tokens: &[u64]) -> Result<u64> {
-        let mut session = self.session(tokens.len())?;
-        session.prefill_next_token(tokens)
-    }
 }
 
 pub fn configured_gpu_dialect() -> Result<GpuDialect> {
@@ -666,7 +973,7 @@ pub fn configured_gpu_dialect() -> Result<GpuDialect> {
 
 /// Immutable, owned GPU state. Includes KV, recurrence, convolution and workspaces.
 /// Checkpoints can outlive sessions, but can only be resumed by their original model.
-pub struct SessionCheckpoint {
+struct LegacyCheckpoint {
     identity: Arc<()>,
     state: Vec<MemOwn>,
     position: usize,
@@ -675,7 +982,7 @@ pub struct SessionCheckpoint {
     ngram_history: [u64; 2],
 }
 
-impl SessionCheckpoint {
+impl LegacyCheckpoint {
     pub fn position(&self) -> usize {
         self.position
     }
@@ -688,8 +995,8 @@ impl SessionCheckpoint {
 }
 
 /// Opaque, persistent model state for one generation sequence.
-pub struct Session<'model> {
-    model: &'model Model,
+struct LegacySession<'model> {
+    model: &'model Legacy,
     state: Option<Vec<MemOwn>>,
     position: usize,
     capacity: usize,
@@ -697,14 +1004,14 @@ pub struct Session<'model> {
     ngram_history: [u64; 2],
 }
 
-impl Session<'_> {
+impl LegacySession<'_> {
     /// Freeze this session without copying or retaining a borrow of the model.
-    pub fn into_checkpoint(mut self) -> Result<SessionCheckpoint> {
+    pub fn into_checkpoint(mut self) -> Result<LegacyCheckpoint> {
         ensure!(
             !self.model.is_decision(),
             "decision models cannot cache prompt prefixes"
         );
-        Ok(SessionCheckpoint {
+        Ok(LegacyCheckpoint {
             identity: self.model.identity.clone(),
             state: self
                 .state

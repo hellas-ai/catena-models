@@ -10,10 +10,12 @@ use super::{
 };
 use crate::{
     catena::{InferenceOptions, PrefillDtype, generated_model_source_for_options},
+    checkpoint::tensor_paths,
     spec::{ModelArchitecture, ModelConfig, WeightDtype, weight_specs},
 };
 use anyhow::{Context, ensure};
 use safetensors::Dtype;
+use std::path::Path;
 
 const INIT: &str = "qwen3.init";
 const APPEND: &str = "qwen3";
@@ -70,6 +72,47 @@ impl Text {
         Self::with_weights(config, weights, options)
     }
 
+    /// Open the local GGUF at `path`: one file, a shard of a set, or a
+    /// directory of shards, checked as the direct loader checks them. `full`
+    /// is the complete model when `config` keeps only its leading layers.
+    /// Tensors are named by file name, so shards must share a directory.
+    pub fn open_gguf(
+        path: &Path,
+        config: ModelConfig,
+        full: Option<&ModelConfig>,
+        options: InferenceOptions,
+    ) -> Result<Self> {
+        Ok(Self::build_gguf(path, config, full, options)?)
+    }
+    fn build_gguf(
+        path: &Path,
+        config: ModelConfig,
+        full: Option<&ModelConfig>,
+        options: InferenceOptions,
+    ) -> anyhow::Result<Self> {
+        validate(&config, options)?;
+        let specs = weight_specs(&config)?;
+        let paths = tensor_paths(path, &config, full, &specs)?;
+        let weights = specs
+            .iter()
+            .zip(&paths)
+            .map(|(spec, path)| {
+                let file = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .with_context(|| format!("GGUF path {} has no file name", path.display()))?;
+                ensure!(
+                    path.parent() == paths[0].parent(),
+                    "GGUF shards must share a directory"
+                );
+                Ok(Tensor {
+                    file: file.to_owned(),
+                    name: spec.gguf_name.clone(),
+                })
+            })
+            .collect::<anyhow::Result<_>>()?;
+        Self::with_weights(config, weights, options)
+    }
     /// `weights` are the tensors of `weight_specs(&config)`, in order.
     fn with_weights(
         config: ModelConfig,

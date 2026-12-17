@@ -293,6 +293,31 @@ impl Checkpoint {
     }
 }
 
+/// The shard holding each of `specs`, after the inventory, shape and dtype
+/// checks of loading. A prefix model is checked against its `full` model.
+pub(crate) fn tensor_paths(
+    path: &Path,
+    config: &ModelConfig,
+    full: Option<&ModelConfig>,
+    specs: &[TensorSpec],
+) -> Result<Vec<PathBuf>> {
+    let files = open_gguf_files(path)?;
+    let inventory = match full {
+        Some(full) => validate_files(&files, &weight_specs(full)?, Some(full), &[])?,
+        None => validate_files(&files, specs, Some(config), &[])?,
+    };
+    specs
+        .iter()
+        .map(|spec| {
+            let &index = inventory
+                .get(&spec.gguf_name)
+                .with_context(|| format!("GGUF is missing {}", spec.gguf_name))?;
+            files[index].tensor_view(spec, index)?;
+            Ok(files[index].path.clone())
+        })
+        .collect()
+}
+
 fn open_gguf_files(path: &Path) -> Result<Vec<GgufFile>> {
     resolve_gguf_paths(path)?
         .iter()
