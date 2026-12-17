@@ -46,6 +46,7 @@ impl Text {
         options: InferenceOptions,
     ) -> Result<Self> {
         supported(&config, options)?;
+        gguf_prefill(options)?;
         Ok(Self::build(config, file, tensors, options)?)
     }
     fn build(
@@ -89,6 +90,7 @@ impl Text {
         options: InferenceOptions,
     ) -> Result<Self> {
         supported(&config, options)?;
+        gguf_prefill(options)?;
         Ok(Self::build_gguf(path, config, full, options)?)
     }
     fn build_gguf(
@@ -131,7 +133,8 @@ impl Text {
     ) -> Result<Self> {
         supported(&config, options)?;
         validate(&config, options)?;
-        let setup = hf::setup(&config, checkpoint, tensors)?;
+        let fp8_prefill = options.prefill_dtype == PrefillDtype::Fp8;
+        let setup = hf::setup(&config, checkpoint, tensors, fp8_prefill)?;
         Ok(Self::with_weights(
             config,
             setup.weights,
@@ -413,10 +416,17 @@ fn supported(config: &ModelConfig, options: InferenceOptions) -> Result<()> {
         return Err(Error::Unsupported("Qwen4"));
     }
     match options.prefill_dtype {
-        PrefillDtype::Bf16 => Ok(()),
-        PrefillDtype::Fp8 => Err(Error::Unsupported("FP8 prefill")),
+        PrefillDtype::Bf16 | PrefillDtype::Fp8 => Ok(()),
         PrefillDtype::Nvfp4 => Err(Error::Unsupported("NVFP4 prefill")),
     }
+}
+
+/// FP8 prefill reads FP8 operands that setup makes from safetensors.
+fn gguf_prefill(options: InferenceOptions) -> Result<()> {
+    usage(
+        options.prefill_dtype == PrefillDtype::Bf16,
+        "FP8 prefill requires a safetensors checkpoint",
+    )
 }
 
 /// The model's own checks of `config` and `options`.

@@ -1,9 +1,7 @@
 (def program {{FAMILY}}.element : {{{ARG}} ((cap.own mem) val) (u64 val)} -> 1 =
  ([input out element.]
-{{INDEX}}
- ({[.memory] [.index]} stdlib.models.memory.ref-read-{{INPUT}} [value.])
- ({{VALUE}} [result.])
- ({[.out] [.target] [.result]} stdlib.models.memory.write-{{OUTPUT}})
+{{BODY}}
+ ({[.out] [.target] [.result]} {{WRITE}})
  (unit.elim)
  (unit.intro)
  ))

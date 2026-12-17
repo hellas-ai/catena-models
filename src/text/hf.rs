@@ -9,7 +9,10 @@
 //! once on the device, one weight per call so only that weight's stored
 //! tensors are resident beside the results; every other tensor is passed as
 //! stored.
-use std::{collections::BTreeMap, fmt::Write, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 use anyhow::{Context, anyhow};
 use safetensors::Dtype;
@@ -17,14 +20,11 @@ use safetensors::Dtype;
 use crate::{
     harness::{Arg, Call, Error, Result, Tensor, Tensors},
     hfhub::{SafetensorsIndex, read_json},
-    qwen::{c, call, header, nested_product, pack, unpack},
     qwen_checkpoint::{Fp8Scales, fp8_scales},
-    spec::{ModelConfig, WeightDtype, weight_specs},
+    spec::{LayerType, ModelConfig, TensorSpec, WeightDtype, weight_specs},
 };
 
-const REF: &str = "((cap.ref mem) val)";
-const OWN: &str = "((cap.own mem) val)";
-const U64: &str = "(u64 val)";
+mod hex;
 
 /// What a Qwen safetensors checkpoint stores where: the shard holding each
 /// tensor, and how its FP8 matrices are scaled.
@@ -164,71 +164,13 @@ fn storage(name: &str, dtype: Dtype) -> Result<&'static str> {
     }
 }
 
-/// The entry for one element loop: read the source element the layout
-/// names, apply `value` in F32 where it is not a plain copy, and write the
-/// stored type. It takes the tensor, the [`Layout`] fields and the count.
-fn kernel(entry: &str, value: Value, input: &str, output: &str) -> String {
-    // Only entries are compiled as roots; the loop's own programs are library.
-    let family = format!("stdlib.{entry}");
-    let read = if input == "f32" {
-        "[.value]"
-    } else {
-        "[.value] bf16.to-f32"
-    };
-    let mut expression = match value {
-        Value::Copy if input == output => "[.value]".to_owned(),
-        Value::Copy => read.to_owned(),
-        Value::AddOne => format!(
-            "{{({read}) (const.u32.0x3F800000 u32.bitcast-f32)}} stdlib.models.memory.f32.add"
-        ),
-        Value::NegativeExp => {
-            format!("({read}) stdlib.models.math.exp stdlib.models.memory.f32.negate")
-        }
-    };
-    if output == "bf16" && !(value == Value::Copy && input == output) {
-        expression.push_str(" f32.to-bf16");
-    }
-    let args = [
-        ("memory", REF),
-        ("row", U64),
-        ("prefix", U64),
-        ("block", U64),
-        ("keys", U64),
-        ("replicas", U64),
-        ("stride", U64),
-        ("offset", U64),
-    ];
-    let names: Vec<_> = args.iter().map(|(name, _)| name.to_string()).collect();
-    let types: Vec<_> = args.iter().map(|(_, ty)| ty.to_string()).collect();
-    let mut index = String::new();
-    unpack(&mut index, "input", &names);
-    index.push_str(include_str!("../catena/qwen_weight_index.hex"));
-    let mut s = include_str!("../catena/weight_cast.hex")
-        .replace("{{FAMILY}}", &family)
-        .replace("{{ARG}}", &nested_product(&types))
-        .replace("{{INDEX}}", &index)
-        .replace("{{VALUE}}", &expression)
-        .replace("{{INPUT}}", input)
-        .replace("{{OUTPUT}}", output);
-    let mut inputs = args.to_vec();
-    inputs.push(("count", U64));
-    header(&mut s, entry, &inputs, OWN);
-    pack(&mut s, &names, "view");
-    call(
-        &mut s,
-        &["view", "count", "count"],
-        &format!("{family}.run"),
-        "out",
-    );
-    s.push_str("  [.out]\n ))\n");
-    s
-}
-
-/// Plan the setup of `checkpoint`. NVFP4 checkpoints are refused.
+/// Plan the setup of `checkpoint`, with FP8 prefill operands after the
+/// weights where `fp8_prefill`. NVFP4 checkpoints are refused.
 pub(super) fn setup(
     config: &ModelConfig,
     checkpoint: &Safetensors,
     tensors: &impl Tensors,
+    fp8_prefill: bool,
 ) -> Result<Setup> {
     if checkpoint
         .shards
@@ -237,10 +179,36 @@ pub(super) fn setup(
     {
         return Err(Error::Unsupported("NVFP4 safetensors"));
     }
-    plan(config, checkpoint, tensors)
+    plan(config, checkpoint, tensors, fp8_prefill)
 }
 
-fn plan(config: &ModelConfig, checkpoint: &Safetensors, tensors: &impl Tensors) -> Result<Setup> {
+/// The weights, by index into `weight_specs`, that FP8 prefill also passes
+/// as FP8 bytes and block scales: the projections
+/// `qwen::fp8_projection_indices` names, counted from each layer's first.
+fn prefill_projections(config: &ModelConfig, specs: &[TensorSpec]) -> BTreeSet<usize> {
+    let moe = !config.is_dense();
+    let mut projections = BTreeSet::new();
+    for layer in 0..config.num_layers {
+        let prefix = format!("model.layers.{layer}.");
+        let Some(first) = specs.iter().position(|s| s.name.starts_with(&prefix)) else {
+            continue;
+        };
+        let linear = config.layer_type(layer) == LayerType::LinearAttention;
+        projections.extend(
+            crate::qwen::fp8_projection_indices(moe, linear)
+                .iter()
+                .map(|local| first + local),
+        );
+    }
+    projections
+}
+
+fn plan(
+    config: &ModelConfig,
+    checkpoint: &Safetensors,
+    tensors: &impl Tensors,
+    fp8_prefill: bool,
+) -> Result<Setup> {
     let shards = &checkpoint.shards;
     // Some exported checkpoints repeat the language_model wrapper.
     let mut prefix = "model.".to_owned();
@@ -261,9 +229,18 @@ fn plan(config: &ModelConfig, checkpoint: &Safetensors, tensors: &impl Tensors) 
         kernels: BTreeMap::new(),
         calls: Vec::new(),
     };
+    let specs = weight_specs(config)?;
+    let projections = if fp8_prefill {
+        prefill_projections(config, &specs)
+    } else {
+        BTreeSet::new()
+    };
+    let moe = !config.is_dense();
+    let mut prefill = Vec::new();
+    let mut native = false;
     let mut embedding = None;
     let mut weights = Vec::new();
-    for spec in weight_specs(config)? {
+    for (index, spec) in specs.into_iter().enumerate() {
         if spec.name == "lm_head.weight" && config.output_weight_tied {
             // A tied output head passes the embedding's argument again.
             weights.push(
@@ -279,8 +256,18 @@ fn plan(config: &ModelConfig, checkpoint: &Safetensors, tensors: &impl Tensors) 
         if let Some((layer, projection)) = name.rsplit_once(".mlp.experts.") {
             let first = checkpoint_name(&spec.sources[0].name);
             if shards.contains_key(&first) {
-                let sources = spec.sources.iter().map(|s| checkpoint_name(&s.name));
-                weights.push(setup.pack(sources.collect(), &spec.sources[0].shape)?);
+                let sources: Vec<_> = spec
+                    .sources
+                    .iter()
+                    .map(|s| checkpoint_name(&s.name))
+                    .collect();
+                let shape = &spec.sources[0].shape;
+                weights.push(setup.pack(sources.clone(), shape)?);
+                if projections.contains(&index) {
+                    let matrices = Matrices::separate(&setup, sources, shape)?;
+                    native |= matrices.input == "fp8";
+                    prefill.extend(setup.prefill(matrices)?);
+                }
                 continue;
             }
             // Fused checkpoints store each expert's gate and up halves together.
@@ -323,6 +310,7 @@ fn plan(config: &ModelConfig, checkpoint: &Safetensors, tensors: &impl Tensors) 
             file: file.clone(),
             name,
         };
+        let projection = projections.contains(&index).then(|| tensor.clone());
         // Device reads of BF16 pairs need 4-byte aligned ranges.
         let arg = if input == "fp8" {
             if value != Value::Copy || output != "bf16" || layout.is_some_and(|l| l.stride != l.row)
@@ -361,13 +349,120 @@ fn plan(config: &ModelConfig, checkpoint: &Safetensors, tensors: &impl Tensors) 
             embedding = Some(arg.clone());
         }
         weights.push(arg);
+        if let Some(tensor) = projection {
+            native |= input == "fp8";
+            if input == "fp8" || moe {
+                let experts = if spec.name.contains(".mlp.experts.") {
+                    config.num_experts
+                } else {
+                    1
+                };
+                let matrices =
+                    Matrices::views(&setup, tensor, input, &spec.shape, experts, layout)?;
+                prefill.extend(setup.prefill(matrices)?);
+            } else {
+                // Dense BF16 projections are quantized as they are used.
+                prefill.extend([Arg::Zeroed(0), Arg::Zeroed(0)]);
+            }
+        }
     }
+    if fp8_prefill && !moe && !native {
+        return Err(anyhow!("FP8 prefill of a dense model requires an FP8 checkpoint").into());
+    }
+    weights.extend(prefill);
     let Planner { kernels, calls, .. } = setup;
     Ok(Setup {
         source: kernels.into_values().collect(),
         calls,
         weights,
     })
+}
+
+/// The matrices of one projection that FP8 prefill reads: each expert's
+/// tensor (with FP8 scales) and the offset of its first element, read by
+/// `layout`, each `rows` by `columns`.
+struct Matrices {
+    experts: Vec<(Tensor, Option<Tensor>, usize)>,
+    input: &'static str,
+    layout: Layout,
+    rows: usize,
+    columns: usize,
+}
+
+impl Matrices {
+    /// One matrix per expert, each its own tensor of `shape`.
+    fn separate<T: Tensors>(
+        planner: &Planner<'_, T>,
+        names: Vec<String>,
+        shape: &[usize],
+    ) -> Result<Self> {
+        let &[rows, columns] = shape else {
+            return Err(anyhow!("expert matrices must be matrices, not {shape:?}").into());
+        };
+        let mut experts = Vec::new();
+        let mut input = "bf16";
+        for name in names {
+            let file = planner.file(&name)?;
+            input = storage(&name, planner.tensors.tensor(file, &name, shape)?)?;
+            let scales = if input == "fp8" {
+                Some(planner.scales(&name, shape)?.0)
+            } else {
+                None
+            };
+            let tensor = Tensor {
+                file: file.to_owned(),
+                name,
+            };
+            experts.push((tensor, scales, 0));
+        }
+        Ok(Self {
+            experts,
+            input,
+            layout: Layout::identity(rows * columns),
+            rows,
+            columns,
+        })
+    }
+
+    /// `experts` matrices of `tensor`, the weight `shape` describes, read
+    /// by `layout`: a run of rows per expert, or one matrix.
+    fn views<T: Tensors>(
+        planner: &Planner<'_, T>,
+        tensor: Tensor,
+        input: &'static str,
+        shape: &[usize],
+        experts: usize,
+        layout: Option<Layout>,
+    ) -> Result<Self> {
+        let &[.., rows, columns] = shape else {
+            return Err(anyhow!("{}: projections are matrices", tensor.name).into());
+        };
+        let count = rows * columns;
+        let scales = if input == "fp8" {
+            Some(planner.scales(&tensor.name, shape)?.0)
+        } else {
+            None
+        };
+        let (layout, offsets) = if experts == 1 {
+            let layout = layout.unwrap_or(Layout::identity(count));
+            (layout, vec![layout.offset])
+        } else {
+            // A fused expert reads one run of rows at its stride.
+            let (stride, offset) = layout.map_or((count, 0), |l| (l.stride, l.offset));
+            let offsets = (0..experts).map(|e| e * stride + offset).collect();
+            (Layout::identity(count), offsets)
+        };
+        Ok(Self {
+            experts: offsets
+                .into_iter()
+                .map(|offset| (tensor.clone(), scales.clone(), offset))
+                .collect(),
+            input,
+            layout,
+            rows,
+            columns,
+        })
+    }
 }
 
 /// The setup calls of one checkpoint and the entries they use.
@@ -379,6 +474,123 @@ struct Planner<'a, T> {
 }
 
 impl<T: Tensors> Planner<'_, T> {
+    fn file(&self, name: &str) -> Result<&str> {
+        Ok(self
+            .checkpoint
+            .shards
+            .get(name)
+            .with_context(|| format!("checkpoint has no tensor {name}"))?)
+    }
+
+    /// Include a library program once.
+    fn library(&mut self, (name, source): (&str, &str)) {
+        self.kernels
+            .entry(name.to_owned())
+            .or_insert_with(|| source.to_owned());
+    }
+
+    /// The FP8 prefill operands of one projection: its bytes and its scales.
+    fn prefill(&mut self, matrices: Matrices) -> Result<[Arg; 2]> {
+        let Matrices {
+            experts,
+            input,
+            layout,
+            rows,
+            columns,
+        } = matrices;
+        let fp8 = input == "fp8";
+        let name = &experts[0].0.name;
+        if fp8 {
+            match self.checkpoint.fp8 {
+                Some(Fp8Scales::Block([128, 128])) => {}
+                Some(Fp8Scales::Channel) => {
+                    return Err(Error::Usage(
+                        "compressed-tensors checkpoints need BF16 prefill",
+                    ));
+                }
+                _ => return Err(anyhow!("{name}: FP8 prefill needs 128x128 weight blocks").into()),
+            }
+            // Whole-head reorders keep the checkpoint's quantization blocks.
+            let unit = if layout.row == rows * columns {
+                128 * columns
+            } else {
+                128
+            };
+            if layout.keys * layout.replicas > 1
+                && !(layout.prefix.is_multiple_of(unit) && layout.block.is_multiple_of(unit))
+            {
+                return Err(anyhow!("{name}: the head reorder splits FP8 weight blocks").into());
+            }
+        } else if input != "bf16" {
+            return Err(anyhow!("{name}: FP8 prefill quantizes BF16 matrices, not {input}").into());
+        }
+        let padded_rows = rows.next_multiple_of(128);
+        let padded_columns = columns.next_multiple_of(128);
+        let blocks = padded_columns / 128;
+        let expert_blocks = padded_rows / 128 * blocks;
+        let words = padded_rows * padded_columns / 4;
+        let n = experts.len();
+        let scale_entry = format!("qwen.prefill.scales-{input}-{n}");
+        let byte_entry = format!("qwen.prefill.bytes-{input}-{n}");
+        if !self.kernels.contains_key(&scale_entry) {
+            let (scales, bytes) = hex::prefill_kernels(&scale_entry, &byte_entry, n, input);
+            self.kernels.insert(scale_entry.clone(), scales);
+            self.kernels.insert(byte_entry.clone(), bytes);
+        }
+        self.library(hex::SOURCE);
+        if fp8 {
+            self.library(hex::FP8);
+        }
+        let Layout {
+            row,
+            prefix,
+            block,
+            keys,
+            replicas,
+            stride,
+            ..
+        } = layout;
+        let numbers = |list: &[usize]| list.iter().map(|&n| Arg::U64(n as u64)).collect::<Vec<_>>();
+        let mut args = Vec::new();
+        for (tensor, scales, offset) in &experts {
+            args.push(Arg::Tensor(tensor.clone()));
+            args.extend(scales.clone().map(Arg::Tensor));
+            args.push(Arg::U64(*offset as u64));
+        }
+        args.extend(numbers(&[
+            row, prefix, block, keys, replicas, stride, rows, columns, blocks,
+        ]));
+        if fp8 {
+            args.extend(numbers(&[columns.div_ceil(128)]));
+        }
+        args.extend(numbers(&[expert_blocks]));
+        let scales = self.call(scale_entry, args);
+        let mut args = Vec::new();
+        for (tensor, _, offset) in &experts {
+            args.extend([Arg::Tensor(tensor.clone()), Arg::U64(*offset as u64)]);
+        }
+        if !fp8 {
+            args.push(scales.clone());
+        }
+        args.extend(numbers(&[
+            row,
+            prefix,
+            block,
+            keys,
+            replicas,
+            stride,
+            rows,
+            columns,
+            padded_columns,
+        ]));
+        if !fp8 {
+            args.extend(numbers(&[blocks, expert_blocks]));
+        }
+        args.extend(numbers(&[words]));
+        let bytes = self.call(byte_entry, args);
+        Ok([bytes, scales])
+    }
+
     /// Bind the next setup slot with `call`.
     fn call(&mut self, entry: String, args: Vec<Arg>) -> Arg {
         let slot = format!("weight-{}", self.calls.len());
@@ -408,9 +620,10 @@ impl<T: Tensors> Planner<'_, T> {
                 Value::NegativeExp => "negative-exp",
             }
         );
+        self.library(hex::SOURCE);
         self.kernels
             .entry(entry.clone())
-            .or_insert_with(|| kernel(&entry, value, input, output));
+            .or_insert_with(|| hex::kernel(&entry, value, input, output));
         let Layout {
             row,
             prefix,
@@ -476,10 +689,11 @@ impl<T: Tensors> Planner<'_, T> {
     ) -> Result<Arg> {
         let (scales, numbers) = self.scales(&tensor.name, shape)?;
         let entry = "qwen.weights.fp8".to_owned();
-        self.fp8_decode();
+        self.library(hex::SOURCE);
+        self.library(hex::FP8);
         self.kernels
             .entry(entry.clone())
-            .or_insert_with(|| fp8_kernel(&entry));
+            .or_insert_with(|| hex::fp8_kernel(&entry));
         let Layout {
             row,
             prefix,
@@ -498,12 +712,6 @@ impl<T: Tensors> Planner<'_, T> {
             .chain(numbers.map(|n| Arg::U64(n as u64)))
             .collect();
         Ok(self.call(entry, args))
-    }
-
-    fn fp8_decode(&mut self) {
-        self.kernels
-            .entry("stdlib.qwen.weights.fp8-decode".into())
-            .or_insert_with(|| include_str!("../catena/qwen_fp8.hex").into());
     }
 
     /// Stack the expert matrices `names`, each of `shape`, in order, as BF16.
@@ -549,11 +757,12 @@ impl<T: Tensors> Planner<'_, T> {
         };
         let entry = format!("qwen.weights.pack-{experts}-{input}");
         if fp8.is_some() {
-            self.fp8_decode();
+            self.library(hex::SOURCE);
+            self.library(hex::FP8);
         }
         self.kernels
             .entry(entry.clone())
-            .or_insert_with(|| pack_kernel(&entry, experts, input));
+            .or_insert_with(|| hex::pack_kernel(&entry, experts, input));
         let count = shape.iter().product::<usize>();
         let numbers = [count].into_iter().chain(fp8.into_iter().flatten());
         args.extend(numbers.map(|n| Arg::U64(n as u64)));
@@ -561,181 +770,11 @@ impl<T: Tensors> Planner<'_, T> {
     }
 }
 
-/// The element loop of `qwen_weight_place.hex` reading `input`: BF16 or
-/// F32 tensors element by element, or FP8 matrices by their [`Layout`] and
-/// scales (`qwen_fp8_index.hex`). Its tuple argument is the memory (and
-/// scales), the first result element to write, then for FP8 the layout and
-/// scale numbers.
-fn place_family(family: &str, input: &str) -> (String, Vec<(&'static str, &'static str)>) {
-    let mut args = vec![("memory", REF)];
-    let mut index = String::new();
-    let (read, value) = if input == "fp8" {
-        args.extend([
-            ("scales", REF),
-            ("destination", U64),
-            ("row", U64),
-            ("prefix", U64),
-            ("block", U64),
-            ("keys", U64),
-            ("replicas", U64),
-            ("stride", U64),
-            ("offset", U64),
-            ("columns", U64),
-            ("block-rows", U64),
-            ("block-columns", U64),
-            ("scale-columns", U64),
-        ]);
-        let names: Vec<_> = args.iter().map(|(name, _)| name.to_string()).collect();
-        unpack(&mut index, "input", &names);
-        index.push_str(
-            &include_str!("../catena/qwen_weight_index.hex").replace("[index.]", "[source.]"),
-        );
-        index.push_str(include_str!("../catena/qwen_fp8_index.hex"));
-        // The word holding the byte is read as F32 and taken back to its bits.
-        (
-            "f32",
-            "{([.value] stdlib.math.f32_bits) [.divisor] [.scale]} stdlib.qwen.weights.fp8-decode f32.to-bf16",
-        )
-    } else {
-        args.push(("destination", U64));
-        let names: Vec<_> = args.iter().map(|(name, _)| name.to_string()).collect();
-        unpack(&mut index, "input", &names);
-        index.push_str(" ([.element] [index.])\n");
-        index.push_str(" ({[.element] [.destination]} stdlib.models.memory.u64.add [target.])\n");
-        let value = if input == "bf16" {
-            "[.value]"
-        } else {
-            "[.value] f32.to-bf16"
-        };
-        (input, value)
-    };
-    let types: Vec<_> = args.iter().map(|(_, ty)| ty.to_string()).collect();
-    let source = include_str!("../catena/qwen_weight_place.hex")
-        .replace("{{FAMILY}}", family)
-        .replace("{{ARG}}", &nested_product(&types))
-        .replace("{{INDEX}}", &index)
-        .replace("{{VALUE}}", value)
-        .replace("{{INPUT}}", read)
-        .replace("{{OUTPUT}}", "bf16");
-    (source, args)
-}
-
-/// Bind `name` to the constant `value`.
-fn constant(s: &mut String, name: &str, value: usize) {
-    writeln!(s, "  ({} [{name}.])", c(value)).unwrap();
-}
-
-/// The entry that dequantizes one FP8 matrix to BF16. It takes the matrix,
-/// its scales, the [`Layout`] fields, the scale numbers and the count.
-fn fp8_kernel(entry: &str) -> String {
-    let family = format!("stdlib.{entry}");
-    let (mut s, args) = place_family(&family, "fp8");
-    let names: Vec<_> = args.iter().map(|(name, _)| name.to_string()).collect();
-    let mut inputs: Vec<_> = args
-        .iter()
-        .filter(|(name, _)| *name != "destination")
-        .copied()
-        .collect();
-    inputs.push(("count", U64));
-    header(&mut s, entry, &inputs, OWN);
-    constant(&mut s, "destination", 0);
-    call(&mut s, &["count"], "stdlib.models.memory.alloc-bf16", "out");
-    pack(&mut s, &names, "view");
-    call(
-        &mut s,
-        &["view", "out", "count"],
-        &format!("{family}.run"),
-        "result",
-    );
-    s.push_str("  [.result]\n ))\n");
-    s
-}
-
-/// The entry that stacks `experts` matrices of one element count into one
-/// BF16 tensor, each written in place after the ones before it. It takes
-/// each matrix (FP8 ones followed by their scales), the count, and for FP8
-/// the scale numbers.
-fn pack_kernel(entry: &str, experts: usize, input: &str) -> String {
-    let family = format!("stdlib.{entry}");
-    let (mut s, args) = place_family(&family, input);
-    let fp8 = input == "fp8";
-    let mut inputs = Vec::new();
-    let names: Vec<_> = (0..experts).map(|i| format!("expert{i}")).collect();
-    let scales: Vec<_> = (0..experts).map(|i| format!("scales{i}")).collect();
-    for i in 0..experts {
-        inputs.push((names[i].as_str(), REF));
-        if fp8 {
-            inputs.push((scales[i].as_str(), REF));
-        }
-    }
-    inputs.push(("count", U64));
-    if fp8 {
-        inputs.extend(args[10..].iter().copied());
-    }
-    header(&mut s, entry, &inputs, OWN);
-    if fp8 {
-        // Each expert is read whole, in order.
-        for (name, value) in [
-            ("prefix", 0),
-            ("block", 1),
-            ("keys", 1),
-            ("replicas", 1),
-            ("offset", 0),
-        ] {
-            constant(&mut s, name, value);
-        }
-    }
-    call(
-        &mut s,
-        &["count", &c(experts)],
-        "stdlib.models.memory.u64.mul",
-        "total",
-    );
-    call(
-        &mut s,
-        &["total"],
-        "stdlib.models.memory.alloc-bf16",
-        "out0",
-    );
-    for i in 0..experts {
-        call(
-            &mut s,
-            &["count", &c(i)],
-            "stdlib.models.memory.u64.mul",
-            &format!("destination{i}"),
-        );
-        // The element loop reads the expert and its numbers as one tuple.
-        let mut tuple = vec![names[i].clone()];
-        if fp8 {
-            tuple.push(scales[i].clone());
-            tuple.push(format!("destination{i}"));
-            tuple.extend(
-                [
-                    "count", "prefix", "block", "keys", "replicas", "count", "offset",
-                ]
-                .map(str::to_owned),
-            );
-            tuple.extend(args[10..].iter().map(|(name, _)| name.to_string()));
-        } else {
-            tuple.push(format!("destination{i}"));
-        }
-        pack(&mut s, &tuple, &format!("placed{i}"));
-        call(
-            &mut s,
-            &[&format!("placed{i}"), &format!("out{i}"), "count"],
-            &format!("{family}.run"),
-            &format!("out{}", i + 1),
-        );
-    }
-    writeln!(s, "  [.out{experts}]\n ))").unwrap();
-    s
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
-        catena::{compile_sources, runtime_sources},
+        catena::{PrefillDtype, compile_sources, runtime_sources},
         harness::Stored,
     };
     use catena_lang::runtime::GpuDialect;
@@ -918,7 +957,7 @@ mod tests {
         let mut config = qwen35();
         config.num_layers = 4;
         let (checkpoint, tensors) = checkpoint(&config);
-        let setup = plan(&config, &checkpoint, &tensors)?;
+        let setup = plan(&config, &checkpoint, &tensors, false)?;
         let specs = weight_specs(&config)?;
         assert_eq!(setup.weights.len(), specs.len());
         // One call per prepared weight, each binding the slot it passes.
@@ -972,13 +1011,14 @@ mod tests {
             include_str!("../catena/numeric.hex"),
         ]
         .join("\n");
-        source.push_str(&kernel("exp", Value::NegativeExp, "f32", "f32"));
-        source.push_str(&kernel("one", Value::AddOne, "bf16", "f32"));
-        source.push_str(&kernel("copy", Value::Copy, "bf16", "bf16"));
-        source.push_str(&pack_kernel("pack", 2, "bf16"));
-        source.push_str(include_str!("../catena/qwen_fp8.hex"));
-        source.push_str(&fp8_kernel("fp8"));
-        source.push_str(&pack_kernel("pack-fp8", 2, "fp8"));
+        source.push_str(hex::SOURCE.1);
+        source.push_str(hex::FP8.1);
+        source.push_str(&hex::kernel("exp", Value::NegativeExp, "f32", "f32"));
+        source.push_str(&hex::kernel("one", Value::AddOne, "bf16", "f32"));
+        source.push_str(&hex::kernel("copy", Value::Copy, "bf16", "bf16"));
+        source.push_str(&hex::pack_kernel("pack", 2, "bf16"));
+        source.push_str(&hex::fp8_kernel("fp8"));
+        source.push_str(&hex::pack_kernel("pack-fp8", 2, "fp8"));
         let mut runtime = Runtime::new(dialect)?;
         let artifact = runtime.load(compile_sources(runtime_sources(&source), dialect)?)?;
         let run = |entry: &str, inputs: &[&catena_lang::runtime::MemOwn], numbers: &[u64]| {
@@ -1045,6 +1085,90 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    #[ignore = "requires GPU"]
+    fn prefill_kernels_match_reference() -> anyhow::Result<()> {
+        use catena_lang::runtime::{Runtime, Value as RuntimeValue};
+        let dialect = crate::model::configured_gpu_dialect()?;
+        let mut source = [
+            include_str!("../catena/memory.hex"),
+            include_str!("../catena/numeric.hex"),
+        ]
+        .join("\n");
+        crate::qwen::fused::append_hex(&mut source, include_str!("../catena/qwen3_fp8.hex"));
+        source.push_str(hex::SOURCE.1);
+        source.push_str(hex::FP8.1);
+        let (scales, bytes) = hex::prefill_kernels("scales-bf16", "bytes-bf16", 2, "bf16");
+        source.push_str(&(scales + &bytes));
+        let (scales, bytes) = hex::prefill_kernels("scales-fp8", "bytes-fp8", 1, "fp8");
+        source.push_str(&(scales + &bytes));
+        let mut runtime = Runtime::new(dialect)?;
+        let artifact = runtime.load(compile_sources(runtime_sources(&source), dialect)?)?;
+        let run = |entry: &str, args: Vec<RuntimeValue>| match <[_; 1]>::try_from(
+            artifact.exec_values(entry, args)?,
+        ) {
+            Ok([RuntimeValue::MemOwn(out)]) => Ok(out),
+            _ => anyhow::bail!("missing {entry} result"),
+        };
+        let numbers = |list: &[&[u64]]| {
+            list.concat()
+                .into_iter()
+                .map(RuntimeValue::U64)
+                .collect::<Vec<_>>()
+        };
+        // Two 2x3 BF16 experts, the second negated, read in order: one
+        // 128x128 block each, scaled so the largest magnitude is 448.
+        let values = [1.0, -2.0, 4.0, 0.5, -0.25, 2.0];
+        let negated = values.map(|v: f32| -v);
+        let experts = [
+            runtime.mem_u16(&crate::weights::bf16(&values))?,
+            runtime.mem_u16(&crate::weights::bf16(&negated))?,
+        ];
+        // Row, prefix, block, keys, replicas, stride, rows and columns.
+        let layout = [6, 0, 1, 1, 1, 6, 2, 3];
+        let mut args = Vec::new();
+        for expert in &experts {
+            args.extend([expert.as_ref().into(), RuntimeValue::U64(0)]);
+        }
+        args.extend(numbers(&[&layout, &[1, 1]]));
+        let scales = run("scales-bf16", args)?;
+        let scale = 4.0_f32 / 448.0;
+        assert_eq!(scales.try_to_f32_vec()?, [scale, scale]);
+        let mut args = Vec::new();
+        for expert in &experts {
+            args.extend([expert.as_ref().into(), RuntimeValue::U64(0)]);
+        }
+        args.push(scales.as_ref().into());
+        args.extend(numbers(&[&layout, &[128, 1, 1, 128 * 128 / 4]]));
+        // 112, -224, 448, 56, -28 and 224 in E4M3, then the negated expert.
+        let mut expected = vec![0_u8; 2 * 128 * 128];
+        expected[..3].copy_from_slice(&[0x6E, 0xF6, 0x7E]);
+        expected[128..131].copy_from_slice(&[0x66, 0xDE, 0x76]);
+        for i in [0, 1, 2, 128, 129, 130] {
+            expected[128 * 128 + i] = expected[i] ^ 0x80;
+        }
+        assert_eq!(run("bytes-bf16", args)?.try_to_u8_vec()?, expected);
+        // A 2x3 FP8 matrix keeps its scale and bytes: 1, -1, the least
+        // subnormal, 448, 2 and 0.
+        let fp8 = [0x38, 0xB8, 0x01, 0x7E, 0x40, 0x00];
+        let matrix = runtime.mem_u8(&fp8)?;
+        let checkpoint_scales = runtime.mem_f32(&[0.5])?;
+        let mut args = vec![
+            matrix.as_ref().into(),
+            checkpoint_scales.as_ref().into(),
+            RuntimeValue::U64(0),
+        ];
+        args.extend(numbers(&[&layout, &[1, 1, 1]]));
+        assert_eq!(run("scales-fp8", args)?.try_to_f32_vec()?, [0.5]);
+        let mut args = vec![matrix.as_ref().into(), RuntimeValue::U64(0)];
+        args.extend(numbers(&[&layout, &[128, 128 * 128 / 4]]));
+        let mut expected = vec![0_u8; 128 * 128];
+        expected[..3].copy_from_slice(&fp8[..3]);
+        expected[128..131].copy_from_slice(&fp8[3..]);
+        assert_eq!(run("bytes-fp8", args)?.try_to_u8_vec()?, expected);
+        Ok(())
+    }
+
     /// Four greedy steps of `model` after `tokens`: each token and the logits
     /// it was chosen from.
     fn trajectory(
@@ -1069,11 +1193,12 @@ mod tests {
         Ok(steps)
     }
 
-    /// Compare the safetensors `repo` with the BF16 GGUF `gguf` over four
-    /// greedy steps: the first `same` tokens must agree, and every logit
-    /// within `tolerance` while they do.
+    /// Compare the safetensors `repo`, prefilled in `prefill`, with the BF16
+    /// GGUF `gguf` over four greedy steps: the first `same` tokens must
+    /// agree, and every logit within `tolerance` while they do.
     fn compare_with_gguf(
         repo: &str,
+        prefill: PrefillDtype,
         gguf: &str,
         same: usize,
         tolerance: f32,
@@ -1084,7 +1209,7 @@ mod tests {
         let tokens = checkpoint.tokenizer()?.encode("The capital of France is")?;
         let options = InferenceOptions::default().with_wmma_prefill(true);
         let actual = trajectory(
-            &Model::load_checkpoint_with_options(&checkpoint, options)?,
+            &Model::load_checkpoint_with_options(&checkpoint, options.with_prefill_dtype(prefill))?,
             &tokens,
         )?;
         let gguf = crate::hfhub::download_gguf(gguf)?;
@@ -1118,7 +1243,13 @@ mod tests {
     #[ignore = "requires a GPU and Hugging Face models"]
     fn safetensors_match_bf16_gguf() -> anyhow::Result<()> {
         for repo in ["unsloth/Qwen3-0.6B", "unsloth/Qwen3.5-0.8B"] {
-            compare_with_gguf(repo, &format!("{repo}-GGUF:BF16"), 4, 0.0625)?;
+            compare_with_gguf(
+                repo,
+                PrefillDtype::Bf16,
+                &format!("{repo}-GGUF:BF16"),
+                4,
+                0.0625,
+            )?;
         }
         Ok(())
     }
@@ -1130,6 +1261,21 @@ mod tests {
     fn fp8_safetensors_follow_bf16_gguf() -> anyhow::Result<()> {
         compare_with_gguf(
             "Qwen/Qwen3-0.6B-FP8",
+            PrefillDtype::Bf16,
+            "unsloth/Qwen3-0.6B-GGUF:BF16",
+            1,
+            f32::INFINITY,
+        )
+    }
+
+    /// FP8 prefill of the FP8 checkpoint uses its own bytes and scales; it
+    /// must follow BF16 as closely as the BF16-prefilled FP8 checkpoint.
+    #[test]
+    #[ignore = "requires a GPU and Hugging Face models"]
+    fn fp8_prefill_follows_bf16_gguf() -> anyhow::Result<()> {
+        compare_with_gguf(
+            "Qwen/Qwen3-0.6B-FP8",
+            PrefillDtype::Fp8,
             "unsloth/Qwen3-0.6B-GGUF:BF16",
             1,
             f32::INFINITY,
@@ -1148,7 +1294,7 @@ mod tests {
             weights[specs.iter().position(|s| s.name == name).unwrap()].clone()
         };
         let (checkpoint, tensors) = checkpoint_with_experts(&config, false, None);
-        let separate = plan(&config, &checkpoint, &tensors)?;
+        let separate = plan(&config, &checkpoint, &tensors, false)?;
         assert!(matches!(
             expert(&separate.weights, "gate_proj"),
             Arg::Slot(_)
@@ -1161,7 +1307,7 @@ mod tests {
         // Four experts, then the element count of each.
         assert_eq!(pack.args.len(), 5);
         let (checkpoint, tensors) = checkpoint_with_experts(&config, true, None);
-        let fused = plan(&config, &checkpoint, &tensors)?;
+        let fused = plan(&config, &checkpoint, &tensors, false)?;
         let half = |projection| {
             let Arg::Slot(slot) = expert(&fused.weights, projection) else {
                 panic!("{projection} is not prepared");
@@ -1210,7 +1356,7 @@ mod tests {
         moe.experts_per_token = 2;
         for config in [dense, moe] {
             let (checkpoint, tensors) = checkpoint_with_experts(&config, false, Some([128, 128]));
-            let setup = plan(&config, &checkpoint, &tensors)?;
+            let setup = plan(&config, &checkpoint, &tensors, false)?;
             let specs = weight_specs(&config)?;
             let call = |name: &str| {
                 let Arg::Slot(slot) =
@@ -1263,7 +1409,76 @@ mod tests {
         let config = qwen35();
         let (mut checkpoint, tensors) = checkpoint_with_experts(&config, false, Some([128, 128]));
         checkpoint.fp8 = None;
-        assert!(plan(&config, &checkpoint, &tensors).is_err());
+        assert!(plan(&config, &checkpoint, &tensors, false).is_err());
+        Ok(())
+    }
+
+    /// The setup's entries with what the FP8 prefill program provides.
+    fn compile_with_fp8_prefill(setup: &Setup) -> anyhow::Result<()> {
+        let mut source = [
+            include_str!("../catena/memory.hex"),
+            include_str!("../catena/numeric.hex"),
+        ]
+        .join("\n");
+        crate::qwen::fused::append_hex(&mut source, include_str!("../catena/qwen3_fp8.hex"));
+        source.push_str(&setup.source);
+        for dialect in [GpuDialect::Hip, GpuDialect::Cuda] {
+            compile_sources(runtime_sources(&source), dialect)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fp8_prefill_passes_bytes_and_scales_per_projection() -> anyhow::Result<()> {
+        // Real head sizes: whole heads are whole FP8 blocks.
+        let mut dense = ModelConfig::qwen35_0_8b();
+        dense.num_layers = 4;
+        let mut moe = ModelConfig::qwen36_35b_a3b();
+        moe.num_layers = 4;
+        moe.num_experts = 4;
+        moe.experts_per_token = 2;
+        for (config, fp8) in [(dense.clone(), Some([128, 128])), (moe.clone(), None)] {
+            let specs = weight_specs(&config)?;
+            let projections = prefill_projections(&config, &specs);
+            let (checkpoint, tensors) = checkpoint_with_experts(&config, false, fp8);
+            let setup = plan(&config, &checkpoint, &tensors, true)?;
+            assert_eq!(setup.weights.len(), specs.len() + 2 * projections.len());
+            // Bytes, then scales, for each projection in weight order.
+            let operands = &setup.weights[specs.len()..];
+            for pair in operands.chunks(2) {
+                match pair {
+                    [Arg::Slot(_), Arg::Slot(_)] => {}
+                    // Dense BF16 projections quantize as they run.
+                    [Arg::Zeroed(0), Arg::Zeroed(0)] => assert!(config.is_dense()),
+                    other => panic!("unexpected operands {other:?}"),
+                }
+            }
+            let bytes = |entry: &str| {
+                setup
+                    .calls
+                    .iter()
+                    .filter(|c| c.entry.starts_with(entry))
+                    .count()
+            };
+            if fp8.is_some() {
+                assert!(bytes("qwen.prefill.bytes-fp8-1") > 0);
+            } else {
+                assert!(bytes("qwen.prefill.bytes-bf16-4") > 0);
+                assert!(bytes("qwen.prefill.bytes-bf16-1") > 0);
+            }
+            compile_with_fp8_prefill(&setup)?;
+        }
+        // A dense BF16 checkpoint has nothing to prefill in FP8.
+        let (checkpoint, tensors) = checkpoint(&dense);
+        assert!(plan(&dense, &checkpoint, &tensors, true).is_err());
+        // Heads smaller than a block would split it when reordered.
+        let mut tiny = qwen35();
+        tiny.num_layers = 4;
+        let (checkpoint, tensors) = checkpoint_with_experts(&tiny, false, Some([128, 128]));
+        let Err(error) = plan(&tiny, &checkpoint, &tensors, true) else {
+            panic!("a block-splitting reorder was planned");
+        };
+        assert!(error.to_string().contains("splits FP8 weight blocks"));
         Ok(())
     }
 
@@ -1275,7 +1490,7 @@ mod tests {
         checkpoint.shards.insert(format!("{name}_packed"), file);
         checkpoint.shards.insert(name, String::new());
         assert!(matches!(
-            setup(&config, &checkpoint, &tensors),
+            setup(&config, &checkpoint, &tensors, false),
             Err(Error::Unsupported("NVFP4 safetensors"))
         ));
     }

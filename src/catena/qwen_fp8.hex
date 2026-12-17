@@ -1,3 +1,5 @@
+# FP8 E4M3 weights read a byte at a time: each element loop reads the byte's
+# 32-bit word as F32 and takes back its bits, so no byte accessor is needed.
 (def program stdlib.qwen.weights.fp8-decode : {(u32 val) (u32 val) (f32 val)} -> (f32 val) =
  ([word divisor scale.]
   ({[.word] [.divisor]} stdlib.models.memory.u32.div [shifted.])
@@ -20,5 +22,20 @@
   ({[.scaled]} stdlib.models.memory.f32.negate [minus.])
   ({(const.u32.0x00000080) [.byte]} stdlib.models.memory.u32.less_equal [negative.])
   ({[.negative] [.minus] [.scaled]} stdlib.models.memory.select-f32 [result.])
+  [.result]
+ ))
+(def program stdlib.qwen.weights.fp8-value : {((cap.ref mem) val) (u64 val) (f32 val)} -> (f32 val) =
+ ([memory source scale.]
+  ({[.source] (const.u64.0x0000000000000004)} stdlib.models.memory.u64.div [word-index.])
+  ({[.source] (const.u64.0x0000000000000004)} stdlib.models.memory.u64.rem [lane.])
+  ({[.lane] (const.u64.0x0000000000000001)} stdlib.models.memory.u64.equal [lane1.])
+  ({[.lane] (const.u64.0x0000000000000002)} stdlib.models.memory.u64.equal [lane2.])
+  ({[.lane] (const.u64.0x0000000000000003)} stdlib.models.memory.u64.equal [lane3.])
+  ({[.lane3] (const.u32.0x01000000) (const.u32.0x00000001)} stdlib.models.memory.select-u32 [divisor3.])
+  ({[.lane2] (const.u32.0x00010000) [.divisor3]} stdlib.models.memory.select-u32 [divisor2.])
+  ({[.lane1] (const.u32.0x00000100) [.divisor2]} stdlib.models.memory.select-u32 [divisor.])
+  ({[.memory] [.word-index]} stdlib.models.memory.ref-read-f32 [word-float.])
+  ({[.word-float]} stdlib.math.f32_bits [word.])
+  ({[.word] [.divisor] [.scale]} stdlib.qwen.weights.fp8-decode [result.])
   [.result]
  ))

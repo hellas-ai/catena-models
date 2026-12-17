@@ -1,3 +1,5 @@
+(def program stdlib.qwen.weights.source : {(u64 val) (u64 val) (u64 val) (u64 val) (u64 val) (u64 val) (u64 val) (u64 val)} -> (u64 val) =
+ ([element row prefix block keys replicas stride offset.]
  ({[.element] [.row]} stdlib.models.memory.u64.rem [x.])
  ({[.element] [.row]} stdlib.models.memory.u64.div [r.])
  ({[.r] [.stride]} stdlib.models.memory.u64.mul [row-start.])
@@ -17,3 +19,5 @@
  ({[.start] [.prefix]} stdlib.models.memory.u64.add [base.])
  ({[.base] [.within]} stdlib.models.memory.u64.add [moved.])
  ({[.kept] [.kept-index] [.moved]} stdlib.models.memory.select-u64 [index.])
+ [.index]
+ ))
