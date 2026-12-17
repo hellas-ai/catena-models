@@ -6,10 +6,11 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use catena_models::{
-    lfm3_audio::{Checkpoint, REPO, VoiceReply, VoiceSession, audio},
+    lfm3_audio::{Checkpoint, REPO, ReplyTimings, VoiceReply, VoiceSession, audio},
     model::configured_gpu_dialect,
 };
 use clap::{Parser, ValueEnum};
+use serde_json::{Value as Json, json};
 
 #[derive(Clone, Copy, ValueEnum)]
 enum Voice {
@@ -71,6 +72,14 @@ struct Args {
     /// Report completed voice-chat inference stages and reused context.
     #[arg(long, conflicts_with_all = ["asr", "tts"])]
     timings: bool,
+    /// Offer the tools in this JSON file, an array of function schemas, to
+    /// voice chat. Replies print the model's tool calls as it wrote them.
+    #[arg(long, conflicts_with_all = ["asr", "tts", "image", "video"])]
+    tools: Option<PathBuf>,
+    /// Answer the next reply that calls a tool with this result. Repeat for
+    /// later calls; interactive chat asks instead.
+    #[arg(long, requires = "tools")]
+    tool_result: Vec<String>,
     /// Validate the checkpoint and print its cache directory.
     #[arg(long)]
     inspect: bool,
@@ -190,10 +199,22 @@ fn main() -> Result<()> {
         return Ok(());
     }
     let mut session = model.session(args.seed);
+    if let Some(path) = &args.tools {
+        let tools: Vec<Json> = serde_json::from_str(&std::fs::read_to_string(path)?)
+            .with_context(|| format!("reading tools from {}", path.display()))?;
+        session.set_tools(tools)?;
+    }
+    let mut results = args.tool_result.iter();
     if !interactive {
         for (index, input) in args.input_wav.iter().enumerate() {
-            let reply = reply(&mut session, &audio::read_wav(input)?, args.timings)?;
+            let mut reply = reply(&mut session, &audio::read_wav(input)?, args.timings)?;
             report(&reply, true);
+            while calls_tool(&reply)
+                && let Some(result) = results.next()
+            {
+                reply = tool_reply(&mut session, result, args.timings)?;
+                report(&reply, true);
+            }
             if index + 1 == args.input_wav.len()
                 && let Some(output) = &args.output_wav
             {
@@ -220,35 +241,88 @@ fn main() -> Result<()> {
             "" => {}
             _ => continue,
         }
-        match record().and_then(|samples| reply(&mut session, &samples, args.timings)) {
-            Ok(reply) => {
-                report(&reply, true);
-                if let Err(error) = play(&reply.samples) {
-                    eprintln!("{error:#}");
-                }
+        let mut next = record().and_then(|samples| reply(&mut session, &samples, args.timings));
+        while let Ok(reply) = &next {
+            report(reply, true);
+            if let Err(error) = play(&reply.samples) {
+                eprintln!("{error:#}");
             }
-            Err(error) => eprintln!("{error:#}"),
+            if !calls_tool(reply) {
+                break;
+            }
+            print!("Tool result (empty to skip): ");
+            std::io::stdout().flush()?;
+            line.clear();
+            std::io::stdin().read_line(&mut line)?;
+            let result = line.trim();
+            if result.is_empty() {
+                break;
+            }
+            next = tool_reply(&mut session, result, args.timings);
+        }
+        if let Err(error) = next {
+            eprintln!("{error:#}");
         }
     }
     Ok(())
 }
 
 fn reply(session: &mut VoiceSession<'_>, samples: &[f32], timings: bool) -> Result<VoiceReply> {
+    turn(
+        session,
+        &[json!({"role":"user","content":[{"type":"audio"}]})],
+        Some(samples),
+        timings,
+    )
+}
+
+fn calls_tool(reply: &VoiceReply) -> bool {
+    reply.text.contains("<tool_call>")
+}
+
+fn tool_reply(session: &mut VoiceSession<'_>, result: &str, timings: bool) -> Result<VoiceReply> {
+    turn(
+        session,
+        &[json!({"role":"tool","content":result})],
+        None,
+        timings,
+    )
+}
+
+fn turn(
+    session: &mut VoiceSession<'_>,
+    messages: &[Json],
+    samples: Option<&[f32]>,
+    timings: bool,
+) -> Result<VoiceReply> {
     if !timings {
-        return session.reply(samples);
+        return session.turn(messages, samples, None);
     }
-    let (reply, t) = session.reply_timed(samples)?;
+    let mut t = ReplyTimings::default();
+    let reply = session.turn(messages, samples, Some(&mut t))?;
     let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
+    let at = |d: Option<std::time::Duration>| d.map_or(-1.0, ms);
+    // The quantities of Voice's resident Omni measurements, then the stages.
     eprintln!(
-        "reused={} prefill_rows={} log_mel_ms={:.2} encoder_ms={:.2} backbone_ms={:.2} generation_ms={:.2} codec_ms={:.2} reply_ms={:.2}",
+        "encoder_ms={:.2} ttft_ms={:.2} first_audio_codes_ms={:.2} first_audio_samples_ms={:.2} mixed_per_s={:.2} reply_ms={:.2}",
+        ms(t.audio_encoder),
+        at(t.first_text),
+        at(t.first_audio_codes),
+        at(t.first_audio_samples),
+        t.mixed_per_second(),
+        ms(t.total)
+    );
+    eprintln!(
+        "reused={} prefill_rows={} text_tokens={} audio_frames={} positions={} log_mel_ms={:.2} backbone_ms={:.2} generation_ms={:.2} codec_ms={:.2}",
         t.reused_positions,
         t.prefill_rows,
+        t.text_tokens,
+        t.audio_frames,
+        t.positions,
         ms(t.log_mel),
-        ms(t.audio_encoder),
         ms(t.backbone_prefill),
         ms(t.generation),
         ms(t.speech_decode),
-        ms(t.total)
     );
     Ok(reply)
 }

@@ -1,15 +1,15 @@
 //! Map the LFM3 audio and Omni GGUF pairs onto the Hex weight ABI.
-use std::collections::BTreeMap;
-
 use super::*;
 use crate::{
     checkpoint::{read_gguf_model_config, read_metadata},
     hfhub::{download_gguf, download_mmproj},
-    vision::{VisionConfig, VisionKind},
-    weights::GgufBinding,
+    vision::VisionKind,
 };
 
-pub(super) fn resolve(model: &str) -> Result<Assets> {
+/// The FSQ table the codec decoder computes, which the GGUF also stores.
+pub(super) const CODEBOOK: &str = "a.gen.wav.quant.first.codebook.weight";
+
+pub(super) fn resolve(model: &str) -> Result<Layout> {
     let (repo, variant) = model.split_once(':').unwrap_or((model, "BF16"));
     let repo = if repo == "LiquidAI/LFM3-Audio-2B_GGUF" {
         "LiquidAI/LFM3-Audio-2B-GGUF"
@@ -22,14 +22,32 @@ pub(super) fn resolve(model: &str) -> Result<Assets> {
         "LFM3 audio inference requires a single model GGUF"
     );
     let media = download_mmproj(repo)?;
+    let dir = checkpoint
+        .primary
+        .parent()
+        .context("missing model directory")?;
     ensure!(
-        checkpoint.primary.parent() == media.parent(),
+        Some(dir) == media.parent(),
         "model and media projector resolved to different snapshots"
     );
-    open(&checkpoint.primary, &media)
+    let name = |path: &Path| {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_owned)
+            .with_context(|| format!("{} has no file name", path.display()))
+    };
+    let omni = serde_json::to_value(read_metadata(&media)?)?["clip.has_vision_encoder"] == true;
+    Ok(Layout::Gguf {
+        dir: dir.to_owned(),
+        main: name(&checkpoint.primary)?,
+        media: name(&media)?,
+        omni,
+    })
 }
 
-fn open(main_path: &Path, media_path: &Path) -> Result<Assets> {
+/// Check the pair's metadata against the backbone and projector the program
+/// is written for, and return the backbone's config.
+pub(super) fn check(main_path: &Path, media_path: &Path, omni: bool) -> Result<ModelConfig> {
     let config = read_gguf_model_config(main_path)?;
     let expected = model_config()?;
     ensure!(
@@ -50,20 +68,15 @@ fn open(main_path: &Path, media_path: &Path) -> Result<Assets> {
             && config.max_position_embeddings >= CAPACITY as usize,
         "GGUF model metadata does not match the LFM3-Audio-2B backbone"
     );
-    let metadata = read_metadata(media_path)?;
-    let fields = serde_json::to_value(metadata)?;
-    let vision = if fields["clip.has_vision_encoder"] == true {
+    let fields = serde_json::to_value(read_metadata(media_path)?)?;
+    if omni {
         let vision = VisionConfig::from_gguf(media_path)?;
         ensure!(
             vision.kind == VisionKind::Lfm3 && vision.output_size == config.hidden_size,
             "incompatible LFM3-Omni vision projector"
         );
         vision.weight_specs(media_path)?;
-        Some(media_path.to_owned())
-    } else {
-        None
-    };
-    let omni = vision.is_some();
+    }
     require_fields(
         &fields,
         &json!({
@@ -96,84 +109,27 @@ fn open(main_path: &Path, media_path: &Path) -> Result<Assets> {
             "unsupported GGUF audio projector value for {key}"
         );
     }
-
-    let bindings: Bindings = serde_json::from_str(include_str!("weights.json"))?;
-    let backbone = backbone_bindings(&config)?;
-    let mut language = BTreeMap::new();
-    for (binding, spec) in backbone.iter().zip(weight_specs(&config)?) {
-        let name = if binding.0.is_empty() {
-            "rope_freqs.weight"
-        } else {
-            &binding.0
-        };
-        language.entry(name).or_insert_with(|| GgufBinding {
-            name: name.to_owned(),
-            tensor: spec.gguf_name,
-            shape: binding.1.clone(),
-            slice: None,
-        });
-    }
-    let mut media_weights = bindings
-        .encode
-        .iter()
-        .chain(&bindings.depth)
-        .chain(&bindings.turn)
-        .map(media_binding)
-        .collect::<Result<Vec<_>>>()?;
-    media_weights.extend(
-        bindings
-            .decode
-            .iter()
-            .map(media_binding)
-            .collect::<Result<Vec<_>>>()?,
-    );
-    let fsq = "a.gen.wav.quant.first.codebook.weight";
-    media_weights.push(GgufBinding {
-        name: fsq.to_owned(),
-        tensor: fsq.to_owned(),
-        shape: vec![2016, 4],
-        slice: None,
-    });
-    let main = Weights::open_gguf(&[
-        (main_path, language.into_values().collect()),
-        (media_path, media_weights),
-    ])?;
-    let codebook = main.host_f32(fsq)?;
-    for (code, values) in codebook.chunks_exact(4).enumerate() {
-        for (&value, (basis, levels)) in values.iter().zip([(1, 8), (8, 7), (56, 6), (336, 6)]) {
-            let half = (levels / 2) as f32;
-            let expected = ((code / basis % levels) as f32 - half) / half;
-            ensure!(
-                value == expected,
-                "GGUF LiquidCodec FSQ table is incompatible"
-            );
-        }
-    }
-    let tokenizer =
-        QwenTokenizer::from_gguf(main_path)?.context("GGUF has no embedded tokenizer")?;
-    let prompt = Prompt::new(&tokenizer)?;
-    let rope = main.host_f32("rope_freqs.weight")?;
-    // The converter omits the periodic Hann window and stores the codec's learned weights.
-    let window = (0..1280).map(|i| audio::hann(i, 1280)).collect();
-    Ok(Assets {
-        root: main_path
-            .parent()
-            .context("missing model directory")?
-            .to_owned(),
-        config,
-        backbone,
-        bindings,
-        main,
-        codec: None,
-        tokenizer,
-        prompt,
-        window,
-        rope,
-        vision,
-    })
+    Ok(config)
 }
 
-fn media_binding(Binding(name, shape, _): &Binding) -> Result<GgufBinding> {
+/// The backbone tensors of the model GGUF `file`, in binding order; the
+/// unnamed binding is the rope frequency table.
+pub(super) fn backbone(config: &ModelConfig, file: &str) -> Result<Vec<Source>> {
+    Ok(weight_specs(config)?
+        .into_iter()
+        .map(|spec| Source {
+            tensor: Tensor {
+                file: file.to_owned(),
+                name: spec.gguf_name,
+            },
+            slice: None,
+            exact: false,
+        })
+        .collect())
+}
+
+/// Where the media projector `file` stores the tensor of `binding`.
+pub(super) fn media(Binding(name, _, _): &Binding, file: &str) -> Result<Source> {
     let mut slice = None;
     let tensor = if let Some(rest) = name.strip_prefix("depth_embeddings.") {
         let (book, key) = rest
@@ -225,11 +181,13 @@ fn media_binding(Binding(name, shape, _): &Binding) -> Result<GgufBinding> {
         }
         .to_owned()
     };
-    Ok(GgufBinding {
-        name: name.clone(),
-        tensor,
-        shape: shape.clone(),
+    Ok(Source {
+        tensor: Tensor {
+            file: file.to_owned(),
+            name: tensor,
+        },
         slice,
+        exact: false,
     })
 }
 

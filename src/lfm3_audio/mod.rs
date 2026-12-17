@@ -1,37 +1,47 @@
-//! BF16 LFM3-Audio and LFM3-Omni inference with a Hex-owned mixed-generation loop.
+//! BF16 LFM3-Audio and LFM3-Omni inference with a Hex-owned mixed-generation
+//! loop, run as harness plans.
+//!
+//! [`Voice`] builds the program once from the checkpoint and turns each
+//! reply into four plans over one [`Session`]'s state: the audio encoder,
+//! the prompt prefill, the generation step loop and the speech decoder.
+//! The session keeps the cache and history between replies. [`VoiceModel`]
+//! runs a voice on this process's GPU.
 pub mod audio;
 mod gguf;
+mod setup;
 
 #[cfg(test)]
 mod checkpoint_tests;
 
 use std::{
-    collections::BTreeSet,
+    cell::OnceCell,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use catena_lang::{
-    codegen::GpuDialect,
-    runtime::{Artifact, MemOwn, MemRef, Runtime, Value},
-};
+use catena_lang::codegen::GpuDialect;
 use serde::Deserialize;
 use serde_json::{Value as Json, json};
 
+use self::setup::{Binder, Source, Storage, Weights};
 use crate::{
-    catena::{self, InferenceOptions},
+    harness::{
+        Arg, Buffer, Call, Chunk, Data, Executor, Output, Plan, Program, Step, StepArg, Tensor,
+        Tensors,
+        local::{self, Loaded, Local},
+    },
     hfhub::{read_json, resolve_model_files},
-    qwen::fused::append_hex,
     spec::{Lfm3Config, ModelArchitecture, ModelConfig, WeightDtype, weight_specs},
     tokenizer::QwenTokenizer,
-    vision::{ImageEmbedding, VisionConfig, VisionModel, video::VideoFrames},
-    weights::Weights,
+    vision::{Vision, VisionConfig, image::ImagePatches, video::VideoFrames},
 };
 
 pub const REPO: &str = "LiquidAI/LFM3-Audio-2B";
 pub const CAPACITY: u64 = 8192;
 pub const REPLY_BUDGET: u64 = 1024;
+/// Generation slots per step, as the host loop submitted them.
+pub const SLOTS_PER_STEP: u64 = 4;
 const FILES: &[&str] = &[
     "config.json",
     "generation_config.json",
@@ -42,6 +52,32 @@ const FILES: &[&str] = &[
     "audio_tokenizer/config.json",
     "audio_tokenizer/model.safetensors",
 ];
+const MODEL: &str = "model.safetensors";
+const CODEC: &str = "audio_tokenizer/model.safetensors";
+const CHAT_SYSTEM: &str = "Respond with interleaved text and audio.";
+const BOUNDARY: &str = "VOICE_CONTINUATION_BOUNDARY";
+
+// Session state and per-reply slots.
+const CACHE: &str = "cache";
+const HISTORY: &str = "history";
+const STATE: [&str; 7] = [
+    CACHE, HISTORY, "hidden", "text", "codes", "seen", "progress",
+];
+const TEXT: &str = "text";
+const CODES: &str = "codes";
+const PROGRESS: &str = "progress";
+const REPLY_START: &str = "reply-start";
+const STATUS: &str = "status";
+const AUDIO: &str = "audio";
+const PROMPT: &str = "prompt";
+const PREFIX: &str = "prefix";
+const SUFFIX: &str = "suffix";
+const SPECTRA: &str = "spectra";
+// Plan inputs.
+const MEL: &str = "mel";
+const PREFIX_TOKENS: &str = "prefix-tokens";
+const SUFFIX_TOKENS: &str = "suffix-tokens";
+const ROPE: &str = "rope";
 
 #[derive(Deserialize)]
 struct Binding(String, Vec<usize>, bool);
@@ -52,20 +88,6 @@ struct Bindings {
     depth: Vec<Binding>,
     turn: Vec<Binding>,
     decode: Vec<Binding>,
-}
-
-struct Assets {
-    root: PathBuf,
-    config: ModelConfig,
-    backbone: Vec<Binding>,
-    bindings: Bindings,
-    main: Weights,
-    codec: Option<Weights>,
-    tokenizer: QwenTokenizer,
-    prompt: Prompt,
-    window: Vec<f32>,
-    rope: Vec<f32>,
-    vision: Option<PathBuf>,
 }
 
 fn require_fields(actual: &Json, expected: &Json, path: &str) -> Result<()> {
@@ -215,13 +237,9 @@ fn backbone_bindings(config: &ModelConfig) -> Result<Vec<Binding>> {
         .collect()
 }
 
-struct Prompt {
-    first_prefix: Vec<u64>,
-    later_prefix: Vec<u64>,
-    suffix: Vec<u64>,
-}
-
-fn render_prompt(tokenizer: &QwenTokenizer, messages: &[Json]) -> Result<String> {
+/// Render `messages` and `tools` with the checkpoint's chat template and an
+/// assistant generation prompt.
+fn render_prompt(tokenizer: &QwenTokenizer, messages: &[Json], tools: &[Json]) -> Result<String> {
     let mut env = minijinja::Environment::new();
     env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
     let source = tokenizer
@@ -233,7 +251,7 @@ fn render_prompt(tokenizer: &QwenTokenizer, messages: &[Json]) -> Result<String>
     env.add_template("voice", &source)?;
     let template = env.get_template("voice")?;
     Ok(template.render(minijinja::context! {
-        messages, tools => Vec::<Json>::new(), add_generation_prompt => true,
+        messages, tools, add_generation_prompt => true,
         bos_token => tokenizer.bos_token(), eos_token => tokenizer.eos_token(),
         enable_thinking => false,
     })?)
@@ -288,8 +306,185 @@ enum Task {
     Tts = 2,
 }
 
-impl Prompt {
-    fn new(tokenizer: &QwenTokenizer) -> Result<Self> {
+/// Where the checkpoint's files are.
+enum Layout {
+    /// The Hugging Face snapshot, with the codec under `audio_tokenizer/`.
+    Hf { root: PathBuf },
+    /// A model GGUF and its media projector, files of `dir`. Omni's
+    /// projector also holds the vision encoder.
+    Gguf {
+        dir: PathBuf,
+        main: String,
+        media: String,
+        omni: bool,
+    },
+}
+
+/// A resolved checkpoint suitable for validation, compilation or audio inference.
+pub struct Checkpoint(Layout);
+impl Checkpoint {
+    pub fn resolve() -> Result<Self> {
+        Ok(Self(Layout::Hf {
+            root: resolve_model_files(REPO, FILES)?,
+        }))
+    }
+
+    pub fn resolve_model(model: &str) -> Result<Self> {
+        if model == REPO {
+            Self::resolve()
+        } else {
+            Ok(Self(gguf::resolve(model)?))
+        }
+    }
+
+    pub fn directory(&self) -> &Path {
+        match &self.0 {
+            Layout::Hf { root } => root,
+            Layout::Gguf { dir, .. } => dir,
+        }
+    }
+
+    pub fn supports_images(&self) -> bool {
+        matches!(self.0, Layout::Gguf { omni: true, .. })
+    }
+
+    /// The checkpoint's files, read without a GPU.
+    pub fn tensors(&self) -> local::Checkpoint {
+        local::Checkpoint::new(self.directory())
+    }
+
+    /// The voice program for `dialect`, built from checkpoint metadata.
+    pub fn voice(&self, tensors: &impl Tensors, dialect: GpuDialect) -> Result<Voice> {
+        Voice::open(&self.0, tensors, dialect)
+    }
+
+    pub fn compile(&self, dialect: GpuDialect) -> Result<catena_lang::runtime::RuntimeModule> {
+        let voice = self.voice(&self.tensors(), dialect)?;
+        crate::catena::compile_sources(
+            crate::catena::runtime_sources(&voice.program.source),
+            dialect,
+        )
+    }
+
+    pub fn load(self, dialect: GpuDialect) -> Result<VoiceModel> {
+        VoiceModel::open(self, dialect)
+    }
+}
+
+/// A checkpoint value the program reads once at open, to check it or to
+/// keep it on the host.
+enum Inspect {
+    /// The codec's inverse STFT window, read as F32.
+    Window(Tensor, Storage),
+    /// The GGUF FSQ table, which must be the one the decoder computes.
+    Codebook(Tensor, Storage),
+    /// A depth codebook's embedding and output head, which must be equal.
+    Tied([(Tensor, Storage); 2]),
+}
+
+/// LFM3-Audio or LFM3-Omni as a harness program, and the plans of each reply.
+pub struct Voice {
+    tokenizer: QwenTokenizer,
+    program: Program,
+    weights: Weights,
+    /// The safetensors rope frequencies, which every prefill and step passes.
+    rope: Option<Vec<f32>>,
+    /// The inverse STFT window; a safetensors codec's is read by `inspect`.
+    window: Vec<f32>,
+    inspect: Vec<Inspect>,
+    /// The Omni projector and its file name in the checkpoint.
+    projector: Option<(PathBuf, String)>,
+}
+
+impl Voice {
+    fn open(layout: &Layout, tensors: &impl Tensors, dialect: GpuDialect) -> Result<Self> {
+        let bindings: Bindings = serde_json::from_str(include_str!("weights.json"))?;
+        let mut binder = Binder::new(tensors);
+        let mut inspect = Vec::new();
+        let (config, tokenizer, rope, window, projector, weights) = match layout {
+            Layout::Hf { root } => {
+                let config = config(root)?;
+                let backbone = backbone_bindings(&config)?;
+                let tensor = |file: &str, name: &str| Source {
+                    tensor: Tensor {
+                        file: file.into(),
+                        name: name.into(),
+                    },
+                    slice: None,
+                    exact: true,
+                };
+                let mut weights = Weights::default();
+                for b in &backbone {
+                    weights.backbone.push(if b.0.is_empty() {
+                        Arg::Input(ROPE.into())
+                    } else {
+                        binder.bind(&tensor(MODEL, &b.0), &b.1, b.2)?
+                    });
+                }
+                weights.encode = binder.group(&bindings.encode, |b| Ok(tensor(MODEL, &b.0)))?;
+                weights.depth = binder.group(&bindings.depth, |b| Ok(tensor(MODEL, &b.0)))?;
+                weights.turn = binder.group(&bindings.turn, |b| Ok(tensor(MODEL, &b.0)))?;
+                weights.decode = binder.group(&bindings.decode, |b| Ok(tensor(CODEC, &b.0)))?;
+                for book in 0..12 {
+                    let prefix = format!("depth_embeddings.{book}");
+                    let pair = ["embedding", "to_logits"].map(|key| {
+                        let source = tensor(MODEL, &format!("{prefix}.{key}.weight"));
+                        let (storage, _) = binder.storage(&source, &[2017, 1024])?;
+                        Ok::<_, anyhow::Error>((source.tensor, storage))
+                    });
+                    let [embedded, tied] = pair;
+                    inspect.push(Inspect::Tied([embedded?, tied?]));
+                }
+                let window = tensor(CODEC, "decoder.istft.window");
+                let (storage, _) = binder.storage(&window, &[1280])?;
+                inspect.push(Inspect::Window(window.tensor, storage));
+                let rope = (0..config.head_dim / 2)
+                    .map(|pair| {
+                        if pair < config.head_dim / 4 {
+                            1.0
+                        } else {
+                            1e30
+                        }
+                    })
+                    .collect();
+                let tokenizer = QwenTokenizer::from_hf_files(root)?;
+                (config, tokenizer, Some(rope), Vec::new(), None, weights)
+            }
+            Layout::Gguf {
+                dir,
+                main,
+                media,
+                omni,
+            } => {
+                let config = gguf::check(&dir.join(main), &dir.join(media), *omni)?;
+                let backbone = backbone_bindings(&config)?;
+                let mut weights = Weights::default();
+                for (b, source) in backbone.iter().zip(gguf::backbone(&config, main)?) {
+                    weights.backbone.push(binder.bind(&source, &b.1, b.2)?);
+                }
+                let media_source = |b: &Binding| gguf::media(b, media);
+                weights.encode = binder.group(&bindings.encode, media_source)?;
+                weights.depth = binder.group(&bindings.depth, media_source)?;
+                weights.turn = binder.group(&bindings.turn, media_source)?;
+                weights.decode = binder.group(&bindings.decode, media_source)?;
+                let codebook = Source {
+                    tensor: Tensor {
+                        file: media.clone(),
+                        name: gguf::CODEBOOK.into(),
+                    },
+                    slice: None,
+                    exact: false,
+                };
+                let (storage, _) = binder.storage(&codebook, &[2016, 4])?;
+                inspect.push(Inspect::Codebook(codebook.tensor, storage));
+                let tokenizer = QwenTokenizer::from_gguf(dir.join(main))?
+                    .context("GGUF has no embedded tokenizer")?;
+                // The converter omits the periodic Hann window and stores the codec's learned weights.
+                let window = (0..1280).map(|i| audio::hann(i, 1280)).collect();
+                let projector = omni.then(|| (dir.join(media), media.clone()));
+                (config, tokenizer, None, window, projector, weights)
+            }
+        };
         for (token, expected) in [
             ("<|im_end|>", 124900),
             ("<|audio_start|>", 125012),
@@ -303,359 +498,787 @@ impl Prompt {
                 "unexpected token ID for {token}"
             );
         }
-        let system = json!({"role":"system","content":"Respond with interleaved text and audio."});
-        let user = json!({"role":"user","content":[{"type":"audio"}]});
-        let first = render_prompt(tokenizer, &[system.clone(), user.clone()])?;
-        let old_reply = json!({"role":"assistant","content":"VOICE_CONTINUATION_BOUNDARY"});
-        let next = render_prompt(tokenizer, &[system, user.clone(), old_reply, user])?;
-        let (_, next) = next
-            .split_once("VOICE_CONTINUATION_BOUNDARY<|im_end|>")
-            .context("chat template did not close the assistant turn")?;
-        let (first_prefix, first_suffix) = first
-            .split_once("<|audio|>")
-            .context("missing audio placeholder")?;
-        let (next_prefix, next_suffix) = next
-            .split_once("<|audio|>")
-            .context("missing next audio placeholder")?;
-        ensure!(
-            first_suffix == next_suffix,
-            "chat template changed the assistant prefix across turns"
-        );
-        let encode = |s: &str| tokenizer.encode_without_special_tokens(s);
-        Ok(Self {
-            first_prefix: encode(first_prefix)?,
-            later_prefix: encode(next_prefix)?,
-            suffix: encode(&format!("{first_suffix}<|mixed_start|>"))?,
-        })
-    }
-}
-
-impl Assets {
-    fn open(root: PathBuf) -> Result<Self> {
-        let config = config(&root)?;
-        let bindings: Bindings = serde_json::from_str(include_str!("weights.json"))?;
-        let backbone = backbone_bindings(&config)?;
-        // Mapping only the tensors handed to Hex also avoids pinning the unused codec encoder.
-        let main_names: BTreeSet<_> = backbone
-            .iter()
-            .chain(&bindings.encode)
-            .chain(&bindings.depth)
-            .chain(&bindings.turn)
-            .map(|b| b.0.as_str())
-            .collect();
-        let main = Weights::open_selected(&root.join("model.safetensors"), &|name| {
-            main_names.contains(name) || name.ends_with(".to_logits.weight")
-        })?;
-        let codec_names: BTreeSet<_> = bindings.decode.iter().map(|b| b.0.as_str()).collect();
-        let codec =
-            Weights::open_selected(&root.join("audio_tokenizer/model.safetensors"), &|name| {
-                codec_names.contains(name) || name == "decoder.istft.window"
-            })?;
-        for b in backbone
-            .iter()
-            .chain(&bindings.encode)
-            .chain(&bindings.depth)
-            .chain(&bindings.turn)
-        {
-            if !b.0.is_empty() {
-                main.validate(&b.0, &b.1)?;
+        let mut copies = binder.copies.clone();
+        for item in &inspect {
+            match item {
+                Inspect::Window(_, storage) | Inspect::Codebook(_, storage) => {
+                    copies.insert((*storage, Storage::F32));
+                }
+                Inspect::Tied(pair) => {
+                    for (_, storage) in pair {
+                        copies.insert((*storage, *storage));
+                    }
+                }
             }
         }
-        for b in &bindings.decode {
-            codec.validate(&b.0, &b.1)?;
-        }
-        for book in 0..12 {
-            let prefix = format!("depth_embeddings.{book}");
-            let embedded = format!("{prefix}.embedding.weight");
-            let tied = format!("{prefix}.to_logits.weight");
-            main.validate(&tied, &[2017, 1024])?;
-            ensure!(
-                main.raw_bytes(&tied)? == main.raw_bytes(&embedded)?,
-                "{prefix} output head is untied"
-            );
-        }
-        codec.validate("decoder.istft.window", &[1280])?;
-        let window = codec.host_f32("decoder.istft.window")?;
-        let tokenizer = QwenTokenizer::from_hf_files(&root)?;
-        let prompt = Prompt::new(&tokenizer)?;
-        let rope = (0..config.head_dim / 2)
-            .map(|pair| {
-                if pair < config.head_dim / 4 {
-                    1.0
-                } else {
-                    1e30
-                }
-            })
-            .collect();
+        let source = setup::source(&config, dialect, projector.is_some(), &copies)?;
         Ok(Self {
-            root,
-            config,
-            backbone,
-            bindings,
-            main,
-            codec: Some(codec),
             tokenizer,
-            prompt,
-            window,
+            program: Program {
+                source,
+                setup: binder.setup,
+            },
+            weights,
             rope,
-            vision: None,
+            window,
+            inspect,
+            projector,
         })
     }
 
-    fn source(&self, dialect: GpuDialect) -> Result<String> {
-        let mut source = crate::lfm3::audio_backbone(
-            &self.config,
-            InferenceOptions::default().with_wmma_prefill(true),
-            dialect == GpuDialect::Hip,
-        )?;
-        append_hex(
-            &mut source,
-            &catena::definitions(
-                include_str!("../catena/whisper.hex"),
-                &["stdlib.whisper.gelu", "stdlib.whisper.exp-nonpositive"],
-            ),
-        );
-        append_hex(
-            &mut source,
-            &catena::definitions(
-                include_str!("../catena/qwen3_tts.hex"),
-                &["stdlib.qwen-tts.score-key", "stdlib.qwen-tts.gumbel"],
-            ),
-        );
-        append_hex(
-            &mut source,
-            &catena::definitions(include_str!("../catena/tts_model.hex"), &["tts.xor"]),
-        );
-        append_hex(
-            &mut source,
-            include_str!("../catena/lfm3_audio_online_attention.hex"),
-        );
-        let min_rows = if dialect == GpuDialect::Hip {
-            125
-        } else {
-            u64::MAX
-        };
-        let omni = self.vision.is_some();
-        let (temp, penalty, window, top_k) = if omni {
-            (0.4_f32, 1.2_f32, 64_u64, 0_u64)
-        } else {
-            (1.0, 1.1, 4096, 128)
-        };
-        let mut graph = include_str!("../catena/lfm3_audio.hex")
-            .replace("{{ENCODER_WMMA_MIN_ROWS}}", &format!("{min_rows:016X}"))
-            .replace("{{AUDIO_TEMP}}", &format!("{:08X}", temp.to_bits()))
-            .replace("{{AUDIO_PENALTY}}", &format!("{:08X}", penalty.to_bits()))
-            .replace("{{AUDIO_PENALTY_WINDOW}}", &format!("{window:016X}"))
-            .replace("{{AUDIO_TOP_K}}", &format!("{top_k:016X}"))
-            .replace(
-                "{{OMNI}}",
-                if omni {
-                    "0000000000000001"
-                } else {
-                    "0000000000000000"
-                },
-            );
-        if dialect == GpuDialect::Hip {
-            append_hex(&mut source, include_str!("../catena/lfm3_audio_vocab.hex"));
-            graph = graph
-                .replace("{[.hidden] [.lm-head]", "{[.progress] [.hidden] [.lm-head]")
-                .replace("} lfm3.project.fast ", "} stdlib.lfm3-audio.vocab ");
-        }
-        append_hex(&mut source, &graph);
-        if omni {
-            append_hex(&mut source, include_str!("../catena/lfm3_multimodal.hex"));
-        }
-        Ok(source)
-    }
-}
-
-/// A resolved checkpoint suitable for validation, compilation or audio inference.
-pub struct Checkpoint(Assets);
-impl Checkpoint {
-    pub fn resolve() -> Result<Self> {
-        Ok(Self(Assets::open(resolve_model_files(REPO, FILES)?)?))
+    pub fn program(&self) -> &Program {
+        &self.program
     }
 
-    pub fn resolve_model(model: &str) -> Result<Self> {
-        if model == REPO {
-            Self::resolve()
-        } else {
-            Ok(Self(gguf::resolve(model)?))
-        }
-    }
-
-    pub fn directory(&self) -> &Path {
-        &self.0.root
+    /// The tensors plans pass as stored, which an executor keeps resident.
+    pub fn weights(&self) -> impl Iterator<Item = &Tensor> {
+        let Weights {
+            backbone,
+            encode,
+            depth,
+            turn,
+            decode,
+        } = &self.weights;
+        backbone
+            .iter()
+            .chain(encode)
+            .chain(depth)
+            .chain(turn)
+            .chain(decode)
+            .filter_map(|arg| match arg {
+                Arg::Tensor(tensor) => Some(tensor),
+                _ => None,
+            })
     }
 
     pub fn supports_images(&self) -> bool {
-        self.0.vision.is_some()
+        self.projector.is_some()
     }
 
-    pub fn compile(&self, dialect: GpuDialect) -> Result<catena_lang::runtime::RuntimeModule> {
-        let source = self.0.source(dialect)?;
-        catena::compile_sources(catena::runtime_sources(&source), dialect)
-    }
-
-    pub fn load(self, dialect: GpuDialect) -> Result<VoiceModel> {
-        let module = self.compile(dialect)?;
-        let mut runtime = Runtime::new(dialect)?;
-        let artifact = runtime.load(module)?;
-        let Assets {
-            backbone,
-            bindings,
-            mut main,
-            mut codec,
-            tokenizer,
-            prompt,
-            window,
-            rope,
-            vision,
-            ..
-        } = self.0;
-        let mut seen = BTreeSet::new();
-        for b in backbone
-            .iter()
-            .chain(&bindings.encode)
-            .chain(&bindings.depth)
-            .chain(&bindings.turn)
-        {
-            if !b.0.is_empty() && seen.insert(&b.0) {
-                main.prepare_tensor(&runtime, &b.0, b.2)?;
+    /// The plan that reads the checkpoint values `inspected` checks or keeps.
+    pub fn inspect(&self) -> Plan {
+        let mut plan = Plan::default();
+        let mut copy = |tensor: &Tensor, input: Storage, output: Storage, count: usize| {
+            let slot = format!("inspect-{}", plan.calls.len());
+            plan.calls.push(Call {
+                entry: setup::copy_entry(input, output),
+                args: vec![
+                    Arg::Tensor(tensor.clone()),
+                    Arg::U64(0),
+                    Arg::U64(count as u64),
+                ],
+                bind: vec![Some(slot.clone())],
+            });
+            let bytes = if output == Storage::F32 { 4 } else { 2 };
+            plan.outputs.push(Output {
+                slot,
+                max_bytes: (count * bytes) as u64,
+            });
+        };
+        for item in &self.inspect {
+            match item {
+                Inspect::Window(tensor, storage) => copy(tensor, *storage, Storage::F32, 1280),
+                Inspect::Codebook(tensor, storage) => {
+                    copy(tensor, *storage, Storage::F32, 2016 * 4)
+                }
+                Inspect::Tied(pair) => {
+                    for (tensor, storage) in pair {
+                        copy(tensor, *storage, *storage, 2017 * 1024);
+                    }
+                }
             }
         }
-        let decoder = codec.as_mut().unwrap_or(&mut main);
-        for b in &bindings.decode {
-            decoder.prepare_tensor(&runtime, &b.0, b.2)?;
-        }
-        let rope = runtime.mem_f32(&rope)?;
-        let embeddings = main.gpu_ref(&backbone[0].0)?;
-        let chat_embeddings = PromptEmbeddings {
-            first_prefix: embed_tokens(&runtime, &artifact, embeddings, &prompt.first_prefix)?,
-            later_prefix: embed_tokens(&runtime, &artifact, embeddings, &prompt.later_prefix)?,
-            suffix: embed_tokens(&runtime, &artifact, embeddings, &prompt.suffix)?,
+        plan
+    }
+
+    /// Check the outputs of the `inspect` plan and keep the window.
+    pub fn inspected(&mut self, outputs: &[(String, Vec<u8>)]) -> Result<()> {
+        let mut outputs = outputs.iter().map(|(_, bytes)| bytes.as_slice());
+        let mut next = || outputs.next().context("missing inspection output");
+        let floats = |bytes: &[u8]| -> Vec<f32> {
+            bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&b| f32::from_le_bytes(b))
+                .collect()
         };
-        Ok(VoiceModel {
-            runtime,
-            artifact,
-            main,
-            codec,
-            backbone,
-            bindings,
-            rope,
-            chat_embeddings,
-            tokenizer,
-            prompt,
-            window,
-            vision,
-            dialect,
+        for item in &self.inspect {
+            match item {
+                Inspect::Window(..) => self.window = floats(next()?),
+                Inspect::Codebook(..) => {
+                    let codebook = floats(next()?);
+                    ensure!(codebook.len() == 2016 * 4, "invalid GGUF FSQ table");
+                    for (code, values) in codebook.as_chunks::<4>().0.iter().enumerate() {
+                        for (&value, (basis, levels)) in
+                            values.iter().zip([(1, 8), (8, 7), (56, 6), (336, 6)])
+                        {
+                            let half = (levels / 2) as f32;
+                            let expected = ((code / basis % levels) as f32 - half) / half;
+                            ensure!(
+                                value == expected,
+                                "GGUF LiquidCodec FSQ table is incompatible"
+                            );
+                        }
+                    }
+                }
+                Inspect::Tied([(embedded, _), _]) => {
+                    ensure!(
+                        next()? == next()?,
+                        "{} output head is untied",
+                        embedded.name
+                    );
+                }
+            }
+        }
+        ensure!(self.window.len() == 1280, "missing LiquidCodec window");
+        Ok(())
+    }
+
+    /// Token IDs of `text`, special tokens included.
+    fn encode(&self, text: &str) -> Result<Vec<u64>> {
+        self.tokenizer.encode_without_special_tokens(text)
+    }
+
+    /// A session on `executor`, whose `program` is this voice's, sampling
+    /// speech from `seed`.
+    pub fn session<'a, E: Executor>(
+        &'a self,
+        executor: &'a E,
+        program: &'a E::Program,
+        seed: u64,
+    ) -> Session<'a, E> {
+        Session {
+            voice: self,
+            executor,
+            program,
+            state: Some(E::State::default()),
+            position: 0,
+            seed,
+            budget: REPLY_BUDGET,
+            slots_per_call: SLOTS_PER_STEP,
+            tools: Vec::new(),
+        }
+    }
+
+    fn rope_input(&self) -> Option<Buffer> {
+        self.rope.as_ref().map(|rope| Buffer {
+            name: ROPE.into(),
+            data: Data::F32(rope.clone()),
         })
     }
 }
 
-fn one_buffer(output: Vec<Value<'static>>) -> Result<MemOwn> {
-    match <[Value; 1]>::try_from(output) {
-        Ok([Value::MemOwn(buffer)]) => Ok(buffer),
-        _ => bail!("invalid LFM3-Audio buffer output"),
-    }
-}
-
-fn embed_tokens(
-    runtime: &Runtime,
-    artifact: &Artifact,
-    table: MemRef<'_>,
-    tokens: &[u64],
-) -> Result<MemOwn> {
-    let ids = runtime.mem_u64(tokens)?;
-    one_buffer(artifact.exec_values(
-        "lfm3-audio.prompt-text",
-        vec![ids.as_ref().into(), table.into()],
-    )?)
-}
-
-struct PromptEmbeddings {
-    first_prefix: MemOwn,
-    later_prefix: MemOwn,
-    suffix: MemOwn,
-}
-
-#[derive(Default)]
+/// Completed stages of one reply. Times start when the reply is requested.
+#[derive(Clone, Debug, Default)]
 pub struct ReplyTimings {
     pub reused_positions: u64,
     pub prefill_rows: u64,
     pub log_mel: Duration,
+    /// The audio encoder plan, without the log-mel features.
     pub audio_encoder: Duration,
+    /// The prompt plan: embeddings and the backbone prefill.
     pub backbone_prefill: Duration,
+    /// Until a step first reports a text token.
+    pub first_text: Option<Duration>,
+    /// Until a step first reports an audio frame's codes.
+    pub first_audio_codes: Option<Duration>,
+    /// Until the first samples are decoded.
+    pub first_audio_samples: Option<Duration>,
     pub generation: Duration,
+    pub text_tokens: u64,
+    pub audio_frames: u64,
+    /// Positions the reply added to the cache.
+    pub positions: u64,
     pub speech_decode: Duration,
     pub total: Duration,
 }
-
-pub struct VoiceModel {
-    runtime: Runtime,
-    artifact: Artifact,
-    main: Weights,
-    codec: Option<Weights>,
-    backbone: Vec<Binding>,
-    bindings: Bindings,
-    rope: MemOwn,
-    chat_embeddings: PromptEmbeddings,
-    tokenizer: QwenTokenizer,
-    prompt: Prompt,
-    window: Vec<f32>,
-    vision: Option<PathBuf>,
-    dialect: GpuDialect,
+impl ReplyTimings {
+    /// Text tokens and audio frames per second of generation.
+    pub fn mixed_per_second(&self) -> f64 {
+        (self.text_tokens + self.audio_frames) as f64 / self.generation.as_secs_f64()
+    }
 }
 
+#[derive(Debug)]
 pub struct VoiceReply {
+    /// The reply text, with any `<tool_call>` blocks as the model wrote them.
     pub text: String,
     pub samples: Vec<f32>,
 }
 
-pub struct VoiceSession<'a> {
-    model: &'a VoiceModel,
-    state: Option<(MemOwn, MemOwn)>,
+/// One prompt of a reply: token rows, the user's audio between `prefix`
+/// and `suffix`, and image embeddings kept as session slots, each written
+/// over the prompt rows from its start.
+struct Prompt<'p> {
+    prefix: Vec<u64>,
+    suffix: Vec<u64>,
+    waveform: Option<&'p [f32]>,
+    images: Vec<(String, usize)>,
+}
+
+/// A conversation on one executor. Its cache and history stay in the
+/// executor's state between replies.
+pub struct Session<'a, E: Executor> {
+    voice: &'a Voice,
+    executor: &'a E,
+    program: &'a E::Program,
+    /// `None` after a failed plan, whose moves may have consumed it.
+    state: Option<E::State>,
     position: u64,
     seed: u64,
     budget: u64,
     slots_per_call: u64,
+    tools: Vec<Json>,
 }
 
-impl VoiceModel {
-    pub fn session(&self, seed: u64) -> VoiceSession<'_> {
-        VoiceSession {
-            model: self,
-            state: None,
-            position: 0,
-            seed,
-            budget: REPLY_BUDGET,
-            slots_per_call: 4,
+impl<E: Executor> Session<'_, E> {
+    pub fn position(&self) -> u64 {
+        self.position
+    }
+
+    pub fn reset(&mut self) {
+        self.state = Some(E::State::default());
+        self.position = 0;
+    }
+
+    /// Offer `tools`, OpenAI-style function schemas, from the next first
+    /// turn. Replies return the model's `<tool_call>` blocks unparsed.
+    pub fn set_tools(&mut self, tools: Vec<Json>) -> Result<()> {
+        ensure!(
+            self.position == 0,
+            "tools can only change before the first turn"
+        );
+        self.tools = tools;
+        Ok(())
+    }
+
+    pub fn reply(&mut self, waveform: &[f32]) -> Result<VoiceReply> {
+        self.turn(&[user_audio()], Some(waveform), None)
+    }
+
+    pub fn reply_timed(&mut self, waveform: &[f32]) -> Result<(VoiceReply, ReplyTimings)> {
+        let mut timings = ReplyTimings::default();
+        let reply = self.turn(&[user_audio()], Some(waveform), Some(&mut timings))?;
+        Ok((reply, timings))
+    }
+
+    /// Reply in speech and text to `messages`, new since the last reply:
+    /// user messages, whose `{"type":"audio"}` part is `waveform`, and
+    /// tool results. A leading assistant message, the last reply with its
+    /// parsed tool calls, is already in the cache and is skipped.
+    pub fn turn(
+        &mut self,
+        messages: &[Json],
+        waveform: Option<&[f32]>,
+        timings: Option<&mut ReplyTimings>,
+    ) -> Result<VoiceReply> {
+        let started = Instant::now();
+        let voice = self.voice;
+        let mut new = messages;
+        if self.position > 0
+            && let Some((first, rest)) = new.split_first()
+            && first["role"] == "assistant"
+        {
+            new = rest;
+        }
+        ensure!(!new.is_empty(), "a turn needs a user or tool message");
+        for message in new {
+            ensure!(
+                matches!(message["role"].as_str(), Some("user" | "tool")),
+                "turn messages after the last reply must be user or tool messages"
+            );
+        }
+        let system = json!({"role":"system","content":CHAT_SYSTEM});
+        let rendered = if self.position == 0 {
+            let mut all = vec![system];
+            all.extend_from_slice(new);
+            render_prompt(&voice.tokenizer, &all, &self.tools)?
+        } else {
+            let mut all = vec![
+                system,
+                user_audio(),
+                json!({"role":"assistant","content":BOUNDARY}),
+            ];
+            all.extend_from_slice(new);
+            let rendered = render_prompt(&voice.tokenizer, &all, &self.tools)?;
+            rendered
+                .split_once(&format!("{BOUNDARY}<|im_end|>"))
+                .context("chat template did not close the assistant turn")?
+                .1
+                .to_owned()
+        };
+        ensure!(
+            rendered.matches("<|audio|>").count() == usize::from(waveform.is_some()),
+            "a turn takes one audio part exactly when it has a waveform"
+        );
+        let (prefix, suffix) = match rendered.split_once("<|audio|>") {
+            Some((front, end)) => (
+                voice.encode(front)?,
+                voice.encode(&format!("{end}<|mixed_start|>"))?,
+            ),
+            None => (
+                voice.encode(&format!("{rendered}<|mixed_start|>"))?,
+                Vec::new(),
+            ),
+        };
+        let prompt = Prompt {
+            prefix,
+            suffix,
+            waveform,
+            images: Vec::new(),
+        };
+        self.generate(prompt, Task::Chat, timings, started)
+    }
+
+    /// Run `plan` of another program, such as the vision encoder, in this
+    /// session's state, keeping the session's slots and the plan's own.
+    pub fn run_plan(&mut self, program: &E::Program, plan: &Plan) -> Result<()> {
+        let mut plan = plan.clone();
+        plan.keep.extend(self.held());
+        let mut state = self.take()?;
+        self.executor
+            .run(program, &plan, &mut state, None, &mut |_, _| true)?;
+        self.state = Some(state);
+        Ok(())
+    }
+
+    fn take(&mut self) -> Result<E::State> {
+        self.state
+            .take()
+            .context("voice session state unavailable after failed execution")
+    }
+
+    /// The slots kept between replies.
+    fn held(&self) -> Vec<String> {
+        if self.position == 0 {
+            Vec::new()
+        } else {
+            vec![CACHE.into(), HISTORY.into()]
         }
     }
 
+    fn run(&self, state: &mut E::State, plan: &Plan) -> Result<Vec<(String, Vec<u8>)>> {
+        Ok(self
+            .executor
+            .run(self.program, plan, state, None, &mut |_, _| true)?)
+    }
+
+    fn generate(
+        &mut self,
+        prompt: Prompt<'_>,
+        task: Task,
+        mut timings: Option<&mut ReplyTimings>,
+        started: Instant,
+    ) -> Result<VoiceReply> {
+        let voice = self.voice;
+        let frames = prompt
+            .waveform
+            .map_or(0, |wave| audio::mel_frame_count(wave.len()) as u64);
+        let prompt_len =
+            prompt.prefix.len() as u64 + frames.div_ceil(8) + prompt.suffix.len() as u64;
+        ensure!(
+            self.position + prompt_len + self.budget + 1 <= CAPACITY,
+            "prompt and reply budget exceed the context limit"
+        );
+        let mel_started = Instant::now();
+        let mel = prompt.waveform.map(audio::log_mel).transpose()?;
+        if let Some(timings) = timings.as_mut() {
+            timings.log_mel = mel_started.elapsed();
+        }
+        let start = self.position;
+        let reply_start = start + prompt_len;
+        let images: Vec<String> = prompt.images.iter().map(|(slot, _)| slot.clone()).collect();
+        let mut state = self.take()?;
+
+        // The audio encoder.
+        if let Some(mel) = mel {
+            let mut args = vec![Arg::Input(MEL.into()), Arg::U64(frames)];
+            args.extend(voice.weights.encode.iter().cloned());
+            let mut keep = self.held();
+            keep.extend(images.iter().cloned());
+            keep.push(AUDIO.into());
+            let plan = Plan {
+                inputs: vec![Buffer {
+                    name: MEL.into(),
+                    data: Data::F32(mel),
+                }],
+                calls: vec![Call {
+                    entry: "lfm3-audio.encode-input".into(),
+                    args,
+                    bind: vec![Some(AUDIO.into())],
+                }],
+                keep,
+                ..Plan::default()
+            };
+            let encoder_started = Instant::now();
+            self.run(&mut state, &plan)
+                .context("encoding LFM3-Audio input")?;
+            if let Some(timings) = timings.as_mut() {
+                timings.audio_encoder = encoder_started.elapsed();
+            }
+        }
+
+        // The prompt rows and the backbone prefill.
+        let table = voice.weights.backbone[0].clone();
+        let mut inputs = vec![tokens(PREFIX_TOKENS, &prompt.prefix)];
+        let mut calls = Vec::new();
+        if start == 0 {
+            calls.push(Call {
+                entry: "qwen3.init".into(),
+                args: vec![Arg::U64(CAPACITY)],
+                bind: vec![Some(CACHE.into()), Some(HISTORY.into())],
+            });
+        }
+        let embed = |input: &str, slot: &str| Call {
+            entry: "lfm3-audio.prompt-text".into(),
+            args: vec![Arg::Input(input.into()), table.clone()],
+            bind: vec![Some(slot.into())],
+        };
+        if prompt.waveform.is_some() {
+            inputs.push(tokens(SUFFIX_TOKENS, &prompt.suffix));
+            calls.push(embed(PREFIX_TOKENS, PREFIX));
+            calls.push(embed(SUFFIX_TOKENS, SUFFIX));
+            calls.push(Call {
+                entry: "lfm3-audio.prompt-audio".into(),
+                args: [PREFIX, AUDIO, SUFFIX].map(|s| Arg::Slot(s.into())).into(),
+                bind: vec![Some(PROMPT.into())],
+            });
+        } else {
+            calls.push(embed(PREFIX_TOKENS, PROMPT));
+        }
+        for (slot, image_start) in &prompt.images {
+            calls.push(Call {
+                entry: "qwen3.mm-insert-image".into(),
+                args: vec![
+                    Arg::Slot(PROMPT.into()),
+                    Arg::Slot(slot.clone()),
+                    Arg::U64(*image_start as u64),
+                    Arg::U64(2048),
+                ],
+                bind: vec![Some(PROMPT.into())],
+            });
+        }
+        let mut args = vec![
+            Arg::Slot(PROMPT.into()),
+            Arg::Slot(CACHE.into()),
+            Arg::Slot(HISTORY.into()),
+            Arg::U64(start),
+            Arg::U64(CAPACITY),
+            Arg::U64(self.budget),
+            Arg::U64(task as u64),
+        ];
+        args.extend(voice.weights.backbone.iter().cloned());
+        let mut bind: Vec<_> = STATE.iter().map(|s| Some(s.to_string())).collect();
+        bind.push(Some(REPLY_START.into()));
+        calls.push(Call {
+            entry: "lfm3-audio.prepare".into(),
+            args,
+            bind,
+        });
+        inputs.extend(voice.rope_input());
+        let mut keep: Vec<String> = STATE.iter().map(|s| s.to_string()).collect();
+        keep.push(REPLY_START.into());
+        let plan = Plan {
+            inputs,
+            calls,
+            keep: keep.clone(),
+            ..Plan::default()
+        };
+        let prefill_started = Instant::now();
+        self.run(&mut state, &plan)
+            .context("prefilling voice conversation")?;
+        if let Some(timings) = timings.as_mut() {
+            timings.reused_positions = start;
+            timings.prefill_rows = prompt_len;
+            timings.backbone_prefill = prefill_started.elapsed();
+        }
+
+        // Generation: each step advances `slots_per_call` slots and reports
+        // its descriptor's lengths and stop flag.
+        let mut args = vec![
+            StepArg::Arg(Arg::Slot(REPLY_START.into())),
+            StepArg::Arg(Arg::Counter(0)),
+        ];
+        args.extend(
+            [self.slots_per_call, self.budget, CAPACITY, self.seed]
+                .map(|n| StepArg::Arg(Arg::U64(n))),
+        );
+        args.extend(STATE.map(|s| StepArg::Arg(Arg::Slot(s.into()))));
+        let weights = &voice.weights;
+        args.extend(
+            weights
+                .backbone
+                .iter()
+                .chain(&weights.depth)
+                .chain(&weights.turn)
+                .cloned()
+                .map(StepArg::Arg),
+        );
+        let mut bind: Vec<_> = STATE.iter().map(|s| Some(s.to_string())).collect();
+        bind.push(Some(STATUS.into()));
+        let max_steps = (self.budget + 1).div_ceil(self.slots_per_call);
+        let plan = Plan {
+            inputs: voice.rope_input().into_iter().collect(),
+            step: Some(Step {
+                entry: setup::STEP.into(),
+                args,
+                bind,
+                stop: None,
+                chunks: vec![Chunk::u64(STATUS, STATUS)],
+                max_steps,
+            }),
+            outputs: vec![
+                Output {
+                    slot: PROGRESS.into(),
+                    max_bytes: 1024,
+                },
+                Output {
+                    slot: TEXT.into(),
+                    max_bytes: self.budget * 8,
+                },
+            ],
+            keep: [CACHE, HISTORY, CODES].map(String::from).into(),
+            ..Plan::default()
+        };
+        let generation_started = Instant::now();
+        let (mut steps, mut done) = (0, false);
+        let (mut first_text, mut first_codes) = (None, None);
+        let outputs = self
+            .executor
+            .run(self.program, &plan, &mut state, None, &mut |_, status| {
+                steps += 1;
+                let Ok(status) = Chunk::read_u64(status) else {
+                    return false;
+                };
+                let status = Status::new(status);
+                if status.texts > 0 {
+                    first_text.get_or_insert_with(|| started.elapsed());
+                }
+                if status.frames > 0 {
+                    first_codes.get_or_insert_with(|| started.elapsed());
+                }
+                done = status.done;
+                !done
+            })
+            .context("generating voice reply")?;
+        let generation = generation_started.elapsed();
+        ensure!(done, "LFM3-Audio turn failed to close");
+        let [progress, text] = <[(String, Vec<u8>); 2]>::try_from(outputs)
+            .map_err(|_| anyhow::anyhow!("invalid LFM3-Audio generation outputs"))?;
+        let progress = words(&progress.1);
+        let [texts, frames, position, done, ..] = progress.as_slice() else {
+            bail!("invalid LFM3-Audio generation descriptor");
+        };
+        let (texts, frames, position) = (*texts, *frames, *position);
+        let offset = (steps * self.slots_per_call).min(self.budget + 1);
+        ensure!(
+            texts <= self.budget
+                && frames <= self.budget - texts
+                && position > reply_start
+                && position <= reply_start + offset
+                && *done == 1,
+            "invalid LFM3-Audio turn lengths"
+        );
+        ensure!(
+            task != Task::Text || frames == 0,
+            "text-only inference returned unexpected speech"
+        );
+        let text = if texts == 0 {
+            String::new()
+        } else {
+            let tokens = words(&text.1);
+            let tokens = tokens
+                .get(..texts as usize)
+                .context("invalid LFM3-Audio text buffer length")?;
+            voice.tokenizer.decode(tokens, true)?
+        };
+        if let Some(timings) = timings.as_mut() {
+            timings.first_text = first_text;
+            timings.first_audio_codes = first_codes;
+            timings.generation = generation;
+            timings.text_tokens = texts;
+            timings.audio_frames = frames;
+            timings.positions = position - reply_start;
+        }
+
+        // The speech decoder, then the inverse STFT on the host.
+        let decode_started = Instant::now();
+        let mut plan = Plan {
+            keep: vec![CACHE.into(), HISTORY.into()],
+            ..Plan::default()
+        };
+        if frames > 0 {
+            let mut args = vec![Arg::Slot(CODES.into()), Arg::U64(frames)];
+            args.extend(voice.weights.decode.iter().cloned());
+            plan.calls.push(Call {
+                entry: "lfm3-audio.decode".into(),
+                args,
+                bind: vec![Some(SPECTRA.into())],
+            });
+            plan.outputs.push(Output {
+                slot: SPECTRA.into(),
+                max_bytes: frames * 6 * (audio::SPECTRUM as u64) * 4,
+            });
+        }
+        let outputs = self
+            .run(&mut state, &plan)
+            .context("decoding LiquidCodec")?;
+        self.state = Some(state);
+        self.position = position;
+        let samples = match outputs.first() {
+            None => Vec::new(),
+            Some((_, spectra)) => {
+                let spectra: Vec<f32> = spectra
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&b| f32::from_le_bytes(b))
+                    .collect();
+                let pcm = audio::inverse_spectra(&spectra, &voice.window)?;
+                ensure!(
+                    pcm.len() == frames as usize * audio::SAMPLES_PER_CODE,
+                    "invalid LiquidCodec PCM length"
+                );
+                pcm
+            }
+        };
+        if let Some(timings) = timings {
+            timings.speech_decode = decode_started.elapsed();
+            timings.first_audio_samples = (!samples.is_empty()).then(|| started.elapsed());
+            timings.total = started.elapsed();
+        }
+        Ok(VoiceReply { text, samples })
+    }
+}
+
+/// What one generation step reports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Status {
+    texts: u64,
+    frames: u64,
+    done: bool,
+}
+impl Status {
+    fn new(bits: u64) -> Self {
+        let texts_mask = (1 << (setup::FRAMES_SHIFT - setup::TEXTS_SHIFT)) - 1;
+        Self {
+            texts: (bits >> setup::TEXTS_SHIFT) & texts_mask,
+            frames: bits >> setup::FRAMES_SHIFT,
+            done: bits & 1 == 1,
+        }
+    }
+}
+
+fn user_audio() -> Json {
+    json!({"role":"user","content":[{"type":"audio"}]})
+}
+
+fn tokens(name: &str, ids: &[u64]) -> Buffer {
+    Buffer {
+        name: name.into(),
+        data: Data::U64(ids.to_vec()),
+    }
+}
+
+fn words(bytes: &[u8]) -> Vec<u64> {
+    bytes
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|&b| u64::from_le_bytes(b))
+        .collect()
+}
+
+/// A voice on this process's GPU, with Omni's vision programs loaded on
+/// first use.
+pub struct VoiceModel {
+    local: Local,
+    voice: Voice,
+    program: Loaded,
+    images: OnceCell<(Vision, Loaded)>,
+    video: OnceCell<(Vision, Loaded)>,
+}
+
+pub type VoiceSession<'a> = Session<'a, Local>;
+
+impl VoiceModel {
+    fn open(checkpoint: Checkpoint, dialect: GpuDialect) -> Result<Self> {
+        let local = Local::new(checkpoint.tensors(), dialect)?;
+        let mut voice = checkpoint.voice(&local, dialect)?;
+        let program = local.load(voice.program())?;
+        local.prepare(voice.weights())?;
+        let outputs = local.run(
+            &program,
+            &voice.inspect(),
+            &mut Default::default(),
+            None,
+            &mut |_, _| true,
+        )?;
+        voice.inspected(&outputs)?;
+        Ok(Self {
+            local,
+            voice,
+            program,
+            images: OnceCell::new(),
+            video: OnceCell::new(),
+        })
+    }
+
+    pub fn voice(&self) -> &Voice {
+        &self.voice
+    }
+
+    pub fn session(&self, seed: u64) -> VoiceSession<'_> {
+        self.voice.session(&self.local, &self.program, seed)
+    }
+
+    fn vision(&self, video: bool) -> Result<&(Vision, Loaded)> {
+        let cell = if video { &self.video } else { &self.images };
+        if let Some(loaded) = cell.get() {
+            return Ok(loaded);
+        }
+        let (path, file) = self
+            .voice
+            .projector
+            .as_ref()
+            .context("image and video input require LFM3-Omni")?;
+        let vision = if video {
+            Vision::open_video(path, file, &self.local)?
+        } else {
+            Vision::open(path, file, &self.local, None)?
+        };
+        let program = self.local.load(vision.program())?;
+        self.local.prepare(vision.weights())?;
+        Ok(cell.get_or_init(|| (vision, program)))
+    }
+
     pub fn transcribe(&self, waveform: &[f32], language: Option<&str>) -> Result<String> {
+        let started = Instant::now();
         let instruction = match language {
             Some(language) if !language.eq_ignore_ascii_case("auto") => {
                 format!("Perform ASR in {language}.")
             }
             _ => "Perform ASR.".to_owned(),
         };
-        let prompt = render_prompt(
-            &self.tokenizer,
-            &[
-                json!({"role":"system","content":instruction}),
-                json!({"role":"user","content":[{"type":"audio"}]}),
-            ],
+        let rendered = render_prompt(
+            &self.voice.tokenizer,
+            &[json!({"role":"system","content":instruction}), user_audio()],
+            &[],
         )?;
-        let (prefix, suffix) = prompt
+        let (prefix, suffix) = rendered
             .split_once("<|audio|>")
             .context("missing ASR audio placeholder")?;
-        let prefix = self.tokenizer.encode_without_special_tokens(prefix)?;
-        let suffix = self.tokenizer.encode_without_special_tokens(suffix)?;
-        let reply =
-            self.session(0)
-                .generate(&prefix, &suffix, Some(waveform), &[], Task::Text, None)?;
-        Ok(reply.text)
+        let prompt = Prompt {
+            prefix: self.voice.encode(prefix)?,
+            suffix: self.voice.encode(suffix)?,
+            waveform: Some(waveform),
+            images: Vec::new(),
+        };
+        Ok(self
+            .session(0)
+            .generate(prompt, Task::Text, None, started)?
+            .text)
     }
 
     pub fn synthesize(
@@ -665,25 +1288,30 @@ impl VoiceModel {
         voice: &str,
         seed: u64,
     ) -> Result<Vec<f32>> {
+        let started = Instant::now();
         ensure!(!text.trim().is_empty(), "expected text to synthesize");
         ensure!(
             matches!(voice, "female" | "male"),
             "expected a female or male voice"
         );
         let instruction = format!("Perform TTS in {language} using a {voice} voice.");
-        let prompt = render_prompt(
-            &self.tokenizer,
+        let rendered = render_prompt(
+            &self.voice.tokenizer,
             &[
                 json!({"role":"system","content":instruction}),
                 json!({"role":"user","content":text}),
             ],
+            &[],
         )?;
-        let prompt = self
-            .tokenizer
-            .encode_without_special_tokens(&format!("{prompt}<|audio_start|>"))?;
+        let prompt = Prompt {
+            prefix: self.voice.encode(&format!("{rendered}<|audio_start|>"))?,
+            suffix: Vec::new(),
+            waveform: None,
+            images: Vec::new(),
+        };
         let reply = self
             .session(seed)
-            .generate(&prompt, &[], None, &[], Task::Tts, None)?;
+            .generate(prompt, Task::Tts, None, started)?;
         ensure!(!reply.samples.is_empty(), "TTS returned no speech");
         Ok(reply.samples)
     }
@@ -696,10 +1324,8 @@ impl VoiceModel {
         speak: bool,
         seed: u64,
     ) -> Result<VoiceReply> {
-        let projector = self
-            .vision
-            .as_deref()
-            .context("image input requires LFM3-Omni")?;
+        let started = Instant::now();
+        let (vision, program) = self.vision(false)?;
         let instruction = if speak {
             "Respond with interleaved text and audio."
         } else {
@@ -713,16 +1339,16 @@ impl VoiceModel {
             content.push(json!({"type":"audio"}));
         }
         let mut rendered = render_prompt(
-            &self.tokenizer,
+            &self.voice.tokenizer,
             &[
                 json!({"role":"system","content":instruction}),
                 json!({"role":"user","content":content}),
             ],
+            &[],
         )?;
         if speak {
             rendered.push_str("<|mixed_start|>");
         }
-        let encode = |s: &str| self.tokenizer.encode_without_special_tokens(s);
         let (front, end) = if waveform.is_some() {
             let (front, end) = rendered
                 .split_once("<|audio|>")
@@ -736,9 +1362,9 @@ impl VoiceModel {
             );
             (rendered.as_str(), "")
         };
-        let image_token = self.tokenizer.special_token_id("<|image|>")?;
-        let mut prefix = encode(front)?;
-        let suffix = encode(end)?;
+        let image_token = self.voice.tokenizer.special_token_id("<|image|>")?;
+        let mut prefix = self.voice.encode(front)?;
+        let suffix = self.voice.encode(end)?;
         let start = prefix
             .iter()
             .position(|&id| id == image_token)
@@ -747,36 +1373,51 @@ impl VoiceModel {
             !prefix[start + 1..].contains(&image_token) && !suffix.contains(&image_token),
             "extra image placeholder"
         );
-        let vision = VisionModel::load_gguf(projector, self.dialect, None)?;
-        let image = vision.encode_image(path)?;
+        let resized = Instant::now();
+        let patches = ImagePatches::open(path, vision.config())?;
+        let image = vision.image(&patches, "image");
+        eprintln!(
+            "image {} resized to {}x{}, {} vision tokens ({:.2?} preprocessing)",
+            path.display(),
+            patches.resized_size[1],
+            patches.resized_size[0],
+            image.token_count(),
+            resized.elapsed()
+        );
         prefix.splice(
             start..start + 1,
             std::iter::repeat_n(image_token, image.token_count()),
         );
+        let mut session = self.session(seed);
+        session.run_plan(program, &vision.encode(&patches, &image.slot)?)?;
         let task = if speak { Task::Chat } else { Task::Text };
-        self.session(seed)
-            .generate(&prefix, &suffix, waveform, &[(&image, start)], task, None)
+        let prompt = Prompt {
+            prefix,
+            suffix,
+            waveform,
+            images: vec![(image.slot, start)],
+        };
+        session.generate(prompt, task, None, started)
     }
 
     pub fn describe_video(&self, path: &Path, question: &str) -> Result<String> {
-        let projector = self
-            .vision
-            .as_deref()
-            .context("video input requires LFM3-Omni")?;
-        let config = VisionConfig::from_gguf(projector)?;
-        let video = VideoFrames::open(path, &config)?;
+        let started = Instant::now();
+        let (vision, program) = self.vision(true)?;
+        let config: &VisionConfig = vision.config();
+        let video = VideoFrames::open(path, config)?;
         let timestamps = video
             .pairs()
             .map(|(timestamp, _, _)| timestamp)
             .collect::<Vec<_>>();
-        let tokens_per_pair = video.tokens_per_pair(&config);
+        let tokens_per_pair = video.tokens_per_pair(config);
         let rendered = render_prompt(
-            &self.tokenizer,
+            &self.voice.tokenizer,
             &[json!({"role":"user","content":[{"type":"video"}, {"type":"text","text":question}]})],
+            &[],
         )?;
         let prompt = expand_video_span(&rendered, &timestamps, tokens_per_pair)?;
-        let tokens = self.tokenizer.encode_without_special_tokens(&prompt)?;
-        let video_token = self.tokenizer.special_token_id("<|video|>")?;
+        let tokens = self.voice.encode(&prompt)?;
+        let video_token = self.voice.tokenizer.special_token_id("<|video|>")?;
         let starts = video_token_starts(&tokens, video_token, tokens_per_pair)?;
         ensure!(
             starts.len() == timestamps.len(),
@@ -786,320 +1427,49 @@ impl VoiceModel {
             tokens.len() as u64 + REPLY_BUDGET + 1 <= CAPACITY,
             "video prompt and reply budget exceed the context limit"
         );
-
-        let vision = VisionModel::load_video_gguf(projector, self.dialect)?;
-        let started = Instant::now();
-        let pairs = video
-            .pairs()
-            .map(|(_, first, second)| {
-                let first = video.patches(first, &config);
-                let second = video.patches(second, &config);
-                vision.encode_frame_pair(&first, &second)
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let mut session = self.session(0);
+        let encoded = Instant::now();
+        let mut images = Vec::new();
+        for ((index, (_, first, second)), start) in video.pairs().enumerate().zip(starts) {
+            let first = video.patches(first, config);
+            let second = video.patches(second, config);
+            let slot = format!("frames-{index}");
+            session.run_plan(program, &vision.encode_pair(&first, &second, &slot)?)?;
+            images.push((slot, start));
+        }
         eprintln!(
             "video encoded {} frame pairs into {} vision tokens ({:.2?})",
-            pairs.len(),
-            pairs.len() * tokens_per_pair,
-            started.elapsed()
+            images.len(),
+            images.len() * tokens_per_pair,
+            encoded.elapsed()
         );
-        let spans = pairs.iter().zip(starts).collect::<Vec<_>>();
-        Ok(self
-            .session(0)
-            .generate(&tokens, &[], None, &spans, Task::Text, None)?
-            .text)
-    }
-
-    fn main_ref(&self, binding: &Binding) -> Result<MemRef<'_>> {
-        if binding.0.is_empty() {
-            Ok(self.rope.as_ref())
-        } else {
-            self.main.gpu_ref(&binding.0)
-        }
+        let prompt = Prompt {
+            prefix: tokens,
+            suffix: Vec::new(),
+            waveform: None,
+            images,
+        };
+        Ok(session.generate(prompt, Task::Text, None, started)?.text)
     }
 }
 
-impl VoiceSession<'_> {
-    pub fn reset(&mut self) {
-        self.state = None;
-        self.position = 0;
-    }
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    pub fn reply(&mut self, waveform: &[f32]) -> Result<VoiceReply> {
-        self.chat(waveform, None)
-    }
-
-    pub fn reply_timed(&mut self, waveform: &[f32]) -> Result<(VoiceReply, ReplyTimings)> {
-        let start = Instant::now();
-        let mut timings = ReplyTimings::default();
-        let reply = self.chat(waveform, Some(&mut timings))?;
-        timings.total = start.elapsed();
-        Ok((reply, timings))
-    }
-
-    fn chat(&mut self, waveform: &[f32], timings: Option<&mut ReplyTimings>) -> Result<VoiceReply> {
-        let prompt = &self.model.prompt;
-        let prefix = if self.position == 0 {
-            &prompt.first_prefix
-        } else {
-            &prompt.later_prefix
-        };
-        self.generate(
-            prefix,
-            &prompt.suffix,
-            Some(waveform),
-            &[],
-            Task::Chat,
-            timings,
-        )
-    }
-
-    fn generate(
-        &mut self,
-        prefix: &[u64],
-        suffix: &[u64],
-        waveform: Option<&[f32]>,
-        vision: &[(&ImageEmbedding, usize)],
-        task: Task,
-        mut timings: Option<&mut ReplyTimings>,
-    ) -> Result<VoiceReply> {
-        let model = self.model;
-        let frames = waveform.map_or(0, |wave| audio::mel_frame_count(wave.len()) as u64);
-        let prompt_len = prefix.len() as u64 + frames.div_ceil(8) + suffix.len() as u64;
-        ensure!(
-            self.position + prompt_len + self.budget + 1 <= CAPACITY,
-            "prompt and reply budget exceed the context limit"
+    #[test]
+    fn status_unpacks_the_step_kernel_bits() {
+        let bits = 1 + (37 << setup::TEXTS_SHIFT) + (1023 << setup::FRAMES_SHIFT);
+        assert_eq!(
+            Status::new(bits),
+            Status {
+                texts: 37,
+                frames: 1023,
+                done: true
+            }
         );
-        let mel_started = Instant::now();
-        let mel = waveform.map(audio::log_mel).transpose()?;
-        if let Some(timings) = timings.as_mut() {
-            timings.log_mel = mel_started.elapsed();
-        }
-        // A tiny result read on the default stream measures completed GPU work
-        // at the stage boundary. Normal inference does not read this buffer.
-        let timing_probe = timings
-            .as_ref()
-            .map(|_| model.runtime.mem_u64(&[0]))
-            .transpose()?;
-        let sync = || -> Result<()> {
-            if let Some(probe) = &timing_probe {
-                probe.try_to_u64_vec()?;
-            }
-            Ok(())
-        };
-
-        let backbone = model
-            .backbone
-            .iter()
-            .map(|b| model.main_ref(b))
-            .collect::<Result<Vec<_>>>()?;
-        let embeddings = backbone[0];
-        let prompt = if let Some(mel) = &mel {
-            let mel = model.runtime.mem_f32(mel)?;
-            let mut args = vec![mel.into(), frames.into()];
-            for binding in &model.bindings.encode {
-                args.push(model.main_ref(binding)?.into());
-            }
-            let start = Instant::now();
-            let audio = one_buffer(
-                model
-                    .artifact
-                    .exec_values("lfm3-audio.encode-input", args)?,
-            )
-            .context("encoding LFM3-Audio input")?;
-            sync()?;
-            if let Some(timings) = timings.as_mut() {
-                timings.audio_encoder = start.elapsed();
-            }
-            let (front, end);
-            let (prefix, suffix) = if task == Task::Chat && vision.is_empty() {
-                let cached = &model.chat_embeddings;
-                let prefix = if self.position == 0 {
-                    &cached.first_prefix
-                } else {
-                    &cached.later_prefix
-                };
-                (prefix.as_ref(), cached.suffix.as_ref())
-            } else {
-                front = embed_tokens(&model.runtime, &model.artifact, embeddings, prefix)?;
-                end = embed_tokens(&model.runtime, &model.artifact, embeddings, suffix)?;
-                (front.as_ref(), end.as_ref())
-            };
-            one_buffer(model.artifact.exec_values(
-                "lfm3-audio.prompt-audio",
-                vec![prefix.into(), audio.into(), suffix.into()],
-            )?)?
-        } else {
-            embed_tokens(&model.runtime, &model.artifact, embeddings, prefix)?
-        };
-        let mut prompt = prompt;
-        for &(image, start) in vision {
-            prompt = one_buffer(model.artifact.exec_values(
-                "qwen3.mm-insert-image",
-                vec![
-                    prompt.into(),
-                    image.values.as_ref().into(),
-                    (start as u64).into(),
-                    (image.width as u64).into(),
-                ],
-            )?)?;
-        }
-        let generation = model
-            .bindings
-            .depth
-            .iter()
-            .chain(&model.bindings.turn)
-            .map(|b| model.main_ref(b))
-            .collect::<Result<Vec<_>>>()?;
-        let prefill_started = Instant::now();
-        let (cache, history) = match self.state.take() {
-            Some(state) => state,
-            None => {
-                let output = model
-                    .artifact
-                    .exec_values("qwen3.init", vec![CAPACITY.into()])?;
-                let [Value::MemOwn(cache), Value::MemOwn(history)]: [Value; 2] = output
-                    .try_into()
-                    .map_err(|_| anyhow::anyhow!("invalid LFM3-Audio init arity"))?
-                else {
-                    bail!("invalid LFM3-Audio init state");
-                };
-                (cache, history)
-            }
-        };
-        // Any GPU failure after moving the state invalidates the session.
-        let start = std::mem::take(&mut self.position);
-        let mut args = vec![
-            prompt.into(),
-            cache.into(),
-            history.into(),
-            start.into(),
-            CAPACITY.into(),
-            self.budget.into(),
-            (task as u64).into(),
-        ];
-        args.extend(backbone.iter().copied().map(Value::from));
-        let mut state = model
-            .artifact
-            .exec_values("lfm3-audio.prepare", args)
-            .context("prefilling voice conversation")?;
-        let Some(Value::U64(reply_start)) = state.pop() else {
-            bail!("invalid LFM3-Audio prefill position");
-        };
-        ensure!(
-            reply_start == start + prompt_len,
-            "invalid LFM3-Audio prefill length"
-        );
-
-        sync()?;
-        if let Some(timings) = timings.as_mut() {
-            timings.reused_positions = start;
-            timings.prefill_rows = prompt_len;
-            timings.backbone_prefill = prefill_started.elapsed();
-        }
-        let generation_started = Instant::now();
-
-        // Submit bounded batches, as in Qwen3-TTS. Hex updates the schedule,
-        // output lengths, and cache position in the device-owned descriptor.
-        let mut offset = 0;
-        let (texts, frames, position) = loop {
-            let steps = self.slots_per_call.min(self.budget + 1 - offset);
-            let mut args = vec![
-                reply_start.into(),
-                offset.into(),
-                steps.into(),
-                self.budget.into(),
-                CAPACITY.into(),
-                self.seed.into(),
-            ];
-            args.append(&mut state);
-            args.extend(backbone.iter().chain(&generation).copied().map(Value::from));
-            state = model
-                .artifact
-                .exec_values("lfm3-audio.advance", args)
-                .context("generating voice reply")?;
-            let [_, _, _, _, _, _, Value::MemOwn(progress)] = state.as_slice() else {
-                bail!("invalid LFM3-Audio generation state");
-            };
-            let progress = progress.try_to_u64_vec()?;
-            let [texts, frames, position, done, ..] = progress.as_slice() else {
-                bail!("invalid LFM3-Audio generation descriptor");
-            };
-            offset += steps;
-            ensure!(
-                *texts <= self.budget
-                    && *frames <= self.budget - *texts
-                    && *position > reply_start
-                    && *position <= reply_start + offset
-                    && *done <= 1,
-                "invalid LFM3-Audio turn lengths"
-            );
-            if *done == 1 {
-                break (*texts, *frames, *position);
-            }
-            ensure!(
-                offset <= self.budget && *position == reply_start + offset,
-                "LFM3-Audio turn failed to close"
-            );
-        };
-        let [
-            Value::MemOwn(cache),
-            Value::MemOwn(history),
-            _,
-            Value::MemOwn(text),
-            Value::MemOwn(codes),
-            _,
-            _,
-        ]: [Value; 7] = state
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("invalid LFM3-Audio generation arity"))?
-        else {
-            bail!("invalid LFM3-Audio generation outputs");
-        };
-        ensure!(
-            task != Task::Text || frames == 0,
-            "text-only inference returned unexpected speech"
-        );
-        let text = if texts == 0 {
-            String::new()
-        } else {
-            let text = text.try_to_u64_vec()?;
-            let tokens = text
-                .get(..texts as usize)
-                .context("invalid LFM3-Audio text buffer length")?;
-            model.tokenizer.decode(tokens, true)?
-        };
-        if let Some(timings) = timings.as_mut() {
-            timings.generation = generation_started.elapsed();
-        }
-        let decode_started = Instant::now();
-        let samples = if frames == 0 {
-            Vec::new()
-        } else {
-            let mut args = vec![codes.into(), frames.into()];
-            let decoder = model.codec.as_ref().unwrap_or(&model.main);
-            for b in &model.bindings.decode {
-                args.push(decoder.gpu_ref(&b.0)?.into());
-            }
-            let output = model
-                .artifact
-                .exec_values("lfm3-audio.decode", args)
-                .context("decoding LiquidCodec")?;
-            let [Value::MemOwn(spectra)] = output.as_slice() else {
-                bail!("invalid LiquidCodec spectrum output");
-            };
-            let pcm = audio::inverse_spectra(&spectra.try_to_f32_vec()?, &model.window)?;
-            ensure!(
-                pcm.len() == frames as usize * audio::SAMPLES_PER_CODE,
-                "invalid LiquidCodec PCM length"
-            );
-            pcm
-        };
-        if let Some(timings) = timings {
-            timings.speech_decode = decode_started.elapsed();
-        }
-        self.state = Some((cache, history));
-        self.position = position;
-        Ok(VoiceReply { text, samples })
+        let full = (REPLY_BUDGET << setup::TEXTS_SHIFT) + (REPLY_BUDGET << setup::FRAMES_SHIFT);
+        assert_eq!(Status::new(full).texts, REPLY_BUDGET);
+        assert!(!Status::new(full).done);
     }
 }
