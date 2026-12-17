@@ -8,6 +8,7 @@
 //! process's GPU and keeps named results between plans, which is what
 //! sessions build on.
 pub mod local;
+pub mod text;
 
 use safetensors::Dtype;
 
@@ -19,6 +20,9 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 pub enum Error {
     #[error("input length {len} exceeds the model limit of {max}")]
     TooLong { len: usize, max: usize },
+    /// A text request or session longer than the model's context.
+    #[error("{len} tokens exceed the model context of {max}")]
+    Context { len: u64, max: usize },
     #[error("token limit {requested} is outside 1 to {max}")]
     MaxTokens { requested: usize, max: usize },
     #[error("unknown language code {0}")]
@@ -28,6 +32,15 @@ pub enum Error {
     TokenLimit,
     #[error("model produced nonfinite or entirely suppressed logits")]
     NonfiniteLogits,
+    #[error("token ID {0} is outside the vocabulary")]
+    UnknownToken(u64),
+    #[error("decision models do not generate text")]
+    NotGenerative,
+    #[error("model does not answer decisions")]
+    NotDecision,
+    /// A request or session call this model or state cannot take.
+    #[error("{0}")]
+    Usage(&'static str),
     #[error("invalid model output: {0}")]
     InvalidOutput(&'static str),
     #[error("tokenizer failed")]
