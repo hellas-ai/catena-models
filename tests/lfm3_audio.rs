@@ -2,7 +2,8 @@
 //! reply latency. Both need a GPU and the checkpoint.
 use anyhow::{Context, Result, ensure};
 use catena_models::{
-    lfm3_audio::{Checkpoint, REPO, ReplyTimings, audio},
+    harness::{Chunk, U64LE},
+    lfm3_audio::{Checkpoint, REPO, ReplyTimings, audio, stream},
     model::configured_gpu_dialect,
 };
 
@@ -58,7 +59,8 @@ fn replies_match_the_pre_harness_runner() -> Result<()> {
 
 /// Report a reply's stages to its first audio, for `LFM3_AUDIO_WAVS` in one
 /// session. Voice targets first audio within a second; this replies whole,
-/// so first samples follow the full generation.
+/// so first samples follow the full generation. For the streamed reply's
+/// first audio, see `streamed_replies_match_buffered_replies`.
 #[test]
 #[ignore = "requires a GPU, the checkpoint and LFM3_AUDIO_WAVS"]
 fn time_to_first_audio() -> Result<()> {
@@ -123,5 +125,68 @@ fn tool_results_continue_the_session() -> Result<()> {
         session.position() > before,
         "the tool turn added no positions"
     );
+    Ok(())
+}
+
+/// Each WAV of `LFM3_AUDIO_WAVS`, replied to in two sessions with the same
+/// seed: buffered, and streamed with speech decoded every
+/// `LFM3_AUDIO_STREAM_EVERY` steps (default 1). The text and sample count
+/// must be equal. The streamed PCM comes from the device's inverse STFT,
+/// a direct sum over bins, while the buffered reply uses the host FFT, so
+/// 16-bit samples may differ by one where rounding lands differently;
+/// the test reports how many do and fails on any larger difference. It
+/// also checks the chunks: `emitted` holds whole tokens, `audio` whole
+/// samples, and `control` is 0 until the last step.
+#[test]
+#[ignore = "requires a GPU, the checkpoint and LFM3_AUDIO_WAVS"]
+fn streamed_replies_match_buffered_replies() -> Result<()> {
+    let every = std::env::var("LFM3_AUDIO_STREAM_EVERY").map_or(Ok(1), |n| n.parse())?;
+    let model = model()?;
+    let (mut buffered, mut streamed) = (model.session(42), model.session(42));
+    let user = [serde_json::json!({"role":"user","content":[{"type":"audio"}]})];
+    for wav in env("LFM3_AUDIO_WAVS")?.split(':') {
+        let waveform = audio::read_wav(wav.as_ref())?;
+        let expected = buffered.turn(&user, Some(&waveform), None)?;
+        let mut controls = Vec::new();
+        let mut timings = ReplyTimings::default();
+        let reply = streamed.turn_streaming(
+            &user,
+            Some(&waveform),
+            every,
+            Some(&mut timings),
+            &mut |chunk: &Chunk, bytes: &[u8]| {
+                match chunk.name.as_str() {
+                    "emitted" => assert!(chunk.format == U64LE && bytes.len().is_multiple_of(8)),
+                    "audio" => {
+                        assert!(chunk.format == stream::PCM_FORMAT && bytes.len().is_multiple_of(2))
+                    }
+                    "control" => controls.push(Chunk::read_u64(bytes).unwrap()),
+                    other => panic!("unexpected chunk {other}"),
+                }
+                true
+            },
+        )?;
+        assert_eq!(reply.text, expected.text, "{wav}");
+        assert_eq!(reply.samples.len(), expected.samples.len(), "{wav}");
+        let (last, earlier) = controls.split_last().context("no control chunks")?;
+        assert!(*last == 1 && earlier.iter().all(|&c| c == 0), "{wav}");
+        let s16 = |x: f32| (x.clamp(-1., 1.) * 32767.).round() as i32;
+        let differences: Vec<i32> = reply
+            .samples
+            .iter()
+            .zip(&expected.samples)
+            .map(|(&a, &b)| (s16(a) - s16(b)).abs())
+            .collect();
+        let differing = differences.iter().filter(|&&d| d != 0).count();
+        eprintln!(
+            "{wav}: {differing} of {} samples differ; first audio at {:.2} ms, buffered reply {:.2} ms",
+            differences.len(),
+            timings
+                .first_audio_samples
+                .map_or(-1.0, |d| d.as_secs_f64() * 1e3),
+            timings.total.as_secs_f64() * 1e3,
+        );
+        assert!(differences.iter().all(|&d| d <= 1), "{wav}");
+    }
     Ok(())
 }

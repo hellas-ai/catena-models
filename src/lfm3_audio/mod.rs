@@ -9,6 +9,7 @@
 pub mod audio;
 mod gguf;
 mod setup;
+pub mod stream;
 
 #[cfg(test)]
 mod checkpoint_tests;
@@ -27,8 +28,8 @@ use serde_json::{Value as Json, json};
 use self::setup::{Binder, Source, Storage, Weights};
 use crate::{
     harness::{
-        Arg, Buffer, Call, Chunk, Data, Executor, Output, Plan, Program, Step, StepArg, Tensor,
-        Tensors,
+        Arg, Buffer, Call, Chunk, Data, Executor, Output, Plan, Program, Step, StepArg, Stop,
+        Tensor, Tensors, U64LE,
         local::{self, Loaded, Local},
     },
     hfhub::{read_json, resolve_model_files},
@@ -707,6 +708,9 @@ pub struct VoiceReply {
     pub samples: Vec<f32>,
 }
 
+/// How often a streamed turn decodes, and where its chunks go.
+type Streaming<'e> = (u64, &'e mut dyn FnMut(&Chunk, &[u8]) -> bool);
+
 /// One prompt of a reply: token rows, the user's audio between `prefix`
 /// and `suffix`, and image embeddings kept as session slots, each written
 /// over the prompt rows from its start.
@@ -773,6 +777,39 @@ impl<E: Executor> Session<'_, E> {
         waveform: Option<&[f32]>,
         timings: Option<&mut ReplyTimings>,
     ) -> Result<VoiceReply> {
+        self.chat(messages, waveform, timings, None)
+    }
+
+    /// [`Session::turn`] as one plan that publishes the reply as it is
+    /// made: `emitted` text tokens (u64le) after each step, `audio`
+    /// ([`stream::PCM_FORMAT`]) every `every` steps (1 to
+    /// [`stream::MAX_EVERY`]), and a `control` value that is 1 once the
+    /// reply and all its samples are out. `emit` sees each chunk and may
+    /// decline more. The reply's samples are the streamed PCM; they match
+    /// [`Session::turn`]'s up to float rounding in the inverse STFT.
+    pub fn turn_streaming(
+        &mut self,
+        messages: &[Json],
+        waveform: Option<&[f32]>,
+        every: u64,
+        timings: Option<&mut ReplyTimings>,
+        emit: &mut dyn FnMut(&Chunk, &[u8]) -> bool,
+    ) -> Result<VoiceReply> {
+        ensure!(
+            (1..=stream::MAX_EVERY).contains(&every),
+            "decode every 1 to {} steps",
+            stream::MAX_EVERY
+        );
+        self.chat(messages, waveform, timings, Some((every, emit)))
+    }
+
+    fn chat(
+        &mut self,
+        messages: &[Json],
+        waveform: Option<&[f32]>,
+        timings: Option<&mut ReplyTimings>,
+        stream: Option<Streaming<'_>>,
+    ) -> Result<VoiceReply> {
         let started = Instant::now();
         let voice = self.voice;
         let mut new = messages;
@@ -828,7 +865,7 @@ impl<E: Executor> Session<'_, E> {
             waveform,
             images: Vec::new(),
         };
-        self.generate(prompt, Task::Chat, timings, started)
+        self.generate(prompt, Task::Chat, timings, started, stream)
     }
 
     /// Run `plan` of another program, such as the vision encoder, in this
@@ -870,6 +907,7 @@ impl<E: Executor> Session<'_, E> {
         task: Task,
         mut timings: Option<&mut ReplyTimings>,
         started: Instant,
+        stream: Option<Streaming<'_>>,
     ) -> Result<VoiceReply> {
         let voice = self.voice;
         let frames = prompt
@@ -891,7 +929,8 @@ impl<E: Executor> Session<'_, E> {
         let images: Vec<String> = prompt.images.iter().map(|(slot, _)| slot.clone()).collect();
         let mut state = self.take()?;
 
-        // The audio encoder.
+        // The audio encoder. A streamed turn runs it in its one plan.
+        let mut encode = None;
         if let Some(mel) = mel {
             let mut args = vec![Arg::Input(MEL.into()), Arg::U64(frames)];
             args.extend(voice.weights.encode.iter().cloned());
@@ -911,11 +950,15 @@ impl<E: Executor> Session<'_, E> {
                 keep,
                 ..Plan::default()
             };
-            let encoder_started = Instant::now();
-            self.run(&mut state, &plan)
-                .context("encoding LFM3-Audio input")?;
-            if let Some(timings) = timings.as_mut() {
-                timings.audio_encoder = encoder_started.elapsed();
+            if stream.is_some() {
+                encode = Some(plan);
+            } else {
+                let encoder_started = Instant::now();
+                self.run(&mut state, &plan)
+                    .context("encoding LFM3-Audio input")?;
+                if let Some(timings) = timings.as_mut() {
+                    timings.audio_encoder = encoder_started.elapsed();
+                }
             }
         }
 
@@ -985,6 +1028,14 @@ impl<E: Executor> Session<'_, E> {
             keep: keep.clone(),
             ..Plan::default()
         };
+        if let Some((every, emit)) = stream {
+            let mut plan = plan;
+            if let Some(encode) = encode {
+                plan.inputs.splice(0..0, encode.inputs);
+                plan.calls.splice(0..0, encode.calls);
+            }
+            return self.stream(state, plan, reply_start, every, timings, started, emit);
+        }
         let prefill_started = Instant::now();
         self.run(&mut state, &plan)
             .context("prefilling voice conversation")?;
@@ -1150,6 +1201,158 @@ impl<E: Executor> Session<'_, E> {
         }
         Ok(VoiceReply { text, samples })
     }
+
+    /// Finish `prefill`, which binds the generation state, with the
+    /// streaming step, run as one plan.
+    #[allow(clippy::too_many_arguments)]
+    fn stream(
+        &mut self,
+        mut state: E::State,
+        prefill: Plan,
+        reply_start: u64,
+        every: u64,
+        mut timings: Option<&mut ReplyTimings>,
+        started: Instant,
+        emit: &mut dyn FnMut(&Chunk, &[u8]) -> bool,
+    ) -> Result<VoiceReply> {
+        let voice = self.voice;
+        let mut args = vec![
+            StepArg::Arg(Arg::Slot(REPLY_START.into())),
+            StepArg::Arg(Arg::Counter(0)),
+        ];
+        args.extend(
+            [self.slots_per_call, self.budget, CAPACITY, self.seed]
+                .map(|n| StepArg::Arg(Arg::U64(n))),
+        );
+        args.extend(STATE.map(|s| StepArg::Arg(Arg::Slot(s.into()))));
+        let weights = &voice.weights;
+        args.extend(
+            weights
+                .backbone
+                .iter()
+                .chain(&weights.depth)
+                .chain(&weights.turn)
+                .cloned()
+                .map(StepArg::Arg),
+        );
+        args.extend([
+            StepArg::Arg(Arg::U64(every)),
+            StepArg::FirstThen {
+                first: Arg::Zeroed(32),
+                then: Arg::Slot(stream::CURSOR.into()),
+            },
+            StepArg::Arg(Arg::Input(stream::WINDOW.into())),
+        ]);
+        args.extend(weights.decode.iter().cloned().map(StepArg::Arg));
+        let mut bind: Vec<_> = STATE.iter().map(|s| Some(s.to_string())).collect();
+        bind.extend(
+            [
+                stream::CURSOR,
+                stream::TEXT_CHUNK,
+                stream::TEXT_LEN,
+                stream::PCM,
+                stream::PCM_LEN,
+                stream::CONTROL,
+            ]
+            .map(|s| Some(s.to_owned())),
+        );
+        let mut plan = prefill;
+        plan.inputs.push(Buffer {
+            name: stream::WINDOW.into(),
+            data: Data::F32(voice.window.clone()),
+        });
+        // After the slots run out, steps only flush held-back samples.
+        let max_steps = (self.budget + 1).div_ceil(self.slots_per_call) + every - 1;
+        plan.step = Some(Step {
+            entry: stream::STREAM.into(),
+            args,
+            bind,
+            stop: Some(Stop {
+                slot: stream::CONTROL.into(),
+                any_of: vec![1],
+            }),
+            chunks: vec![
+                Chunk {
+                    slot: stream::TEXT_CHUNK.into(),
+                    len: Some(stream::TEXT_LEN.into()),
+                    name: "emitted".into(),
+                    format: U64LE.into(),
+                    max_bytes: stream::MAX_TEXT_BYTES,
+                },
+                Chunk {
+                    slot: stream::PCM.into(),
+                    len: Some(stream::PCM_LEN.into()),
+                    name: "audio".into(),
+                    format: stream::PCM_FORMAT.into(),
+                    max_bytes: stream::MAX_PCM_BYTES,
+                },
+                Chunk::u64(stream::CONTROL, "control"),
+            ],
+            max_steps,
+        });
+        plan.outputs = vec![Output {
+            slot: PROGRESS.into(),
+            max_bytes: 1024,
+        }];
+        plan.keep = vec![CACHE.into(), HISTORY.into()];
+        let (mut tokens, mut pcm, mut finished) = (Vec::new(), Vec::new(), false);
+        let (mut first_text, mut first_audio) = (None, None);
+        let outputs = self
+            .executor
+            .run(
+                self.program,
+                &plan,
+                &mut state,
+                None,
+                &mut |chunk, bytes| {
+                    match chunk.name.as_str() {
+                        "emitted" => {
+                            first_text.get_or_insert_with(|| started.elapsed());
+                            tokens.extend(words(bytes));
+                        }
+                        "audio" => {
+                            first_audio.get_or_insert_with(|| started.elapsed());
+                            pcm.extend(
+                                bytes
+                                    .as_chunks::<2>()
+                                    .0
+                                    .iter()
+                                    .map(|&b| i16::from_le_bytes(b)),
+                            );
+                        }
+                        _ => finished = bytes == 1_u64.to_le_bytes(),
+                    }
+                    emit(chunk, bytes)
+                },
+            )
+            .context("streaming voice reply")?;
+        ensure!(finished, "LFM3-Audio turn failed to close");
+        let progress = words(&outputs.first().context("missing progress")?.1);
+        let [texts, frames, position, ..] = progress.as_slice() else {
+            bail!("invalid LFM3-Audio generation descriptor");
+        };
+        ensure!(
+            tokens.len() as u64 == *texts
+                && pcm.len() == *frames as usize * audio::SAMPLES_PER_CODE
+                && *position > reply_start,
+            "invalid LFM3-Audio streamed reply"
+        );
+        self.state = Some(state);
+        self.position = *position;
+        if let Some(timings) = timings.as_mut() {
+            timings.first_text = first_text;
+            timings.first_audio_samples = first_audio;
+            timings.text_tokens = *texts;
+            timings.audio_frames = *frames;
+            timings.positions = position - reply_start;
+            timings.total = started.elapsed();
+            timings.generation = timings.total;
+        }
+        Ok(VoiceReply {
+            text: voice.tokenizer.decode(&tokens, true)?,
+            samples: pcm.iter().map(|&s| f32::from(s) / 32767.0).collect(),
+        })
+    }
 }
 
 /// What one generation step reports.
@@ -1277,7 +1480,7 @@ impl VoiceModel {
         };
         Ok(self
             .session(0)
-            .generate(prompt, Task::Text, None, started)?
+            .generate(prompt, Task::Text, None, started, None)?
             .text)
     }
 
@@ -1311,7 +1514,7 @@ impl VoiceModel {
         };
         let reply = self
             .session(seed)
-            .generate(prompt, Task::Tts, None, started)?;
+            .generate(prompt, Task::Tts, None, started, None)?;
         ensure!(!reply.samples.is_empty(), "TTS returned no speech");
         Ok(reply.samples)
     }
@@ -1397,7 +1600,7 @@ impl VoiceModel {
             waveform,
             images: vec![(image.slot, start)],
         };
-        session.generate(prompt, task, None, started)
+        session.generate(prompt, task, None, started, None)
     }
 
     pub fn describe_video(&self, path: &Path, question: &str) -> Result<String> {
@@ -1449,7 +1652,9 @@ impl VoiceModel {
             waveform: None,
             images,
         };
-        Ok(session.generate(prompt, Task::Text, None, started)?.text)
+        Ok(session
+            .generate(prompt, Task::Text, None, started, None)?
+            .text)
     }
 }
 

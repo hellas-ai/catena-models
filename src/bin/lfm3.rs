@@ -80,6 +80,11 @@ struct Args {
     /// later calls; interactive chat asks instead.
     #[arg(long, requires = "tools")]
     tool_result: Vec<String>,
+    /// Run each chat reply as one streaming plan, decoding speech every N
+    /// steps (1 to 4) as it is generated. --timings then reports when the
+    /// first samples arrived.
+    #[arg(long, value_name = "N", conflicts_with_all = ["asr", "tts", "image", "video"])]
+    stream_every: Option<u64>,
     /// Validate the checkpoint and print its cache directory.
     #[arg(long)]
     inspect: bool,
@@ -207,12 +212,17 @@ fn main() -> Result<()> {
     let mut results = args.tool_result.iter();
     if !interactive {
         for (index, input) in args.input_wav.iter().enumerate() {
-            let mut reply = reply(&mut session, &audio::read_wav(input)?, args.timings)?;
+            let mut reply = reply(
+                &mut session,
+                &audio::read_wav(input)?,
+                args.timings,
+                args.stream_every,
+            )?;
             report(&reply, true);
             while calls_tool(&reply)
                 && let Some(result) = results.next()
             {
-                reply = tool_reply(&mut session, result, args.timings)?;
+                reply = tool_reply(&mut session, result, args.timings, args.stream_every)?;
                 report(&reply, true);
             }
             if index + 1 == args.input_wav.len()
@@ -241,7 +251,8 @@ fn main() -> Result<()> {
             "" => {}
             _ => continue,
         }
-        let mut next = record().and_then(|samples| reply(&mut session, &samples, args.timings));
+        let mut next = record()
+            .and_then(|samples| reply(&mut session, &samples, args.timings, args.stream_every));
         while let Ok(reply) = &next {
             report(reply, true);
             if let Err(error) = play(&reply.samples) {
@@ -258,7 +269,7 @@ fn main() -> Result<()> {
             if result.is_empty() {
                 break;
             }
-            next = tool_reply(&mut session, result, args.timings);
+            next = tool_reply(&mut session, result, args.timings, args.stream_every);
         }
         if let Err(error) = next {
             eprintln!("{error:#}");
@@ -267,12 +278,18 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn reply(session: &mut VoiceSession<'_>, samples: &[f32], timings: bool) -> Result<VoiceReply> {
+fn reply(
+    session: &mut VoiceSession<'_>,
+    samples: &[f32],
+    timings: bool,
+    stream: Option<u64>,
+) -> Result<VoiceReply> {
     turn(
         session,
         &[json!({"role":"user","content":[{"type":"audio"}]})],
         Some(samples),
         timings,
+        stream,
     )
 }
 
@@ -280,12 +297,18 @@ fn calls_tool(reply: &VoiceReply) -> bool {
     reply.text.contains("<tool_call>")
 }
 
-fn tool_reply(session: &mut VoiceSession<'_>, result: &str, timings: bool) -> Result<VoiceReply> {
+fn tool_reply(
+    session: &mut VoiceSession<'_>,
+    result: &str,
+    timings: bool,
+    stream: Option<u64>,
+) -> Result<VoiceReply> {
     turn(
         session,
         &[json!({"role":"tool","content":result})],
         None,
         timings,
+        stream,
     )
 }
 
@@ -294,12 +317,19 @@ fn turn(
     messages: &[Json],
     samples: Option<&[f32]>,
     timings: bool,
+    stream: Option<u64>,
 ) -> Result<VoiceReply> {
-    if !timings {
-        return session.turn(messages, samples, None);
-    }
     let mut t = ReplyTimings::default();
-    let reply = session.turn(messages, samples, Some(&mut t))?;
+    let measured = timings.then_some(&mut t);
+    let reply = match stream {
+        None => session.turn(messages, samples, measured)?,
+        Some(every) => {
+            session.turn_streaming(messages, samples, every, measured, &mut |_, _| true)?
+        }
+    };
+    if !timings {
+        return Ok(reply);
+    }
     let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
     let at = |d: Option<std::time::Duration>| d.map_or(-1.0, ms);
     // The quantities of Voice's resident Omni measurements, then the stages.

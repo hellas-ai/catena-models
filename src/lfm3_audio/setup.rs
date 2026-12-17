@@ -449,11 +449,13 @@ pub(super) fn source(
             .replace("} lfm3.project.fast ", "} stdlib.lfm3-audio.vocab ");
     }
     let (graph, step) = step_source(&graph)?;
+    let stream = super::stream::stream_source(&graph, ADVANCE)?;
     append_hex(&mut source, &graph);
     if omni {
         append_hex(&mut source, include_str!("../catena/lfm3_multimodal.hex"));
     }
     append_hex(&mut source, &step);
+    append_hex(&mut source, &stream);
     let copies = copy_source(copies);
     if !copies.is_empty() {
         append_hex(&mut source, &copies);
@@ -512,7 +514,12 @@ mod tests {
                 .join()
                 .map_err(|_| anyhow::anyhow!("{dialect:?} compiler panicked"))?
                 .with_context(|| format!("{dialect:?}"))?;
-            for entry in [STEP, "lfm3-audio.weights.f32-to-bf16", "lfm3-audio.decode"] {
+            for entry in [
+                STEP,
+                super::super::stream::STREAM,
+                "lfm3-audio.weights.f32-to-bf16",
+                "lfm3-audio.decode",
+            ] {
                 assert!(
                     module.functions.iter().any(|f| f.source_name == entry),
                     "{dialect:?} has no {entry}"
