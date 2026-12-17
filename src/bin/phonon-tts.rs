@@ -1,5 +1,8 @@
 use anyhow::Result;
-use catena_models::phonon::{DEFAULT_MODEL, DEFAULT_VOICE, Phonon};
+use catena_models::{
+    harness::{Executor, Speak, local::Local},
+    phonon::{DEFAULT_MODEL, DEFAULT_VOICE, Layout, Phonon},
+};
 use clap::{Parser, ValueEnum};
 use std::{path::PathBuf, time::Instant};
 
@@ -59,13 +62,42 @@ fn main() -> Result<()> {
         .as_deref()
         .or_else(|| args.language.map(Language::model))
         .unwrap_or(DEFAULT_MODEL);
-    let model = Phonon::load_model_with_voice(checkpoint, &args.voice)?;
+    let layout = Layout::resolve(checkpoint)?;
+    let local = Local::new(
+        layout.checkpoint(),
+        catena_models::model::configured_gpu_dialect()?,
+    )?;
+    let model = Phonon::open(&layout, &local, args.seed)?;
+    layout.fetch(model.voice(&args.voice)?)?;
+    let plan = model.plan(
+        Speak {
+            text: &args.text,
+            voice: &args.voice,
+            speed: 1.,
+        },
+        &local,
+    )?;
+    let program = local.load(model.program())?;
     if args.timings {
         eprintln!("load and compile {:.3}s", start.elapsed().as_secs_f64());
     }
-    model
-        .synthesize(&args.text, args.seed, args.timings)?
-        .write_wav(&args.output)?;
+    let start = Instant::now();
+    let outputs = local.run(
+        &program,
+        &plan,
+        &mut Default::default(),
+        None,
+        &mut |_, _| true,
+    )?;
+    let outputs: Vec<_> = outputs
+        .iter()
+        .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
+        .collect();
+    let audio = model.decode(&outputs)?;
+    if args.timings {
+        eprintln!("synthesis {:.3}s", start.elapsed().as_secs_f64());
+    }
+    audio.write_wav(&args.output)?;
     println!("{}", args.output.display());
     Ok(())
 }
