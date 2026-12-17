@@ -1,5 +1,5 @@
 //! Qwen3, Qwen3.5 and LFM3 text models stored as plain GGUF tensors, and
-//! Qwen3 and Qwen3.5 dense models stored as Hugging Face safetensors.
+//! Qwen3 and Qwen3.5 models stored as Hugging Face safetensors.
 //!
 //! The program's `qwen3.init` allocates a session's state and `qwen3` appends
 //! tokens to it, returning BF16 logits and the greedy next token. A session
@@ -121,7 +121,7 @@ impl Text {
         Self::with_weights(config, weights, Default::default(), options)
     }
 
-    /// Open the Qwen3 or Qwen3.5 dense model `config` describes, stored as
+    /// Open the Qwen3 or Qwen3.5 model `config` describes, stored as
     /// Hugging Face safetensors. `shards` names the file holding each tensor
     /// (see [`shards`]) and `tensors` describes those files.
     pub fn open_safetensors(

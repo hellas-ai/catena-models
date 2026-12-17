@@ -16,7 +16,7 @@ use crate::{
 };
 
 /// A loaded text model: plain GGUF Qwen3, Qwen3.5 and LFM3 checkpoints, and
-/// dense Qwen3 and Qwen3.5 safetensors, run as [`harness`](crate::harness)
+/// Qwen3 and Qwen3.5 safetensors, run as [`harness`](crate::harness)
 /// plans on a local executor.
 pub struct Model {
     text: Text,

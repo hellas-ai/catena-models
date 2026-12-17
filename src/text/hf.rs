@@ -2,14 +2,14 @@
 //!
 //! The program reads the GGUF layout. Hugging Face stores Qwen3.5 norms
 //! without their +1, `A_log` instead of `-exp(A_log)`, and linear-attention
-//! value heads grouped by key instead of tiled by replica. Setup calls apply
-//! those transforms, and casts to the types the GGUF layout stores, once on
-//! the device, one tensor per call so only that tensor's stored copy is
-//! resident beside the results; every other tensor is passed as stored.
-use std::{
-    collections::{BTreeMap, btree_map::Entry},
-    path::Path,
-};
+//! value heads grouped by key instead of tiled by replica. Mixture-of-experts
+//! checkpoints store one matrix per expert, or each expert's gate and up
+//! rows fused, where the layout stacks each projection's experts. Setup calls
+//! apply those transforms, and casts to the types the GGUF layout stores,
+//! once on the device, one weight per call so only that weight's stored
+//! tensors are resident beside the results; every other tensor is passed as
+//! stored.
+use std::{collections::BTreeMap, fmt::Write, path::Path};
 
 use anyhow::{Context, anyhow};
 use safetensors::Dtype;
@@ -17,8 +17,8 @@ use safetensors::Dtype;
 use crate::{
     harness::{Arg, Call, Error, Result, Tensor, Tensors},
     hfhub::{SafetensorsIndex, read_json},
-    qwen::{call, header, nested_product, pack, unpack},
-    spec::{ModelArchitecture, ModelConfig, WeightDtype, weight_specs},
+    qwen::{c, call, header, nested_product, pack, unpack},
+    spec::{ModelConfig, WeightDtype, weight_specs},
 };
 
 const REF: &str = "((cap.ref mem) val)";
@@ -63,9 +63,11 @@ enum Value {
     NegativeExp,
 }
 
-/// Value heads are grouped by key in Hugging Face checkpoints and tiled by
-/// replica in the GGUF layout. Each run of `row` elements keeps its first
-/// `prefix` elements and reorders the `block`-element heads after them.
+/// Where each result element is read from. Results come in runs of `row`
+/// elements; run `r` reads the stored run at `r * stride + offset`. Value
+/// heads are grouped by key in Hugging Face checkpoints and tiled by replica
+/// in the GGUF layout, so each run keeps its first `prefix` elements and
+/// reorders the `block`-element heads after them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Layout {
     row: usize,
@@ -73,6 +75,8 @@ struct Layout {
     block: usize,
     keys: usize,
     replicas: usize,
+    stride: usize,
+    offset: usize,
 }
 
 impl Layout {
@@ -83,6 +87,8 @@ impl Layout {
             block: 1,
             keys: 1,
             replicas: 1,
+            stride: count,
+            offset: 0,
         }
     }
 
@@ -115,6 +121,8 @@ impl Layout {
             block,
             keys,
             replicas: values / keys,
+            stride: row,
+            offset: 0,
         })
     }
 }
@@ -131,11 +139,12 @@ fn value(config: &ModelConfig, name: &str) -> Value {
     }
 }
 
-fn storage(dtype: Dtype) -> Option<&'static str> {
+fn storage(name: &str, dtype: Dtype) -> Result<&'static str> {
     match dtype {
-        Dtype::BF16 => Some("bf16"),
-        Dtype::F32 => Some("f32"),
-        _ => None,
+        Dtype::BF16 => Ok("bf16"),
+        Dtype::F32 => Ok("f32"),
+        Dtype::F8_E4M3 => Err(Error::Unsupported("FP8 safetensors")),
+        _ => Err(anyhow!("{name} is {dtype:?}, expected BF16 or F32").into()),
     }
 }
 
@@ -170,6 +179,8 @@ fn kernel(entry: &str, value: Value, input: &str, output: &str) -> String {
         ("block", U64),
         ("keys", U64),
         ("replicas", U64),
+        ("stride", U64),
+        ("offset", U64),
     ];
     let names: Vec<_> = args.iter().map(|(name, _)| name.to_string()).collect();
     let types: Vec<_> = args.iter().map(|(_, ty)| ty.to_string()).collect();
@@ -198,18 +209,12 @@ fn kernel(entry: &str, value: Value, input: &str, output: &str) -> String {
 }
 
 /// Plan the setup of the Qwen checkpoint whose tensors `shards` places.
-/// Mixture-of-experts and quantized checkpoints are refused.
+/// Quantized checkpoints are refused.
 pub(super) fn setup(
     config: &ModelConfig,
     shards: &BTreeMap<String, String>,
     tensors: &impl Tensors,
 ) -> Result<Setup> {
-    if matches!(
-        config.architecture,
-        ModelArchitecture::Qwen35Moe | ModelArchitecture::Qwen4Moe
-    ) {
-        return Err(Error::Unsupported("Qwen MoE safetensors"));
-    }
     if shards.keys().any(|name| name.ends_with(".weight_packed")) {
         return Err(Error::Unsupported("NVFP4 safetensors"));
     }
@@ -230,43 +235,65 @@ fn plan(
         }
         prefix = nested;
     }
-    let mut kernels = BTreeMap::new();
-    let mut calls = Vec::new();
-    // A tied output head passes the embedding's argument again.
-    let mut prepared = BTreeMap::<String, Arg>::new();
+    let checkpoint_name = |name: &str| match name.strip_prefix("model.") {
+        Some(rest) => format!("{prefix}{rest}"),
+        None => name.to_owned(),
+    };
+    let mut setup = Planner {
+        tensors,
+        shards,
+        kernels: BTreeMap::new(),
+        calls: Vec::new(),
+    };
+    let mut embedding = None;
     let mut weights = Vec::new();
     for spec in weight_specs(config)? {
-        let name = if spec.name == "lm_head.weight" && config.output_weight_tied {
-            "model.embed_tokens.weight"
-        } else {
-            &spec.name
-        };
-        let name = match name.strip_prefix("model.") {
-            Some(rest) => format!("{prefix}{rest}"),
-            None => name.to_owned(),
-        };
-        let vacant = match prepared.entry(name.clone()) {
-            Entry::Occupied(entry) => {
-                weights.push(entry.get().clone());
+        if spec.name == "lm_head.weight" && config.output_weight_tied {
+            // A tied output head passes the embedding's argument again.
+            weights.push(
+                embedding
+                    .clone()
+                    .context("the embedding precedes the head")?,
+            );
+            continue;
+        }
+        let mut name = checkpoint_name(&spec.name);
+        let mut shape = spec.shape.clone();
+        let mut layout = None;
+        if let Some((layer, projection)) = name.rsplit_once(".mlp.experts.") {
+            let first = checkpoint_name(&spec.sources[0].name);
+            if shards.contains_key(&first) {
+                let sources = spec.sources.iter().map(|s| checkpoint_name(&s.name));
+                weights.push(setup.pack(sources.collect(), &spec.sources[0].shape)?);
                 continue;
             }
-            Entry::Vacant(entry) => entry,
-        };
+            // Fused checkpoints store each expert's gate and up halves together.
+            let count = spec.element_count() / config.num_experts;
+            match projection {
+                "gate_proj.weight" | "up_proj.weight" => {
+                    let half = usize::from(projection == "up_proj.weight");
+                    layout = Some(Layout {
+                        row: count,
+                        stride: 2 * count,
+                        offset: half * count,
+                        ..Layout::identity(count)
+                    });
+                    shape[1] *= 2;
+                    name = format!("{layer}.mlp.experts.gate_up_proj");
+                }
+                _ => name.truncate(name.len() - ".weight".len()),
+            }
+        }
         let file = shards
             .get(&name)
             .with_context(|| format!("checkpoint has no tensor {name}"))?;
         let stored = tensors.stored(file, &name)?;
-        let mut shape = spec.shape.clone();
         // Hugging Face keeps the convolution's channel axis.
         if spec.name.ends_with(".linear_attn.conv1d.weight") && stored.shape.len() == 3 {
             shape.insert(1, 1);
         }
         let dtype = tensors.tensor(file, &name, &shape)?;
-        if dtype == Dtype::F8_E4M3 {
-            return Err(Error::Unsupported("FP8 safetensors"));
-        }
-        let input =
-            storage(dtype).with_context(|| format!("{name} is {dtype:?}, expected BF16 or F32"))?;
+        let input = storage(&name, dtype)?;
         let output = match spec.dtype {
             WeightDtype::Bf16 => "bf16",
             WeightDtype::F32 => "f32",
@@ -275,7 +302,7 @@ fn plan(
             }
         };
         let value = value(config, &spec.name);
-        let layout = Layout::for_tensor(config, &spec.name, &shape);
+        let layout = layout.or_else(|| Layout::for_tensor(config, &spec.name, &shape));
         let tensor = Tensor {
             file: file.clone(),
             name,
@@ -289,43 +316,168 @@ fn plan(
             Arg::Tensor(tensor)
         } else {
             let count = spec.element_count();
-            let Layout {
-                row,
-                prefix,
-                block,
-                keys,
-                replicas,
-            } = layout.unwrap_or(Layout::identity(count));
-            let entry = format!(
-                "qwen.weights.{}-{input}-{output}",
-                match value {
-                    Value::Copy => "copy",
-                    Value::AddOne => "add-one",
-                    Value::NegativeExp => "negative-exp",
-                }
-            );
-            kernels
-                .entry(entry.clone())
-                .or_insert_with(|| kernel(&entry, value, input, output));
-            let slot = format!("weight-{}", calls.len());
-            calls.push(Call {
-                entry,
-                args: [Arg::Tensor(tensor)]
-                    .into_iter()
-                    .chain([row, prefix, block, keys, replicas, count].map(|n| Arg::U64(n as u64)))
-                    .collect(),
-                bind: vec![Some(slot.clone())],
-            });
-            Arg::Slot(slot)
+            setup.transform(
+                tensor,
+                value,
+                input,
+                output,
+                layout.unwrap_or(Layout::identity(count)),
+                count,
+            )
         };
-        vacant.insert(arg.clone());
+        if spec.name == "model.embed_tokens.weight" {
+            embedding = Some(arg.clone());
+        }
         weights.push(arg);
     }
+    let Planner { kernels, calls, .. } = setup;
     Ok(Setup {
         source: kernels.into_values().collect(),
         calls,
         weights,
     })
+}
+
+/// The setup calls of one checkpoint and the entries they use.
+struct Planner<'a, T> {
+    tensors: &'a T,
+    shards: &'a BTreeMap<String, String>,
+    kernels: BTreeMap<String, String>,
+    calls: Vec<Call>,
+}
+
+impl<T: Tensors> Planner<'_, T> {
+    /// Bind the next setup slot with `call`.
+    fn call(&mut self, entry: String, args: Vec<Arg>) -> Arg {
+        let slot = format!("weight-{}", self.calls.len());
+        self.calls.push(Call {
+            entry,
+            args,
+            bind: vec![Some(slot.clone())],
+        });
+        Arg::Slot(slot)
+    }
+
+    /// Write `count` elements of `tensor`, read in `layout`, with `value` applied.
+    fn transform(
+        &mut self,
+        tensor: Tensor,
+        value: Value,
+        input: &'static str,
+        output: &'static str,
+        layout: Layout,
+        count: usize,
+    ) -> Arg {
+        let entry = format!(
+            "qwen.weights.{}-{input}-{output}",
+            match value {
+                Value::Copy => "copy",
+                Value::AddOne => "add-one",
+                Value::NegativeExp => "negative-exp",
+            }
+        );
+        self.kernels
+            .entry(entry.clone())
+            .or_insert_with(|| kernel(&entry, value, input, output));
+        let Layout {
+            row,
+            prefix,
+            block,
+            keys,
+            replicas,
+            stride,
+            offset,
+        } = layout;
+        let numbers = [row, prefix, block, keys, replicas, stride, offset, count];
+        let args = [Arg::Tensor(tensor)]
+            .into_iter()
+            .chain(numbers.map(|n| Arg::U64(n as u64)))
+            .collect();
+        self.call(entry, args)
+    }
+
+    /// Stack the BF16 expert matrices `names`, each of `shape`, in order.
+    fn pack(&mut self, names: Vec<String>, shape: &[usize]) -> Result<Arg> {
+        let mut args = Vec::with_capacity(names.len() + 1);
+        let mut input = None;
+        for name in names {
+            let file = self
+                .shards
+                .get(&name)
+                .with_context(|| format!("checkpoint has no tensor {name}"))?;
+            let dtype = storage(&name, self.tensors.tensor(file, &name, shape)?)?;
+            if input.is_some_and(|input| input != dtype) {
+                return Err(anyhow!("{name}: experts of one projection differ in type").into());
+            }
+            input = Some(dtype);
+            args.push(Arg::Tensor(Tensor {
+                file: file.clone(),
+                name,
+            }));
+        }
+        let input = input.context("a projection has no experts")?;
+        let experts = args.len();
+        let entry = format!("qwen.weights.pack-{experts}-{input}");
+        self.kernels
+            .entry(entry.clone())
+            .or_insert_with(|| pack_kernel(&entry, experts, input));
+        args.push(Arg::U64(shape.iter().product::<usize>() as u64));
+        Ok(self.call(entry, args))
+    }
+}
+
+/// The entry that stacks `experts` matrices of one element count into one
+/// BF16 tensor, each written in place after the ones before it.
+fn pack_kernel(entry: &str, experts: usize, input: &str) -> String {
+    let family = format!("stdlib.{entry}");
+    let value = if input == "bf16" {
+        "[.value]"
+    } else {
+        "[.value] f32.to-bf16"
+    };
+    let mut s = include_str!("../catena/qwen_weight_place.hex")
+        .replace("{{FAMILY}}", &family)
+        .replace("{{VALUE}}", value)
+        .replace("{{INPUT}}", input)
+        .replace("{{OUTPUT}}", "bf16");
+    let names: Vec<_> = (0..experts).map(|i| format!("expert{i}")).collect();
+    let mut inputs: Vec<_> = names.iter().map(|name| (name.as_str(), REF)).collect();
+    inputs.push(("count", U64));
+    header(&mut s, entry, &inputs, OWN);
+    call(
+        &mut s,
+        &["count", &c(experts)],
+        "stdlib.models.memory.u64.mul",
+        "total",
+    );
+    call(
+        &mut s,
+        &["total"],
+        "stdlib.models.memory.alloc-bf16",
+        "out0",
+    );
+    for (i, name) in names.iter().enumerate() {
+        call(
+            &mut s,
+            &["count", &c(i)],
+            "stdlib.models.memory.u64.mul",
+            &format!("offset{i}"),
+        );
+        // The element loop reads its tensor and the offset as one pair.
+        pack(
+            &mut s,
+            &[name.clone(), format!("offset{i}")],
+            &format!("placed{i}"),
+        );
+        call(
+            &mut s,
+            &[&format!("placed{i}"), &format!("out{i}"), "count"],
+            &format!("{family}.run"),
+            &format!("out{}", i + 1),
+        );
+    }
+    writeln!(s, "  [.out{experts}]\n ))").unwrap();
+    s
 }
 
 #[cfg(test)]
@@ -341,15 +493,16 @@ mod tests {
     /// as `qwen_weight_index.hex` computes it.
     fn source(layout: Layout, element: usize) -> usize {
         let x = element % layout.row;
+        let start = element / layout.row * layout.stride + layout.offset;
         if x < layout.prefix {
-            return element;
+            return start + x;
         }
         let (head, offset) = (
             (x - layout.prefix) / layout.block,
             (x - layout.prefix) % layout.block,
         );
         let (replica, key) = (head / layout.keys, head % layout.keys);
-        element - x + layout.prefix + (key * layout.replicas + replica) * layout.block + offset
+        start + layout.prefix + (key * layout.replicas + replica) * layout.block + offset
     }
     fn reorder(layout: Layout, count: usize) -> Vec<usize> {
         (0..count).map(|e| source(layout, e)).collect()
@@ -390,6 +543,14 @@ mod tests {
         );
         assert_eq!(reorder(layout("A_log", &[4]), 4), [0, 2, 1, 3]);
         assert_eq!(reorder(Layout::identity(5), 5), [0, 1, 2, 3, 4]);
+        // The up halves of two experts whose gate and up rows are fused.
+        let up = Layout {
+            row: 2,
+            stride: 4,
+            offset: 2,
+            ..Layout::identity(2)
+        };
+        assert_eq!(reorder(up, 4), [2, 3, 6, 7]);
         let name = "model.layers.0.linear_attn.norm.weight";
         assert!(Layout::for_tensor(&config, name, &[1]).is_none());
         assert!(value(&config, name) == Value::Copy);
@@ -416,12 +577,55 @@ mod tests {
         }
     }
     fn checkpoint(config: &ModelConfig) -> (BTreeMap<String, String>, Checkpoint) {
+        checkpoint_with_experts(config, false)
+    }
+    /// Experts are stored one matrix each, or `fused` as Hugging Face's
+    /// stacked gate_up_proj and down_proj.
+    fn checkpoint_with_experts(
+        config: &ModelConfig,
+        fused: bool,
+    ) -> (BTreeMap<String, String>, Checkpoint) {
         let mut shards = BTreeMap::new();
         let mut tensors = BTreeMap::new();
-        for (i, spec) in weight_specs(config).unwrap().into_iter().enumerate() {
+        let mut specs = Vec::new();
+        for spec in weight_specs(config).unwrap() {
             if spec.name == "lm_head.weight" && config.output_weight_tied {
                 continue;
             }
+            let Some((layer, projection)) = spec.name.rsplit_once(".mlp.experts.") else {
+                specs.push((spec.name.clone(), spec.shape.clone(), spec.dtype));
+                continue;
+            };
+            if !fused {
+                specs.extend(
+                    spec.sources
+                        .iter()
+                        .map(|s| (s.name.clone(), s.shape.clone(), spec.dtype)),
+                );
+            } else if projection == "gate_proj.weight" {
+                let mut shape = spec.shape.clone();
+                shape[1] *= 2;
+                specs.push((
+                    format!("{layer}.mlp.experts.gate_up_proj"),
+                    shape,
+                    spec.dtype,
+                ));
+            } else if projection == "down_proj.weight" {
+                specs.push((
+                    format!("{layer}.mlp.experts.down_proj"),
+                    spec.shape,
+                    spec.dtype,
+                ));
+            }
+        }
+        for (i, (spec_name, spec_shape, spec_dtype)) in specs.into_iter().enumerate() {
+            let spec = crate::spec::TensorSpec {
+                sources: Vec::new(),
+                gguf_name: String::new(),
+                name: spec_name,
+                shape: spec_shape,
+                dtype: spec_dtype,
+            };
             let name = spec.name.replacen("model.", "model.language_model.", 1);
             let dtype = match spec.dtype {
                 WeightDtype::F32 if !spec.name.ends_with("layernorm.weight") => Dtype::F32,
@@ -505,19 +709,23 @@ mod tests {
         source.push_str(&kernel("exp", Value::NegativeExp, "f32", "f32"));
         source.push_str(&kernel("one", Value::AddOne, "bf16", "f32"));
         source.push_str(&kernel("copy", Value::Copy, "bf16", "bf16"));
+        source.push_str(&pack_kernel("pack", 2, "bf16"));
         let mut runtime = Runtime::new(dialect)?;
         let artifact = runtime.load(compile_sources(runtime_sources(&source), dialect)?)?;
-        let run = |entry: &str, input: &catena_lang::runtime::MemOwn, layout: [u64; 6]| {
-            let mut args = vec![input.as_ref().into()];
-            args.extend(layout.map(RuntimeValue::U64));
+        let run = |entry: &str, inputs: &[&catena_lang::runtime::MemOwn], numbers: &[u64]| {
+            let mut args: Vec<_> = inputs.iter().map(|input| input.as_ref().into()).collect();
+            args.extend(numbers.iter().copied().map(RuntimeValue::U64));
             match <[_; 1]>::try_from(artifact.exec_values(entry, args)?) {
                 Ok([RuntimeValue::MemOwn(out)]) => Ok(out),
                 _ => anyhow::bail!("missing {entry} result"),
             }
         };
-        // A_log's four heads in two keys, then an identity, then out_proj's columns.
+        // Each layout is row, prefix, block, keys, replicas, stride, offset and count:
+        // A_log's four heads in two keys, an identity, out_proj's columns, and
+        // the up halves of two fused experts.
         let a_log = [0.0_f32, 1.0, 2.0, 3.0];
-        let out = run("exp", &runtime.mem_f32(&a_log)?, [4, 0, 1, 2, 2, 4])?.try_to_f32_vec()?;
+        let layout = [4, 0, 1, 2, 2, 4, 0, 4];
+        let out = run("exp", &[&runtime.mem_f32(&a_log)?], &layout)?.try_to_f32_vec()?;
         for (out, i) in out.iter().zip([0, 2, 1, 3]) {
             let expected = -a_log[i].exp();
             assert!(
@@ -526,12 +734,19 @@ mod tests {
             );
         }
         let norm = crate::weights::bf16(&[0.5, -1.0, 2.0]);
-        let out = run("one", &runtime.mem_u16(&norm)?, [3, 0, 1, 1, 1, 3])?.try_to_f32_vec()?;
+        let layout = [3, 0, 1, 1, 1, 3, 0, 3];
+        let out = run("one", &[&runtime.mem_u16(&norm)?], &layout)?.try_to_f32_vec()?;
         assert_eq!(out, [1.5, 0.0, 3.0]);
         let columns: Vec<u16> = (0..16).collect();
-        let out = run("copy", &runtime.mem_u16(&columns)?, [8, 0, 2, 2, 2, 16])?;
+        let columns = runtime.mem_u16(&columns)?;
+        let out = run("copy", &[&columns], &[8, 0, 2, 2, 2, 8, 0, 16])?;
         let out = out.try_to_u16_vec()?;
         assert_eq!(out, [0, 1, 4, 5, 2, 3, 6, 7, 8, 9, 12, 13, 10, 11, 14, 15]);
+        let out = run("copy", &[&columns], &[2, 0, 1, 1, 1, 4, 2, 4])?;
+        assert_eq!(out.try_to_u16_vec()?, [2, 3, 6, 7]);
+        let experts = [runtime.mem_u16(&[1, 2, 3])?, runtime.mem_u16(&[4, 5, 6])?];
+        let out = run("pack", &[&experts[0], &experts[1]], &[3])?;
+        assert_eq!(out.try_to_u16_vec()?, [1, 2, 3, 4, 5, 6]);
         Ok(())
     }
 
@@ -597,13 +812,71 @@ mod tests {
     }
 
     #[test]
-    fn refuses_moe_and_quantized_checkpoints() {
-        let config = ModelConfig::qwen36_35b_a3b();
-        let (shards, tensors) = checkpoint(&qwen35());
+    fn packs_separate_and_splits_fused_experts() -> anyhow::Result<()> {
+        let mut config = ModelConfig::qwen36_35b_a3b();
+        config.num_layers = 4;
+        config.num_experts = 4;
+        config.experts_per_token = 2;
+        let specs = weight_specs(&config)?;
+        let expert = |weights: &[Arg], projection: &str| {
+            let name = format!("model.layers.0.mlp.experts.{projection}.weight");
+            weights[specs.iter().position(|s| s.name == name).unwrap()].clone()
+        };
+        let (shards, tensors) = checkpoint_with_experts(&config, false);
+        let separate = plan(&config, &shards, &tensors)?;
         assert!(matches!(
-            setup(&config, &shards, &tensors),
-            Err(Error::Unsupported("Qwen MoE safetensors"))
+            expert(&separate.weights, "gate_proj"),
+            Arg::Slot(_)
         ));
+        let pack = separate
+            .calls
+            .iter()
+            .find(|call| call.entry == "qwen.weights.pack-4-bf16")
+            .context("no expert pack")?;
+        // Four experts, then the element count of each.
+        assert_eq!(pack.args.len(), 5);
+        let (shards, tensors) = checkpoint_with_experts(&config, true);
+        let fused = plan(&config, &shards, &tensors)?;
+        let half = |projection| {
+            let Arg::Slot(slot) = expert(&fused.weights, projection) else {
+                panic!("{projection} is not prepared");
+            };
+            let call = fused
+                .calls
+                .iter()
+                .find(|c| c.bind == [Some(slot.clone())])
+                .unwrap();
+            assert!(matches!(&call.args[0], Arg::Tensor(t) if t.name.ends_with("gate_up_proj")));
+            call.args[6..8].to_vec()
+        };
+        // Stride and offset select each half of every expert's rows.
+        let gate = specs
+            .iter()
+            .find(|s| s.name == "model.layers.0.mlp.experts.gate_proj.weight")
+            .unwrap();
+        let count = (gate.element_count() / config.num_experts) as u64;
+        assert_eq!(half("gate_proj"), [Arg::U64(2 * count), Arg::U64(0)]);
+        assert_eq!(half("up_proj"), [Arg::U64(2 * count), Arg::U64(count)]);
+        assert!(matches!(
+            expert(&fused.weights, "down_proj"),
+            Arg::Tensor(_) | Arg::Slot(_)
+        ));
+        for setup in [separate, fused] {
+            let source = [
+                include_str!("../catena/memory.hex"),
+                include_str!("../catena/numeric.hex"),
+                &setup.source,
+            ]
+            .join("\n");
+            for dialect in [GpuDialect::Hip, GpuDialect::Cuda] {
+                compile_sources(runtime_sources(&source), dialect)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_quantized_checkpoints() {
         let config = qwen35();
         let (mut shards, mut tensors) = checkpoint(&config);
         let (name, file) = shards.pop_first().unwrap();
