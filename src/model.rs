@@ -15,8 +15,9 @@ use crate::{
     text::{self, Text},
 };
 
-/// A loaded text model: plain GGUF Qwen3, Qwen3.5 and LFM3 checkpoints run as
-/// [`harness`](crate::harness) plans on a local executor.
+/// A loaded text model: plain GGUF Qwen3, Qwen3.5 and LFM3 checkpoints, and
+/// dense Qwen3 and Qwen3.5 safetensors, run as [`harness`](crate::harness)
+/// plans on a local executor.
 pub struct Model {
     text: Text,
     local: Local,
@@ -49,14 +50,18 @@ impl Model {
                 options,
                 configured_gpu_dialect()?,
             ),
-            HubCheckpoint::Safetensors { config, .. } => Err(Error::Unsupported(
-                if config.architecture == ModelArchitecture::Lfm3 {
-                    "LFM3 safetensors"
-                } else {
-                    "Qwen safetensors"
-                },
-            )
-            .into()),
+            HubCheckpoint::Safetensors { config, .. }
+                if config.architecture == ModelArchitecture::Lfm3 =>
+            {
+                Err(Error::Unsupported("LFM3 safetensors").into())
+            }
+            HubCheckpoint::Safetensors { path, config } => {
+                let dir = path.parent().unwrap_or(Path::new(""));
+                let local = Local::new(local::Checkpoint::new(dir), configured_gpu_dialect()?)?;
+                let shards = text::shards(path)?;
+                let text = Text::open_safetensors((**config).clone(), &shards, &local, options)?;
+                Self::with_text(text, local)
+            }
         }
     }
 
@@ -95,7 +100,10 @@ impl Model {
         } else {
             path.parent().unwrap_or(Path::new(""))
         };
-        let local = Local::new(local::Checkpoint::new(dir), dialect)?;
+        Self::with_text(text, Local::new(local::Checkpoint::new(dir), dialect)?)
+    }
+
+    fn with_text(text: Text, local: Local) -> Result<Self> {
         let program = local.load(text.program())?;
         local.prepare(text.weights())?;
         let mut physical = HashSet::new();

@@ -1,4 +1,5 @@
-//! Qwen3, Qwen3.5 and LFM3 text models stored as plain GGUF tensors.
+//! Qwen3, Qwen3.5 and LFM3 text models stored as plain GGUF tensors, and
+//! Qwen3 and Qwen3.5 dense models stored as Hugging Face safetensors.
 //!
 //! The program's `qwen3.init` allocates a session's state and `qwen3` appends
 //! tokens to it, returning BF16 logits and the greedy next token. A session
@@ -15,18 +16,22 @@ use crate::{
 };
 use anyhow::{Context, ensure};
 use safetensors::Dtype;
-use std::path::Path;
+use std::{collections::BTreeMap, path::Path};
+
+mod hf;
+pub use hf::shards;
 
 const INIT: &str = "qwen3.init";
 const APPEND: &str = "qwen3";
 const LOGITS: &str = "logits";
 const NEXT: &str = "next";
 
-/// A text model's program and the checkpoint tensors its plans pass.
+/// A text model's program and the weights its plans pass.
 pub struct Text {
     config: ModelConfig,
     program: Program,
-    weights: Vec<Tensor>,
+    /// Checkpoint tensors, or the setup results made from them.
+    weights: Vec<Arg>,
     /// Slot names of the session state, in `qwen3.init` output order.
     states: Vec<String>,
 }
@@ -64,13 +69,13 @@ impl Text {
                     "GGUF tensor {} is {stored:?}, expected {expected:?}",
                     spec.gguf_name
                 );
-                Ok(Tensor {
+                Ok(Arg::Tensor(Tensor {
                     file: file.to_owned(),
                     name: spec.gguf_name,
-                })
+                }))
             })
             .collect::<anyhow::Result<_>>()?;
-        Self::with_weights(config, weights, options)
+        Self::with_weights(config, weights, Default::default(), options)
     }
 
     /// Open the local GGUF at `path`: one file, a shard of a set, or a
@@ -107,30 +112,51 @@ impl Text {
                     path.parent() == paths[0].parent(),
                     "GGUF shards must share a directory"
                 );
-                Ok(Tensor {
+                Ok(Arg::Tensor(Tensor {
                     file: file.to_owned(),
                     name: spec.gguf_name.clone(),
-                })
+                }))
             })
             .collect::<anyhow::Result<_>>()?;
-        Self::with_weights(config, weights, options)
+        Self::with_weights(config, weights, Default::default(), options)
     }
-    /// `weights` are the tensors of `weight_specs(&config)`, in order.
+
+    /// Open the Qwen3 or Qwen3.5 dense model `config` describes, stored as
+    /// Hugging Face safetensors. `shards` names the file holding each tensor
+    /// (see [`shards`]) and `tensors` describes those files.
+    pub fn open_safetensors(
+        config: ModelConfig,
+        shards: &BTreeMap<String, String>,
+        tensors: &impl Tensors,
+        options: InferenceOptions,
+    ) -> Result<Self> {
+        supported(&config, options)?;
+        validate(&config, options)?;
+        let setup = hf::setup(&config, shards, tensors)?;
+        Ok(Self::with_weights(
+            config,
+            setup.weights,
+            (setup.source, setup.calls),
+            options,
+        )?)
+    }
+
+    /// `weights` are the arguments of `weight_specs(&config)`, in order;
+    /// `setup` holds the entries and calls that make the slots among them.
     fn with_weights(
         config: ModelConfig,
-        weights: Vec<Tensor>,
+        weights: Vec<Arg>,
+        (entries, setup): (String, Vec<Call>),
         options: InferenceOptions,
     ) -> anyhow::Result<Self> {
-        let source = generated_model_source_for_options(&config, options)?;
+        let mut source = generated_model_source_for_options(&config, options)?;
+        source.push_str(&entries);
         let states = (0..state_count(&source)?)
             .map(|i| format!("s{i}"))
             .collect();
         Ok(Self {
             config,
-            program: Program {
-                source,
-                setup: Vec::new(),
-            },
+            program: Program { source, setup },
             weights,
             states,
         })
@@ -142,9 +168,12 @@ impl Text {
     pub fn program(&self) -> &Program {
         &self.program
     }
-    /// The checkpoint tensors every plan passes, in entry order.
-    pub fn weights(&self) -> &[Tensor] {
-        &self.weights
+    /// The checkpoint tensors every plan passes as stored.
+    pub fn weights(&self) -> impl Iterator<Item = &Tensor> {
+        self.weights.iter().filter_map(|arg| match arg {
+            Arg::Tensor(tensor) => Some(tensor),
+            _ => None,
+        })
     }
     /// LFM3 d1 attends both ways, so it reads logits but generates nothing.
     pub fn is_decision(&self) -> bool {
@@ -337,7 +366,7 @@ impl Text {
         self.states.iter().cloned().map(Arg::Slot)
     }
     fn tensors(&self) -> impl Iterator<Item = Arg> {
-        self.weights.iter().cloned().map(Arg::Tensor)
+        self.weights.iter().cloned()
     }
     fn append_args(&self, tokens: Arg, capacity: u64, start: u64) -> Vec<Arg> {
         let mut args = vec![tokens];
@@ -758,8 +787,10 @@ mod tests {
     #[test]
     fn open_checks_stored_types() -> anyhow::Result<()> {
         let text = text()?;
-        assert!(text.weights.iter().all(|t| t.file == "model.gguf"));
-        assert_eq!(text.weights[0].name, weight_specs(&config())?[0].gguf_name);
+        let weights: Vec<_> = text.weights().collect();
+        assert_eq!(weights.len(), text.weights.len());
+        assert!(weights.iter().all(|t| t.file == "model.gguf"));
+        assert_eq!(weights[0].name, weight_specs(&config())?[0].gguf_name);
         let mut stored = stored(&config())?;
         *stored.0.values_mut().next().unwrap() = Dtype::F16;
         let options = InferenceOptions::default();
