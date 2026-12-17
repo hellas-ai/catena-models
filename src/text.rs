@@ -45,7 +45,7 @@ impl Text {
         tensors: &impl Tensors,
         options: InferenceOptions,
     ) -> Result<Self> {
-        supported(&config, options)?;
+        supported(&config)?;
         gguf_prefill(options)?;
         Ok(Self::build(config, file, tensors, options)?)
     }
@@ -89,7 +89,7 @@ impl Text {
         full: Option<&ModelConfig>,
         options: InferenceOptions,
     ) -> Result<Self> {
-        supported(&config, options)?;
+        supported(&config)?;
         gguf_prefill(options)?;
         Ok(Self::build_gguf(path, config, full, options)?)
     }
@@ -131,10 +131,9 @@ impl Text {
         tensors: &impl Tensors,
         options: InferenceOptions,
     ) -> Result<Self> {
-        supported(&config, options)?;
+        supported(&config)?;
         validate(&config, options)?;
-        let fp8_prefill = options.prefill_dtype == PrefillDtype::Fp8;
-        let setup = hf::setup(&config, checkpoint, tensors, fp8_prefill)?;
+        let setup = hf::setup(&config, checkpoint, tensors, options.prefill_dtype)?;
         Ok(Self::with_weights(
             config,
             setup.weights,
@@ -409,23 +408,19 @@ impl Text {
 
 const PROMPT: &str = "prompt";
 
-/// Refuse the models and options that need a weight transform or a
-/// per-step gather this module does not plan yet.
-fn supported(config: &ModelConfig, options: InferenceOptions) -> Result<()> {
+/// Refuse the models that need a per-step gather this module does not plan yet.
+fn supported(config: &ModelConfig) -> Result<()> {
     if config.qwen4.is_some() {
         return Err(Error::Unsupported("Qwen4"));
     }
-    match options.prefill_dtype {
-        PrefillDtype::Bf16 | PrefillDtype::Fp8 => Ok(()),
-        PrefillDtype::Nvfp4 => Err(Error::Unsupported("NVFP4 prefill")),
-    }
+    Ok(())
 }
 
-/// FP8 prefill reads FP8 operands that setup makes from safetensors.
+/// FP8 and NVFP4 prefill read operands that setup makes from safetensors.
 fn gguf_prefill(options: InferenceOptions) -> Result<()> {
     usage(
         options.prefill_dtype == PrefillDtype::Bf16,
-        "FP8 prefill requires a safetensors checkpoint",
+        "FP8 and NVFP4 prefill require a safetensors checkpoint",
     )
 }
 

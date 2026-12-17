@@ -18,7 +18,8 @@ pub(super) const LAYOUT: [&str; 7] = [
     "row", "prefix", "block", "keys", "replicas", "stride", "offset",
 ];
 
-/// Library programs entries call: the layout index, and FP8 decoding.
+/// Library programs entries call: the layout index, FP8 decoding, and
+/// NVFP4 decoding (which reads its group scales with the FP8 one).
 pub(super) const SOURCE: (&str, &str) = (
     "stdlib.qwen.weights.source",
     include_str!("../../catena/qwen_weight_index.hex"),
@@ -27,6 +28,14 @@ pub(super) const FP8: (&str, &str) = (
     "stdlib.qwen.weights.fp8-value",
     include_str!("../../catena/qwen_fp8.hex"),
 );
+pub(super) const NVFP4: (&str, &str) = (
+    "stdlib.qwen.weights.nvfp4-value",
+    include_str!("../../catena/qwen_nvfp4.hex"),
+);
+
+/// The inputs of an NVFP4 matrix: packed values, group scales and the
+/// global scale.
+const NVFP4_INPUTS: [&str; 3] = ["memory", "scales", "global"];
 
 /// Bind `out` to the stored element that `element` names by the layout.
 fn source(s: &mut String, element: &str, out: &str) {
@@ -297,11 +306,193 @@ pub(super) fn fp8_kernel(entry: &str) -> String {
         .source()
 }
 
+/// The loop that dequantizes NVFP4 matrices to BF16. It takes the matrix's
+/// three inputs, the first result element and the layout.
+fn nvfp4_family(name: &str) -> String {
+    let mut args: Vec<_> = NVFP4_INPUTS.map(|name| (name, REF)).to_vec();
+    args.push(("destination", U64));
+    args.extend(LAYOUT.map(|name| (name, U64)));
+    let mut body = String::new();
+    source(&mut body, "element", "source");
+    call(
+        &mut body,
+        &["memory", "scales", "global", "source"],
+        NVFP4.0,
+        "decoded",
+    );
+    body.push_str("  ([.decoded] f32.to-bf16 [result.])\n");
+    call(
+        &mut body,
+        &["element", "destination"],
+        "stdlib.models.memory.u64.add",
+        "target",
+    );
+    family(name, &args, &body, "stdlib.models.memory.write-bf16")
+}
+
+/// The entry that dequantizes one NVFP4 matrix to BF16. It takes the
+/// matrix's three inputs, the layout and the count.
+pub(super) fn nvfp4_kernel(entry: &str) -> String {
+    let name = format!("stdlib.{entry}");
+    let mut tuple = NVFP4_INPUTS.map(Field::Expert).to_vec();
+    tuple.push(Field::Constant(0));
+    tuple.extend(LAYOUT.map(Field::Shared));
+    let mut shared = LAYOUT.to_vec();
+    shared.push("count");
+    nvfp4_family(&name)
+        + &Stack {
+            entry,
+            family: &name,
+            experts: 1,
+            per_expert: &NVFP4_INPUTS,
+            shared: &shared,
+            tuple: &tuple,
+            shared_memory: &[],
+            alloc: "stdlib.models.memory.alloc-bf16",
+        }
+        .source()
+}
+
+/// The entry that writes NVFP4 prefill's row records of `experts`
+/// matrices, stacked in order: each row's packed words, its group-scale
+/// words, and the inverse global scale as an F32 multiplier, as the NVFP4
+/// MoE programs read them. Words are copied through F32 reads and writes.
+/// It takes each matrix's three inputs, the packed and scale words per
+/// row, and the words per matrix.
+pub(super) fn records_kernel(entry: &str, experts: usize) -> String {
+    let name = format!("stdlib.{entry}");
+    let mut args: Vec<_> = NVFP4_INPUTS.map(|name| (name, REF)).to_vec();
+    args.extend(["destination", "packed-words", "scale-words"].map(|name| (name, U64)));
+    let mut body = String::new();
+    for (op, operands, out) in [
+        ("u64.add", ["packed-words", "scale-words"], "data-words"),
+        ("u64.add", ["data-words", &c(1)], "record-words"),
+        ("u64.div", ["element", "record-words"], "row"),
+        ("u64.rem", ["element", "record-words"], "word"),
+        ("u64.add", ["element", "destination"], "target"),
+        ("u64.less", ["word", "packed-words"], "is-packed"),
+        ("u64.less", ["word", "data-words"], "is-scale"),
+        ("u64.mul", ["row", "packed-words"], "packed-row"),
+        ("u64.add", ["packed-row", "word"], "packed-word"),
+        ("u64.mul", ["row", "scale-words"], "scale-row"),
+    ] {
+        call(
+            &mut body,
+            &operands,
+            &format!("stdlib.models.memory.{op}"),
+            out,
+        );
+    }
+    // Every read stays in bounds: words outside a part read its row's first.
+    call(
+        &mut body,
+        &["is-packed", "packed-word", &c(0)],
+        "stdlib.models.memory.select-u64",
+        "packed-index",
+    );
+    call(
+        &mut body,
+        &["is-packed", "packed-words", "word"],
+        "stdlib.models.memory.select-u64",
+        "after-packed",
+    );
+    call(
+        &mut body,
+        &["after-packed", "packed-words"],
+        "stdlib.models.memory.u64.sub",
+        "scale-word",
+    );
+    call(
+        &mut body,
+        &["is-scale", "scale-word", &c(0)],
+        "stdlib.models.memory.select-u64",
+        "scale-offset",
+    );
+    call(
+        &mut body,
+        &["scale-row", "scale-offset"],
+        "stdlib.models.memory.u64.add",
+        "scale-index",
+    );
+    call(
+        &mut body,
+        &["memory", "packed-index"],
+        "stdlib.models.memory.ref-read-f32",
+        "packed",
+    );
+    call(
+        &mut body,
+        &["scales", "scale-index"],
+        "stdlib.models.memory.ref-read-f32",
+        "scale",
+    );
+    call(
+        &mut body,
+        &["global", &c(0)],
+        "stdlib.models.memory.ref-read-f32",
+        "global-scale",
+    );
+    call(
+        &mut body,
+        &["(const.u32.0x3F800000 u32.bitcast-f32)", "global-scale"],
+        "stdlib.models.memory.f32.div",
+        "multiplier",
+    );
+    call(
+        &mut body,
+        &["is-scale", "scale", "multiplier"],
+        "stdlib.models.memory.select-f32",
+        "tail",
+    );
+    call(
+        &mut body,
+        &["is-packed", "packed", "tail"],
+        "stdlib.models.memory.select-f32",
+        "result",
+    );
+    let mut tuple = NVFP4_INPUTS.map(Field::Expert).to_vec();
+    tuple.extend([
+        Field::Times("count"),
+        Field::Shared("packed-words"),
+        Field::Shared("scale-words"),
+    ]);
+    family(&name, &args, &body, "stdlib.models.memory.write-f32")
+        + &Stack {
+            entry,
+            family: &name,
+            experts,
+            per_expert: &NVFP4_INPUTS,
+            shared: &["packed-words", "scale-words", "count"],
+            tuple: &tuple,
+            shared_memory: &[],
+            alloc: "stdlib.models.memory.alloc-f32",
+        }
+        .source()
+}
+
 /// The entry that stacks `experts` matrices of one element count into one
-/// BF16 tensor. It takes each matrix (FP8 ones followed by their scales),
-/// the count, and for FP8 the scale numbers.
+/// BF16 tensor. It takes each matrix (FP8 ones followed by their scales,
+/// NVFP4 ones as their three inputs), the count, and for FP8 the scale
+/// numbers.
 pub(super) fn pack_kernel(entry: &str, experts: usize, input: &str) -> String {
     let name = format!("stdlib.{entry}");
+    if input == "nvfp4" {
+        let mut tuple = NVFP4_INPUTS.map(Field::Expert).to_vec();
+        tuple.push(Field::Times("count"));
+        tuple.extend(WHOLE);
+        return nvfp4_family(&name)
+            + &Stack {
+                entry,
+                family: &name,
+                experts,
+                per_expert: &NVFP4_INPUTS,
+                shared: &["count"],
+                tuple: &tuple,
+                shared_memory: &[],
+                alloc: "stdlib.models.memory.alloc-bf16",
+            }
+            .source();
+    }
     if input != "fp8" {
         return copy_family(&name, input)
             + &Stack {
