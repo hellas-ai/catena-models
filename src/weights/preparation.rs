@@ -1,0 +1,267 @@
+//! Hex kernels for materializing checkpoint ranges on the device.
+use crate::qwen::{call, header, nested_product, pack, unpack};
+use std::fmt::Write;
+
+const REF: &str = "((cap.ref mem) val)";
+const OWN: &str = "((cap.own mem) val)";
+const U64: &str = "(u64 val)";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Storage {
+    Bf16,
+    F32,
+}
+impl Storage {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Bf16 => "bf16",
+            Self::F32 => "f32",
+        }
+    }
+}
+
+/// One inference argument, drawn from the checkpoint or an owned setup result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Binding<T> {
+    Asset(T),
+    Prepared(usize),
+}
+
+fn kernel(family: &str, arg: &str, index: &str, input: Storage, output: Storage) -> String {
+    let value = if input == output {
+        "[.value]".to_owned()
+    } else {
+        format!("[.value] {}.to-{}", input.name(), output.name())
+    };
+    include_str!("../catena/weight_cast.hex")
+        .replace("{{FAMILY}}", family)
+        .replace("{{ARG}}", arg)
+        .replace("{{INDEX}}", index)
+        .replace("{{VALUE}}", &value)
+        .replace("{{INPUT}}", input.name())
+        .replace("{{OUTPUT}}", output.name())
+}
+
+/// Strided views use the same element loop with a three-dimensional source index.
+pub(crate) fn cast(input: Storage, output: Storage, strided: bool) -> String {
+    if strided {
+        return permute(input, output);
+    }
+    let (family, entry) = match input {
+        Storage::F32 => ("stdlib.whisper.convert", "inference.f32-to-bf16"),
+        Storage::Bf16 => ("stdlib.vision.widen", "vision.widen-bf16"),
+    };
+    let mut s = kernel(
+        family,
+        REF,
+        " ([.input] [memory.])\n ([.element] [index.])",
+        input,
+        output,
+    );
+    header(&mut s, entry, &[("input", REF), ("count", U64)], OWN);
+    call(
+        &mut s,
+        &["input", "count", "count"],
+        &format!("{family}.run"),
+        "out",
+    );
+    s.push_str("  [.out]\n ))\n");
+    s
+}
+pub(crate) fn cast_to_bf16_source() -> String {
+    cast(Storage::F32, Storage::Bf16, false)
+}
+pub(crate) fn widen_bf16_source() -> String {
+    cast(Storage::Bf16, Storage::F32, false)
+}
+
+/// A contiguous three-dimensional result. Coordinates in the result address
+/// the source by its three element strides, supplied by the model setup.
+fn permute(input: Storage, output: Storage) -> String {
+    let entry = format!("stdlib.weights.permute-{}-{}", input.name(), output.name());
+    let args = [
+        ("memory", REF),
+        ("middle", U64),
+        ("inner", U64),
+        ("s0", U64),
+        ("s1", U64),
+        ("s2", U64),
+    ];
+    let names: Vec<_> = args.iter().map(|(name, _)| name.to_string()).collect();
+    let types: Vec<_> = args.iter().map(|(_, ty)| ty.to_string()).collect();
+    let mut index = String::new();
+    unpack(&mut index, "input", &names);
+    index.push_str(include_str!("../catena/weight_permute_index.hex"));
+    let mut s = kernel(&entry, &nested_product(&types), &index, input, output);
+    let mut inputs = args.to_vec();
+    inputs.push(("count", U64));
+    header(&mut s, &entry, &inputs, OWN);
+    pack(&mut s, &names, "view");
+    call(
+        &mut s,
+        &["view", "count", "count"],
+        &format!("{entry}.run"),
+        "out",
+    );
+    writeln!(s, "  [.out]\n ))").unwrap();
+    s
+}
+
+fn concat_kernel(
+    name: &str,
+    left: &str,
+    right: &str,
+    extent: &str,
+    active: &str,
+    select: &str,
+) -> String {
+    include_str!("../catena/weight_concat.hex")
+        .replace("{{FAMILY}}", name)
+        .replace("{{LEFT}}", left)
+        .replace("{{RIGHT}}", right)
+        .replace("{{EXTENT}}", extent)
+        .replace("{{ACTIVE}}", active)
+        .replace("{{SELECT}}", select)
+}
+
+fn speech_concat() -> String {
+    concat_kernel(
+        "stdlib.tts.prealloc.concat",
+        OWN,
+        OWN,
+        OWN,
+        "  ({[.extent] (const.u64.0x0000000000000000)} stdlib.models.memory.own-read-u64 [v2.])
+  ({[.v2] (const.u64.0x0000000000000100)} stdlib.models.memory.u64.div [v3.])
+  ({[.count] (const.u64.0x0000000000000753)} stdlib.models.memory.u64.div [v4.])
+  ({[.v3] [.v4]} stdlib.models.memory.u64.mul [v5.])",
+        " ({[.input-arg-0] [.t7]} tts.read-bf16 [t12.])
+ ([.t12] bf16.to-f32 [t13.])
+ ({[.input-arg-1] [.t11]} tts.read-bf16 [t14.])
+ ([.t14] bf16.to-f32 [t15.])
+ ({[.t4] [.t13] [.t15]} stdlib.models.memory.select-f32 [t16.])
+ ([.t16] f32.to-bf16 [t17.])
+ ({[.out] [.element] [.t17]} stdlib.models.memory.write-bf16 [t18.])",
+    )
+}
+
+/// Speech concatenates active BF16 frames. Checkpoint rows use the full F32 output.
+pub(crate) fn concat(storage: Storage, borrowed: bool) -> String {
+    if storage == Storage::Bf16 {
+        return speech_concat();
+    }
+    let (kind, read) = if borrowed { (REF, "ref") } else { (OWN, "own") };
+    let select = format!(
+        " ({{[.input-arg-0] [.t7]}} stdlib.models.memory.{read}-read-f32 [left.])
+ ({{[.input-arg-1] [.t11]}} stdlib.models.memory.{read}-read-f32 [right.])
+ ({{[.t4] [.left] [.right]}} stdlib.models.memory.select-f32 [value.])
+ ({{[.out] [.element] [.value]}} stdlib.models.memory.write-f32 [t18.])"
+    );
+    concat_kernel(
+        &format!("stdlib.weights.concat-f32-{read}"),
+        kind,
+        kind,
+        U64,
+        "  ([.extent] [v5.])",
+        &select,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catena::{compile_sources, runtime_sources};
+    use anyhow::Result;
+    use catena_lang::runtime::{GpuDialect, Runtime, RuntimeModule, Value};
+
+    fn permutation_module(dialect: GpuDialect) -> Result<RuntimeModule> {
+        let source = [
+            include_str!("../catena/memory.hex"),
+            &cast(Storage::F32, Storage::Bf16, true),
+            "(def program permute : {((cap.ref mem) val)} -> ((cap.own mem) val) =
+             ([input.] ({[.input] (const.u64.0x0000000000000003) (const.u64.0x0000000000000002)
+             (const.u64.0x0000000000000002) (const.u64.0x0000000000000004)
+             (const.u64.0x0000000000000001) (const.u64.0x000000000000000C)}
+             stdlib.weights.permute-f32-bf16)))",
+        ]
+        .join("\n");
+        compile_sources(runtime_sources(&source), dialect)
+    }
+
+    fn concat_module(dialect: GpuDialect) -> Result<RuntimeModule> {
+        let mut source = include_str!("../catena/memory.hex").to_owned();
+        for fragment in [
+            include_str!("../catena/cooperative.hex"),
+            &concat(Storage::F32, true),
+            &concat(Storage::F32, false),
+            "(def program concat : {((cap.ref mem) val) ((cap.ref mem) val)} -> ((cap.own mem) val) =
+             ([x y.]
+              ((const.u64.0x0000000000000006) stdlib.models.memory.alloc-f32 [out.])
+              ({[.x] [.y] (const.u64.0x0000000000000002) (const.u64.0x0000000000000001)
+                (const.u64.0x0000000000000006) (const.u64.0x0000000000000006) [.out]}
+               stdlib.weights.concat-f32-ref)))",
+        ] {
+            crate::qwen::fused::append_hex(&mut source, fragment);
+        }
+        compile_sources(runtime_sources(&source), dialect)
+    }
+
+    #[test]
+    fn checkpoint_concat_compiles_for_both_dialects() -> Result<()> {
+        for dialect in [GpuDialect::Cuda, GpuDialect::Hip] {
+            concat_module(dialect)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires GPU"]
+    fn concatenated_weights_keep_all_f32_bits() -> Result<()> {
+        let dialect = crate::model::configured_gpu_dialect()?;
+        let mut runtime = Runtime::new(dialect)?;
+        let artifact = runtime.load(concat_module(dialect)?)?;
+        let left = [0x3f80_0001, 0x8000_0000, 0x7fc1_2345, 1];
+        let right = [0xbf80_0001, 0x7f80_0000];
+        let x = runtime.mem_f32(&left.map(f32::from_bits))?;
+        let y = runtime.mem_f32(&right.map(f32::from_bits))?;
+        let [Value::MemOwn(out)] =
+            artifact.exec("concat", [x.as_ref().into(), y.as_ref().into()])?
+        else {
+            anyhow::bail!("missing concat result")
+        };
+        let bits: Vec<_> = out
+            .try_to_f32_vec()?
+            .into_iter()
+            .map(f32::to_bits)
+            .collect();
+        assert_eq!(
+            bits,
+            [left[0], left[1], right[0], left[2], left[3], right[1]]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn permutation_compiles_for_both_dialects() -> Result<()> {
+        for dialect in [GpuDialect::Cuda, GpuDialect::Hip] {
+            permutation_module(dialect)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires GPU"]
+    fn permuted_weights_match_reference() -> Result<()> {
+        let dialect = crate::model::configured_gpu_dialect()?;
+        let mut runtime = Runtime::new(dialect)?;
+        let artifact = runtime.load(permutation_module(dialect)?)?;
+        let input = runtime.mem_f32(&(0..12).map(|n| n as f32).collect::<Vec<_>>())?;
+        let [Value::MemOwn(out)] = artifact.exec("permute", [input.as_ref().into()])? else {
+            anyhow::bail!("missing permutation result")
+        };
+        assert_eq!(
+            out.try_to_u16_vec()?,
+            crate::weights::bf16(&[0., 1., 4., 5., 8., 9., 2., 3., 6., 7., 10., 11.])
+        );
+        Ok(())
+    }
+}

@@ -697,6 +697,7 @@ pub(super) fn build(
         include_str!("../catena/qwen35_batch_projection.hex"),
         include_str!("../catena/bf16_simt.hex"),
         include_str!("../catena/bf16_attention.hex"),
+        &crate::weights::cast_to_bf16_source(),
         include_str!("../catena/whisper.hex"),
         include_str!("../catena/qwen35_prefill.hex"),
         include_str!("../catena/state_buffers.hex"),
@@ -705,8 +706,8 @@ pub(super) fn build(
     ] {
         qwen::fused::append_hex(&mut source, fragment);
     }
-    let tts = include_str!("../catena/tts_model.hex")
-        .replace("stdlib.whisper.linear", "stdlib.omnivoice.conv-project");
+    let tts =
+        crate::tts::graph::SOURCE.replace("stdlib.whisper.linear", "stdlib.omnivoice.conv-project");
     qwen::fused::append_hex(&mut source, &tts);
     source.push_str(&catena::rope_frequency_program(config));
     source = source
