@@ -1,10 +1,8 @@
 //! Opt-in warmed Qwen3.5 encoder benchmark; no production instrumentation.
 use anyhow::Result;
 use catena_models::{
-    catena::InferenceOptions,
-    model::{Model, configured_gpu_dialect},
-    tokenizer::QwenTokenizer,
-    vision::{PreparedMultimodalPrompt, VisionModel, image::ImagePatches},
+    model::configured_gpu_dialect,
+    vision::{VisionModel, image::ImagePatches},
 };
 use serde_json::json;
 use std::{path::PathBuf, time::Instant};
@@ -158,52 +156,6 @@ fn warmed_encoder() -> Result<()> {
         }
         eprintln!("vision {w}x{h}: {samples:?} ms");
         results.push(json!({"kind":"vision","width":w,"height":h,"tokens":image.token_count(),"preprocessing_ms":preprocessing_ms,"ms":samples}));
-    }
-    if std::env::var_os("QWEN35_PERF_END_TO_END").is_some() {
-        let size = std::env::var("QWEN35_PERF_SIZE").unwrap_or_else(|_| "0.8B".into());
-        let path = cached(&format!("Qwen3.5-{size}-BF16.gguf"))?;
-        let model = Model::load_gguf_with_multimodal_options_and_dialect(
-            &path,
-            InferenceOptions::default().with_wmma_prefill(true),
-            configured_gpu_dialect()?,
-        )?;
-        let tokenizer = QwenTokenizer::from_gguf(&path)?.unwrap();
-        for count in [1, 2] {
-            let mut samples = Vec::new();
-            for run in 0..=runs {
-                let t = Instant::now();
-                let mut images = Vec::new();
-                for color in [[255u8, 0, 0], [0, 0, 255]].into_iter().take(count) {
-                    let patches = ImagePatches::from_rgb(
-                        &color.repeat(256 * 256),
-                        256,
-                        256,
-                        vision.config(),
-                    )?;
-                    images.push(vision.encode_patches(&patches)?);
-                }
-                let vision_ms = t.elapsed().as_secs_f64() * 1000.;
-                let prepared =
-                    PreparedMultimodalPrompt::new(&tokenizer, "Describe the colors.", images)?;
-                let mut session = model.session(prepared.token_count() + 4)?;
-                let prefill = Instant::now();
-                let mut token = session.prefill_multimodal_next_token(&prepared)?;
-                let prefill_ms = prefill.elapsed().as_secs_f64() * 1000.;
-                let decode = Instant::now();
-                let mut tokens = vec![token];
-                for _ in 0..2 {
-                    token = session.decode_next_token(token)?;
-                    tokens.push(token);
-                }
-                let decode_ms = decode.elapsed().as_secs_f64() * 1000.;
-                let sample = json!({"vision_ms":vision_ms,"prefill_ms":prefill_ms,"decode_ms":decode_ms,"total_ms":t.elapsed().as_secs_f64()*1000.,"prompt_tokens":prepared.token_count(),"tokens":tokens});
-                eprintln!("{count} image(s): {sample}");
-                if run > 0 {
-                    samples.push(sample);
-                }
-            }
-            results.push(json!({"kind":"end_to_end","images":count,"samples":samples}));
-        }
     }
     std::fs::write(
         dir.join("timings.json"),

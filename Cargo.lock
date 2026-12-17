@@ -398,6 +398,7 @@ dependencies = [
  "base64 0.22.1",
  "catena-lang",
  "clap",
+ "hexpr",
  "hf-hub",
  "hound",
  "http-body",

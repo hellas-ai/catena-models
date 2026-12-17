@@ -1,6 +1,5 @@
 //! Opt-in, warmed first-use inference benchmarks. No production runtime hooks.
 use anyhow::Result;
-use base64::{Engine, engine::general_purpose::STANDARD};
 use catena_models::{
     catena::InferenceOptions,
     model::configured_gpu_dialect,
@@ -115,7 +114,6 @@ fn warmed_inference() -> Result<()> {
     let model = cached("d1-2B-BF16.gguf")?;
     let runner = Runner::load(
         &model,
-        Some(&projector),
         InferenceOptions::default().with_wmma_prefill(true),
         8192,
         "d1".into(),
@@ -124,17 +122,6 @@ fn warmed_inference() -> Result<()> {
     for repeats in [1, 125, 500] {
         requests.push(json!({"state":format!("{} Please refund the duplicate charge.","Normal account activity. ".repeat(repeats)),"questions":questions()}));
     }
-    let mut png = Vec::new();
-    {
-        let mut enc = png::Encoder::new(&mut png, 256, 256);
-        enc.set_color(png::ColorType::Rgb);
-        enc.write_header()?
-            .write_image_data(&[255, 0, 0].repeat(256 * 256))?;
-    }
-    let image = format!("data:image/png;base64,{}", STANDARD.encode(png));
-    let q = json!({"color":{"type":"choice","instructions":"What color is the picture?","criteria":{"red":"Red","blue":"Blue","green":"Green"}}});
-    requests.push(json!({"state":null,"images":[image.clone()],"questions":q}));
-    requests.push(json!({"state":null,"images":[image],"questions":{"color":q["color"],"red":{"type":"noul","instructions":"Is the picture red?"},"brightness":{"type":"score","instructions":"How bright is the picture?","criteria":["Dark","Medium","Bright"]}}}));
     let mut responses = Vec::new();
     for (i, body) in requests.iter().enumerate() {
         if quick && i != 1 {
