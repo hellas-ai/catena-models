@@ -1,0 +1,12 @@
+{
+  "model_type": "higgs_audio_v2_tokenizer",
+  "sample_rate": 24000,
+  "codebook_size": 1024,
+  "codebook_dim": 64,
+  "acoustic_model_config": {
+    "hidden_size": 256,
+    "decoder_hidden_size": 1024,
+    "hop_length": 960,
+    "upsampling_ratios": [8, 5, 4, 2, 3]
+  }
+}
