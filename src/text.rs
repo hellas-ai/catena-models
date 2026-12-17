@@ -16,10 +16,10 @@ use crate::{
 };
 use anyhow::{Context, ensure};
 use safetensors::Dtype;
-use std::{collections::BTreeMap, path::Path};
+use std::path::Path;
 
 mod hf;
-pub use hf::shards;
+pub use hf::Safetensors;
 
 const INIT: &str = "qwen3.init";
 const APPEND: &str = "qwen3";
@@ -121,18 +121,17 @@ impl Text {
         Self::with_weights(config, weights, Default::default(), options)
     }
 
-    /// Open the Qwen3 or Qwen3.5 model `config` describes, stored as
-    /// Hugging Face safetensors. `shards` names the file holding each tensor
-    /// (see [`shards`]) and `tensors` describes those files.
+    /// Open the Qwen3 or Qwen3.5 model `config` describes, stored as the
+    /// Hugging Face safetensors `checkpoint`, whose files `tensors` describes.
     pub fn open_safetensors(
         config: ModelConfig,
-        shards: &BTreeMap<String, String>,
+        checkpoint: &Safetensors,
         tensors: &impl Tensors,
         options: InferenceOptions,
     ) -> Result<Self> {
         supported(&config, options)?;
         validate(&config, options)?;
-        let setup = hf::setup(&config, shards, tensors)?;
+        let setup = hf::setup(&config, checkpoint, tensors)?;
         Ok(Self::with_weights(
             config,
             setup.weights,

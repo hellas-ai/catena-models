@@ -241,10 +241,35 @@ pub(crate) fn parse_config(mut root: Value, repo: &str) -> Result<ModelConfig> {
     Ok(config)
 }
 
-/// Check that a checkpoint's quantization is a scheme this crate knows.
-fn quantization_config(quantization: &Value, architecture: ModelArchitecture) -> Result<()> {
+/// How a checkpoint scales its FP8 weight matrices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Fp8Scales {
+    /// `weight_scale_inv`, one F32 scale per block of this many rows and columns.
+    Block([usize; 2]),
+    /// compressed-tensors `weight_scale`, one F32 scale per row.
+    Channel,
+}
+
+/// The FP8 scaling of the checkpoint whose config.json is `root`, if it is quantized.
+pub(crate) fn fp8_scales(
+    root: &Value,
+    architecture: ModelArchitecture,
+) -> Result<Option<Fp8Scales>> {
+    let quantization = &root["quantization_config"];
+    if quantization.is_null() {
+        return quantization_config(&root["text_config"]["quantization_config"], architecture);
+    }
+    quantization_config(quantization, architecture)
+}
+
+/// Check that a checkpoint's quantization is a scheme this crate knows, and
+/// return how its FP8 matrices are scaled.
+fn quantization_config(
+    quantization: &Value,
+    architecture: ModelArchitecture,
+) -> Result<Option<Fp8Scales>> {
     if quantization["quant_method"] != "compressed-tensors" {
-        return fp8_block_size(quantization, architecture).map(drop);
+        return Ok(fp8_block_size(quantization, architecture)?.map(Fp8Scales::Block));
     }
     let groups = quantization["config_groups"]
         .as_object()
@@ -271,7 +296,7 @@ fn quantization_config(quantization: &Value, architecture: ModelArchitecture) ->
             "unsupported compressed-tensors weight scheme in {name}"
         );
     }
-    Ok(())
+    Ok(Some(Fp8Scales::Channel))
 }
 
 const NVFP4_GROUP_SIZE: usize = 16;

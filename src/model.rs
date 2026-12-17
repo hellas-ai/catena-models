@@ -58,8 +58,9 @@ impl Model {
             HubCheckpoint::Safetensors { path, config } => {
                 let dir = path.parent().unwrap_or(Path::new(""));
                 let local = Local::new(local::Checkpoint::new(dir), configured_gpu_dialect()?)?;
-                let shards = text::shards(path)?;
-                let text = Text::open_safetensors((**config).clone(), &shards, &local, options)?;
+                let checkpoint = text::Safetensors::read(path, config)?;
+                let text =
+                    Text::open_safetensors((**config).clone(), &checkpoint, &local, options)?;
                 Self::with_text(text, local)
             }
         }
