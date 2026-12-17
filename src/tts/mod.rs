@@ -1,18 +1,19 @@
-//! English MMS/VITS speech synthesis through one Catena entrypoint.
+//! English MMS/VITS speech synthesis through Catena.
 pub mod graph;
+pub mod preparation;
 pub mod tokenizer;
 use crate::{
+    harness::{
+        self, Arg, Buffer, Call, Data, Error, Output, Plan, Program, Speak, Tensor, Tensors,
+    },
     hfhub,
-    weights::{Weights, bf16},
+    weights::preparation::Binding as Prepared,
 };
-use anyhow::{Context, Result, bail, ensure};
-use catena_lang::runtime::{Artifact, MemOwn, Runtime, Value};
+use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use std::{
-    collections::BTreeMap,
     io::{Cursor, Seek, Write},
     path::{Path, PathBuf},
-    time::Instant,
 };
 
 const FILES: &[&str] = &[
@@ -65,43 +66,33 @@ impl Config {
         Ok(())
     }
 }
-#[derive(Clone, Debug)]
-pub struct Options {
+/// The sampling noise of a synthesis: the seed and how far the durations
+/// and the latent spread from their predicted means.
+#[derive(Clone, Copy, Debug)]
+pub struct Sampling {
     pub seed: u64,
-    pub speaking_rate: f32,
     pub noise_scale: f32,
     pub noise_scale_duration: f32,
-    pub timings: bool,
-    pub dump_dir: Option<PathBuf>,
 }
-impl Default for Options {
+impl Default for Sampling {
     fn default() -> Self {
         Self {
             seed: 0,
-            speaking_rate: 1.,
             noise_scale: 0.667,
             noise_scale_duration: 0.8,
-            timings: false,
-            dump_dir: None,
         }
     }
 }
-impl Options {
-    pub fn validate(&self) -> Result<()> {
-        ensure!(
-            self.speaking_rate.is_finite() && self.speaking_rate > 0.,
-            "speaking rate must be finite and positive"
-        );
-        for (name, value) in [
-            ("noise scale", self.noise_scale),
-            ("duration noise scale", self.noise_scale_duration),
-        ] {
-            ensure!(
-                value.is_finite() && value >= 0.,
-                "{name} must be finite and nonnegative"
-            );
+impl Sampling {
+    fn validate(self) -> harness::Result<()> {
+        if [self.noise_scale, self.noise_scale_duration]
+            .iter()
+            .all(|v| v.is_finite() && *v >= 0.)
+        {
+            Ok(())
+        } else {
+            Err(Error::Usage("noise scales must be finite and nonnegative"))
         }
-        Ok(())
     }
 }
 #[derive(Clone, Debug)]
@@ -152,202 +143,174 @@ pub struct Binding {
 pub fn bindings() -> Vec<(String, Binding)> {
     serde_json::from_str(include_str!("weights.json")).expect("generated TTS weight manifest")
 }
-pub fn validate_weights(weights: &Weights, config: &Config) -> Result<()> {
-    config.validate()?;
-    for (name, binding) in bindings() {
-        if binding.normalized {
-            let prefix = name.strip_suffix(".weight").unwrap();
-            weights.validate(&format!("{prefix}.weight_v"), &binding.shape)?;
-            weights.validate(&format!("{prefix}.weight_g"), &[binding.shape[0], 1, 1])?;
-        } else {
-            weights.validate(&name, &binding.shape)?;
-        }
-    }
-    Ok(())
-}
-/// Materialize checkpoint weight normalization before BF16 rounding. Transpose
-/// convolution weights are rearranged to the ordinary [out,in,k] GEMM layout.
-pub fn materialize(weights: &Weights, name: &str, binding: &Binding) -> Result<Vec<f32>> {
-    let mut values = if binding.normalized {
-        let prefix = name.strip_suffix(".weight").unwrap();
-        let v = weights.host_f32(&format!("{prefix}.weight_v"))?;
-        let g = weights.host_f32(&format!("{prefix}.weight_g"))?;
-        let terms = binding.shape[1] * binding.shape[2];
-        let mut out = v;
-        for (row, &gain) in out.chunks_exact_mut(terms).zip(&g) {
-            let norm = row.iter().map(|x| x * x).sum::<f32>().sqrt();
-            ensure!(
-                norm.is_finite() && norm > 0.,
-                "invalid normalized weight {name}"
-            );
-            for x in row {
-                *x *= gain / norm;
-            }
-        }
-        out
-    } else {
-        weights.host_f32(name)?
-    };
-    ensure!(
-        values.iter().all(|x| x.is_finite()),
-        "non-finite weight {name}"
-    );
-    if binding.transpose {
-        let (ci, co, k) = (binding.shape[0], binding.shape[1], binding.shape[2]);
-        let mut out = vec![0.; values.len()];
-        for i in 0..ci {
-            for o in 0..co {
-                for tap in 0..k {
-                    out[(o * ci + i) * k + tap] = values[(i * co + o) * k + tap];
-                }
-            }
-        }
-        values = out;
-    }
-    Ok(values)
-}
-pub struct Tts {
-    runtime: Runtime,
-    artifact: Artifact,
-    checkpoint: Weights,
-    weights: BTreeMap<String, MemOwn>,
+/// The returned waveform and its 16-byte descriptor: the valid sample count,
+/// then a flag that is nonzero when the durations overflowed the capacity.
+pub const WAVEFORM: &str = "waveform";
+pub const RESULT: &str = "result";
+/// What a debug plan also returns, in entry order, with whether each is BF16.
+pub const CAPTURES: [(&str, bool); 5] = [
+    ("durations", false),
+    ("stats", true),
+    ("duration_noise", false),
+    ("latent_noise", false),
+    ("flow_output", true),
+];
+/// Debug buffers have fixed capacities below this.
+const MAX_CAPTURE_BYTES: u64 = 1 << 26;
+const WEIGHTS: &str = "model.safetensors";
+
+/// English MMS: one synthesis call after a setup that casts and normalizes
+/// the checkpoint.
+pub struct Mms {
     tokenizer: tokenizer::Tokenizer,
+    program: Program,
+    weights: Vec<Arg>,
+    sampling: Sampling,
+    debug: bool,
 }
-impl Tts {
-    pub fn load(dir: &Path, timings: bool) -> Result<Self> {
-        let start = Instant::now();
+impl Mms {
+    /// Read the snapshot in `dir`; `tensors` describes `model.safetensors`.
+    /// With `debug`, plans also return [`CAPTURES`].
+    pub fn open(
+        dir: &Path,
+        tensors: &impl Tensors,
+        sampling: Sampling,
+        debug: bool,
+    ) -> harness::Result<Self> {
+        sampling.validate()?;
         let config = Config::read(dir)?;
-        let mut checkpoint = Weights::open(&dir.join("model.safetensors"))?;
-        validate_weights(&checkpoint, &config)?;
         let tokenizer = tokenizer::Tokenizer::read(dir)?;
-        let source = graph::bundle(&config)?;
-        let (runtime, artifact) = crate::catena::load_runtime(
-            crate::catena::core_sources()
-                .map(|s| -> &str { s })
-                .chain([source.as_str()]),
-            crate::model::configured_gpu_dialect()?,
-        )
-        .context("compiling MMS TTS Hex")?;
-        let ordinary = bindings()
+        let built = preparation::build(&config, |name, shape| {
+            let dtype = tensors.tensor(WEIGHTS, name, shape)?;
+            let offset = usize::try_from(tensors.stored(WEIGHTS, name)?.offset)?;
+            let tensor = Tensor {
+                file: WEIGHTS.into(),
+                name: name.into(),
+            };
+            Ok((tensor, dtype, offset))
+        })?;
+        let slot = |i| format!("weight-{i}");
+        let setup = Call {
+            entry: preparation::SETUP_ENTRY.into(),
+            args: built.inputs.into_iter().map(Arg::Tensor).collect(),
+            bind: (0..built.outputs).map(|i| Some(slot(i))).collect(),
+        };
+        let weights = built
+            .weights
             .into_iter()
-            .filter(|(_, b)| !b.normalized && !b.transpose)
-            .map(|(n, _)| n)
-            .collect::<Vec<_>>();
-        checkpoint.prepare(&runtime, &ordinary, false)?;
-        let mut weights = BTreeMap::new();
-        for (name, binding) in bindings()
-            .into_iter()
-            .filter(|(_, b)| b.normalized || b.transpose)
-        {
-            weights.insert(
-                name.clone(),
-                runtime.mem_u16(&bf16(&materialize(&checkpoint, &name, &binding)?))?,
-            );
-        }
-        if timings {
-            eprintln!(
-                "load/compile/weight preparation: {:.3}s",
-                start.elapsed().as_secs_f64()
-            );
-        }
+            .map(|binding| match binding {
+                Prepared::Asset(tensor) => Arg::Tensor(tensor),
+                Prepared::Prepared(i) => Arg::Slot(slot(i)),
+            })
+            .collect();
         Ok(Self {
-            runtime,
-            artifact,
-            checkpoint,
-            weights,
             tokenizer,
+            program: Program {
+                source: built.source,
+                setup: vec![setup],
+            },
+            weights,
+            sampling,
+            debug,
         })
     }
-    pub fn synthesize(&self, text: &str, options: &Options) -> Result<Audio> {
-        options.validate()?;
-        let ids = self.tokenizer.encode(text)?;
-        let input = self.runtime.mem_u64(&ids)?;
-        let inputs = || -> Result<Vec<Value<'_>>> {
-            let mut args = vec![
-                input.as_ref().into(),
-                (ids.len() as u64).into(),
-                (options.seed as u32).into(),
-                ((options.seed >> 32) as u32).into(),
-                options.noise_scale_duration.into(),
-                options.noise_scale.into(),
-                options.speaking_rate.into(),
-            ];
-            for (name, _) in bindings() {
-                args.push(if let Some(weight) = self.weights.get(&name) {
-                    weight.as_ref().into()
-                } else {
-                    self.checkpoint.gpu_ref(&name)?.into()
+    pub fn program(&self) -> &Program {
+        &self.program
+    }
+    /// The model's tokens for `text`.
+    pub fn tokens(&self, text: &str) -> harness::Result<Vec<u64>> {
+        Ok(self.tokenizer.encode(text)?)
+    }
+
+    /// One utterance in the one `default` voice.
+    pub fn plan(&self, request: Speak<'_>) -> harness::Result<Plan> {
+        if request.voice != "default" {
+            return Err(Error::Usage("MMS English has one voice, default"));
+        }
+        if !(request.speed.is_finite() && request.speed > 0.) {
+            return Err(Error::Usage("speed must be finite and positive"));
+        }
+        let tokens = self.tokens(request.text)?;
+        let Sampling {
+            seed,
+            noise_scale,
+            noise_scale_duration,
+        } = self.sampling;
+        let mut args = vec![
+            Arg::Input("tokens".into()),
+            Arg::U64(tokens.len() as u64),
+            Arg::U32(seed as u32),
+            Arg::U32((seed >> 32) as u32),
+            Arg::F32Bits(noise_scale_duration.to_bits()),
+            Arg::F32Bits(noise_scale.to_bits()),
+            Arg::F32Bits(request.speed.to_bits()),
+        ];
+        args.extend(self.weights.iter().cloned());
+        let mut bind = vec![Some(WAVEFORM.to_owned()), Some(RESULT.to_owned())];
+        let mut outputs = vec![
+            Output {
+                slot: RESULT.into(),
+                max_bytes: 16,
+            },
+            Output {
+                slot: WAVEFORM.into(),
+                max_bytes: (MAX_SAMPLES * 4) as u64,
+            },
+        ];
+        if self.debug {
+            for (name, _) in CAPTURES {
+                bind.push(Some(name.into()));
+                outputs.push(Output {
+                    slot: name.into(),
+                    max_bytes: MAX_CAPTURE_BYTES,
                 });
             }
-            Ok(args)
-        };
-        let start = Instant::now();
-        let debug = options.dump_dir.is_some();
-        let outputs = self.artifact.exec_values(
-            if debug {
-                "tts.synthesize-debug"
-            } else {
-                "tts.synthesize"
-            },
-            inputs()?,
-        )?;
-        let elapsed = start.elapsed().as_secs_f64();
-        let mut outputs = outputs.into_iter();
-        let waveform = memory(outputs.next())?;
-        let result = memory(outputs.next())?.try_to_u64_vec()?;
-        ensure!(result.len() == 2, "invalid TTS result descriptor");
-        if result[1] != 0 {
-            bail!("predicted audio exceeds 30 seconds or has invalid durations");
         }
-        let mut samples = waveform.try_to_f32_vec()?;
-        let valid = usize::try_from(result[0]).context("invalid TTS sample count")?;
-        ensure!(
-            valid <= samples.len(),
-            "TTS sample count exceeds output capacity"
-        );
-        samples.truncate(valid);
-        ensure!(
-            !samples.is_empty() && samples.iter().all(|x| x.is_finite()),
-            "invalid TTS waveform"
-        );
-        if let Some(dir) = &options.dump_dir {
-            std::fs::create_dir_all(dir)?;
-            std::fs::write(dir.join("tokens.json"), serde_json::to_vec(&ids)?)?;
-            std::fs::write(
-                dir.join("options.json"),
-                serde_json::to_vec(
-                    &serde_json::json!({"seed":options.seed,"speaking_rate":options.speaking_rate,"noise_scale":options.noise_scale,"noise_scale_duration":options.noise_scale_duration}),
-                )?,
-            )?;
-            let frames = samples.len() / 256;
-            for (name, dtype, shape) in [
-                ("durations", "f32", vec![ids.len()]),
-                ("stats", "bf16", vec![ids.len(), 384]),
-                ("duration_noise", "f32", vec![ids.len(), 2]),
-                ("latent_noise", "f32", vec![192, frames]),
-                ("flow_output", "bf16", vec![frames, 192]),
-            ] {
-                let mem = memory(outputs.next())?;
-                let values = if dtype == "bf16" {
-                    mem.try_to_u16_vec()?
-                        .into_iter()
-                        .map(|x| f32::from_bits((x as u32) << 16))
-                        .collect()
+        Ok(Plan {
+            inputs: vec![Buffer {
+                name: "tokens".into(),
+                data: Data::U64(tokens),
+            }],
+            calls: vec![Call {
+                entry: if self.debug {
+                    "tts.synthesize-debug"
                 } else {
-                    mem.try_to_f32_vec()?
-                };
-                let count = shape.iter().product::<usize>();
-                ensure!(count <= values.len(), "TTS capture exceeds buffer capacity");
-                dump(dir, name, &values[..count], &shape)?;
-            }
-            dump(dir, "waveform", &samples, &[samples.len()])?;
+                    "tts.synthesize"
+                }
+                .into(),
+                args,
+                bind,
+            }],
+            outputs,
+            ..Plan::default()
+        })
+    }
+
+    /// The valid samples of a plan's waveform.
+    pub fn decode(&self, outputs: &[(&str, &[u8])]) -> harness::Result<Audio> {
+        let result = harness::output(outputs, RESULT)?;
+        let waveform = harness::output(outputs, WAVEFORM)?;
+        let (&[count, overflow], []) = result.as_chunks::<8>() else {
+            return Err(Error::InvalidOutput("invalid speech result descriptor"));
+        };
+        if u64::from_le_bytes(overflow) != 0 {
+            return Err(Error::InvalidOutput(
+                "predicted audio exceeds capacity or has invalid durations",
+            ));
         }
-        if options.timings {
-            let duration = samples.len() as f64 / SAMPLE_RATE as f64;
-            eprintln!(
-                "inference: {elapsed:.3}s; audio: {duration:.3}s; real-time factor: {:.3}",
-                elapsed / duration
-            );
+        let count = usize::try_from(u64::from_le_bytes(count)).unwrap_or(usize::MAX);
+        if count == 0 || count > MAX_SAMPLES || waveform.len() != MAX_SAMPLES * 4 {
+            return Err(Error::InvalidOutput("invalid speech sample count"));
+        }
+        let samples: Vec<_> = waveform[..count * 4]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(f32::from_le_bytes)
+            .collect();
+        if !samples.iter().all(|x| x.is_finite()) {
+            return Err(Error::InvalidOutput("nonfinite speech waveform"));
         }
         Ok(Audio {
             samples,
@@ -355,22 +318,6 @@ impl Tts {
         })
     }
 }
-fn memory(value: Option<Value<'_>>) -> Result<MemOwn> {
-    match value {
-        Some(Value::MemOwn(m)) => Ok(m),
-        _ => bail!("TTS returned invalid memory output"),
-    }
-}
-fn dump(dir: &Path, name: &str, values: &[f32], shape: &[usize]) -> Result<()> {
-    ensure!(
-        shape.iter().product::<usize>() == values.len(),
-        "invalid dump shape for {name}"
-    );
-    let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
-    std::fs::write(dir.join(format!("{name}.f32")), bytes)?;
-    std::fs::write(
-        dir.join(format!("{name}.shape.json")),
-        serde_json::to_vec(shape)?,
-    )?;
-    Ok(())
-}
+
+#[cfg(test)]
+mod tests;

@@ -1,11 +1,15 @@
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use catena_lang::runtime::{GpuDialect, Runtime, Value};
 use catena_models::{
-    catena::{compile_sources, core_sources, runtime_sources},
-    tts,
-    weights::{Weights, bf16},
+    catena::{compile_sources, core_sources},
+    harness::{
+        Executor, Speak,
+        local::{Checkpoint, Local},
+    },
+    tts::{self, Mms, Sampling},
+    weights::bf16,
 };
-use std::{collections::BTreeMap, path::Path};
+use std::path::Path;
 
 fn length_source() -> Vec<String> {
     let model = tts::graph::SOURCE
@@ -140,80 +144,50 @@ fn assert_dump(dir: &Path, name: &str, values: &[f32]) -> Result<()> {
 #[ignore = "requires HIP GPU, cached MMS weights, and /tmp/mms-single-baseline"]
 fn exported_single_call_is_valid_and_repeatable() -> Result<()> {
     let dir = tts::snapshot("facebook/mms-tts-eng")?;
-    let source = tts::graph::bundle(&tts::Config::read(&dir)?)?;
-    let module = compile_sources(runtime_sources(&source), GpuDialect::Hip)?;
-    let mut rt = Runtime::new(GpuDialect::Hip)?;
-    let artifact = rt.load(module)?;
-    let mut checkpoint = Weights::open(&dir.join("model.safetensors"))?;
-    let bindings = tts::bindings();
-    let ordinary = bindings
-        .iter()
-        .filter(|(_, b)| !b.normalized && !b.transpose)
-        .map(|(n, _)| n.clone())
-        .collect::<Vec<_>>();
-    checkpoint.prepare(&rt, &ordinary, false)?;
-    let mut prepared = BTreeMap::new();
-    for (name, binding) in &bindings {
-        if binding.normalized || binding.transpose {
-            prepared.insert(
-                name.clone(),
-                rt.mem_u16(&bf16(&tts::materialize(&checkpoint, name, binding)?))?,
-            );
-        }
-    }
-    let ids = tts::tokenizer::Tokenizer::read(&dir)?.encode("Hi.")?;
-    let tokens = rt.mem_u64(&ids)?;
-    let args = |rate: f32| -> Result<Vec<Value<'_>>> {
-        let mut values = vec![
-            tokens.as_ref().into(),
-            (ids.len() as u64).into(),
-            0u32.into(),
-            0u32.into(),
-            0.8f32.into(),
-            0.667f32.into(),
-            rate.into(),
-        ];
-        for (name, _) in &bindings {
-            values.push(if let Some(w) = prepared.get(name) {
-                w.as_ref().into()
-            } else {
-                checkpoint.gpu_ref(name)?.into()
-            });
-        }
-        Ok(values)
+    let local = Local::new(Checkpoint::new(&dir), GpuDialect::Hip)?;
+    let open = |debug| Mms::open(&dir, &local, Sampling::default(), debug);
+    let (debug, normal) = (open(true)?, open(false)?);
+    let program = local.load(debug.program())?;
+    let run = |model: &Mms, speed| -> Result<Vec<(String, Vec<u8>)>> {
+        let plan = model.plan(Speak {
+            text: "Hi.",
+            voice: "default",
+            speed,
+        })?;
+        Ok(local.run(
+            &program,
+            &plan,
+            &mut Default::default(),
+            None,
+            &mut |_, _| true,
+        )?)
     };
+    let ids = debug.tokens("Hi.")?;
     let baseline = Path::new("/tmp/mms-single-baseline");
-    let mut values = artifact
-        .exec_values("tts.synthesize-debug", args(1.)?)?
-        .into_iter();
-    let Some(Value::MemOwn(waveform)) = values.next() else {
-        anyhow::bail!("missing waveform")
-    };
-    let Some(Value::MemOwn(result)) = values.next() else {
-        anyhow::bail!("missing metadata")
-    };
-    let result = result.try_to_u64_vec()?;
-    ensure!(result[1] == 0, "synthesis failed");
-    let mut wave = waveform.try_to_f32_vec()?;
-    wave.truncate(result[0] as usize);
+    let outputs = run(&debug, 1.)?;
+    let wave = debug.decode(&view(&outputs))?.samples;
     assert_dump(baseline, "waveform", &wave)?;
-    for (name, is_bf16) in [
-        ("durations", false),
-        ("stats", true),
-        ("duration_noise", false),
-        ("latent_noise", false),
-        ("flow_output", true),
-    ] {
-        let Some(Value::MemOwn(mem)) = values.next() else {
-            anyhow::bail!("missing capture {name}")
-        };
+    for (name, is_bf16) in tts::CAPTURES {
+        let bytes = &outputs
+            .iter()
+            .find(|(slot, _)| slot == name)
+            .with_context(|| format!("missing capture {name}"))?
+            .1;
         let data: Vec<f32> = if is_bf16 {
-            mem.try_to_u16_vec()?
-                .into_iter()
-                .map(|v| f32::from_bits((v as u32) << 16))
+            bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|v| f32::from_bits((u16::from_le_bytes(*v) as u32) << 16))
                 .collect()
         } else {
-            mem.try_to_f32_vec()?
+            bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .map(f32::from_le_bytes)
+                .collect()
         };
         let count = match name {
             "durations" => ids.len(),
@@ -223,20 +197,7 @@ fn exported_single_call_is_valid_and_repeatable() -> Result<()> {
         };
         assert_dump(baseline, name, &data[..count])?;
     }
-    ensure!(values.next().is_none(), "extra debug outputs");
-    let mut values = artifact
-        .exec_values("tts.synthesize", args(1.)?)?
-        .into_iter();
-    let Some(Value::MemOwn(mem)) = values.next() else {
-        anyhow::bail!("missing waveform")
-    };
-    let Some(Value::MemOwn(result)) = values.next() else {
-        anyhow::bail!("missing metadata")
-    };
-    let result = result.try_to_u64_vec()?;
-    ensure!(result[1] == 0, "normal synthesis failed");
-    let mut normal = mem.try_to_f32_vec()?;
-    normal.truncate(result[0] as usize);
+    let normal = normal.decode(&view(&run(&normal, 1.)?))?.samples;
     ensure!(
         normal
             .iter()
@@ -244,20 +205,24 @@ fn exported_single_call_is_valid_and_repeatable() -> Result<()> {
             .eq(wave.iter().map(|v| v.to_bits())),
         "normal/debug waveforms differ"
     );
-    let mut invalid = artifact
-        .exec_values("tts.synthesize-debug", args(1e-20)?)?
-        .into_iter();
-    let Some(Value::MemOwn(_capacity)) = invalid.next() else {
-        anyhow::bail!("missing output capacity")
-    };
-    let Some(Value::MemOwn(result)) = invalid.next() else {
-        anyhow::bail!("missing failure metadata")
-    };
+    let invalid = run(&debug, 1e-20)?;
+    let result = &invalid
+        .iter()
+        .find(|(slot, _)| slot == tts::RESULT)
+        .context("missing failure metadata")?
+        .1;
     ensure!(
-        result.try_to_u64_vec()? == [0, 1],
+        result.as_slice() == [0u64.to_le_bytes(), 1u64.to_le_bytes()].concat(),
         "invalid duration accepted"
     );
     Ok(())
+}
+
+fn view(outputs: &[(String, Vec<u8>)]) -> Vec<(&str, &[u8])> {
+    outputs
+        .iter()
+        .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
+        .collect()
 }
 
 fn convolution_source() -> Vec<String> {
