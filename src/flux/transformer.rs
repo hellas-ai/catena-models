@@ -1,11 +1,4 @@
-use super::{
-    config::{TransformerConfig, read},
-    ops::Ops,
-};
-use crate::weights::Weights;
-use anyhow::Result;
-use catena_lang::runtime::{MemOwn, MemRef};
-use std::path::Path;
+use super::config::TransformerConfig;
 /// The checkpoint tensors of `flux.denoise` and their shapes. All are stored as
 /// BF16. `graph::transformer` gives the argument order.
 pub fn weight_shapes(config: &TransformerConfig) -> Vec<(String, Vec<usize>)> {
@@ -57,56 +50,10 @@ pub fn weight_shapes(config: &TransformerConfig) -> Vec<(String, Vec<usize>)> {
     }
     shapes
 }
-pub struct Transformer {
-    pub ops: Ops,
-    weights: Weights,
-    program: super::graph::Program,
-}
-impl Transformer {
-    pub fn load(snapshot: &Path, height: usize, width: usize, steps: usize) -> Result<Self> {
-        Self::load_with_debug(snapshot, height, width, steps, false)
-    }
-    pub fn load_with_debug(
-        snapshot: &Path,
-        height: usize,
-        width: usize,
-        steps: usize,
-        debug: bool,
-    ) -> Result<Self> {
-        let config: TransformerConfig = read(snapshot.join("transformer/config.json"))?;
-        let mut weights = Weights::open(&super::config::transformer_checkpoint(snapshot))?;
-        let program = super::graph::transformer(&config, height, width, steps, debug)?;
-        let shapes = super::preparation::ordered(&program.weights, weight_shapes(&config))?;
-        let ops = super::preparation::Stage::Denoise.load(&mut weights, shapes, &program.source)?;
-        Ok(Self {
-            ops,
-            weights,
-            program,
-        })
-    }
-    pub fn denoise(
-        &self,
-        noise: MemRef<'_>,
-        conditioning: MemRef<'_>,
-        dump: Option<&Path>,
-    ) -> Result<MemOwn> {
-        let mut args = vec![noise.into(), conditioning.into()];
-        for name in &self.program.weights {
-            args.push(self.weights.gpu_ref(name)?.into());
-        }
-        super::graph::execute(
-            &self.ops.artifact,
-            "flux.denoise",
-            args,
-            &self.program,
-            dump,
-        )
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Result;
 
     #[test]
     fn weight_shapes_cover_program_arguments() -> Result<()> {

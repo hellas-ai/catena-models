@@ -936,7 +936,7 @@ pub fn transformer(
             ((rows * 128) as u64).into(),
         ],
     )?;
-    let sigmas = super::pipeline::schedule(rows, steps);
+    let sigmas = super::schedule(rows, steps);
     let velocity_program = if debug {
         None
     } else {
@@ -996,7 +996,7 @@ pub fn transformer(
     for step in 0..steps {
         // byte_len is only a generator shape, never inferred from runtime contents.
         latents.bytes = rows * 128 * 2;
-        let quant = |v: f32| super::pipeline::bf16_to_f32(super::pipeline::f32_to_bf16(v));
+        let quant = |v: f32| crate::weights::bf16_to_f32(crate::weights::f32_to_bf16(v));
         let time = quant(quant(quant(sigmas[step] * 1000.) / 1000.) * 1000.);
         let velocity = if let Some(program) = &velocity_program {
             let mut args = vec![
@@ -1120,33 +1120,6 @@ pub fn vae(config: &VaeConfig, height: usize, width: usize, debug: bool) -> Resu
         .source
         .push_str(include_str!("../catena/flux_vae_wmma_attention.hex"));
     Ok(program)
-}
-
-pub(crate) fn execute<'a>(
-    artifact: &catena_lang::runtime::Artifact,
-    name: &str,
-    args: Vec<catena_lang::runtime::Value<'a>>,
-    program: &Program,
-    dump: Option<&Path>,
-) -> Result<catena_lang::runtime::MemOwn> {
-    use catena_lang::runtime::Value;
-    let outputs = artifact.exec_values(name, args)?;
-    ensure!(
-        outputs.len() == 1 + program.captures.len(),
-        "wrong generated stage output count"
-    );
-    let mut outputs = outputs.into_iter();
-    let result = match outputs.next().unwrap() {
-        Value::MemOwn(m) => m,
-        _ => anyhow::bail!("expected stage memory"),
-    };
-    for (value, (name, shape, bf16)) in outputs.zip(&program.captures) {
-        let Value::MemOwn(memory) = value else {
-            anyhow::bail!("expected capture memory")
-        };
-        super::debug::dump(dump, name, &memory, shape, *bf16)?;
-    }
-    Ok(result)
 }
 
 /// Assemble a deployable stage asset. Nodes supply the compiler stdlib and bind

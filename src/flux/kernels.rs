@@ -253,7 +253,7 @@ pub(super) fn text(cfg: &crate::spec::ModelConfig, debug: bool) -> Result<String
     } else {
         body += &format!(" [.{result}]\n");
     }
-    // Weight argument order is shared with TextEncoder's existing loader.
+    // Weight argument order is `text::weight_shapes`.
     let weights = 1 + 27 * 11;
     out += &super::text::weight_comments();
     writeln!(

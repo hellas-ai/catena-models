@@ -1,11 +1,9 @@
 //! Original checkpoint ranges and their inference arguments for a Klein stage.
-use super::ops::Ops;
 use crate::{
     qwen::{c, call, header},
-    weights::{Weights, preparation::Binding},
+    weights::preparation::Binding,
 };
-use anyhow::{Context, Result, bail, ensure};
-use catena_lang::runtime::Value;
+use anyhow::{Context, Result, ensure};
 use safetensors::Dtype;
 use std::{collections::BTreeMap, fmt::Write};
 
@@ -82,50 +80,6 @@ impl Stage {
             writeln!(setup.source, "{body}  {{{}}}\n ))", results.join(" ")).unwrap();
         }
         Ok(setup)
-    }
-
-    pub(super) fn load(
-        self,
-        weights: &mut Weights,
-        shapes: Vec<(String, Vec<usize>)>,
-        source: &str,
-    ) -> Result<Ops> {
-        let setup = self.setup(shapes, |name, shape| {
-            weights.validate(name, shape)?;
-            Ok((weights.tensors[name].dtype, name.to_owned()))
-        })?;
-        let ops = Ops::new(Some(&format!("{source}\n{}", setup.source)))?;
-        for name in &setup.inputs {
-            weights.prepare_raw(&ops.runtime, name)?;
-        }
-        if !setup.inputs.is_empty() {
-            let inputs = setup
-                .inputs
-                .iter()
-                .map(|n| Ok(weights.gpu_ref(n)?.into()))
-                .collect::<Result<Vec<_>>>()?;
-            let outputs = ops.artifact.exec_values(setup.entry, inputs)?;
-            ensure!(
-                outputs.len() == setup.inputs.len(),
-                "wrong Flux setup output count"
-            );
-            let owned = outputs
-                .into_iter()
-                .map(|v| match v {
-                    Value::MemOwn(m) => Ok(m),
-                    _ => bail!("expected owned Flux setup result"),
-                })
-                .collect::<Result<Vec<_>>>()?;
-            for (name, value) in setup.inputs.iter().zip(owned) {
-                weights.insert_prepared(name, value)?;
-            }
-        }
-        for binding in setup.bindings {
-            if let Binding::Asset(name) = binding {
-                weights.prepare_raw(&ops.runtime, &name)?;
-            }
-        }
-        Ok(ops)
     }
 }
 

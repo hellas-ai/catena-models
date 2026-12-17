@@ -1,52 +1,3 @@
-use super::{
-    config::{VaeConfig, read},
-    ops::Ops,
-};
-use crate::weights::Weights;
-use anyhow::Result;
-use catena_lang::runtime::MemOwn;
-use std::path::Path;
-pub struct VaeDecoder {
-    pub ops: Ops,
-    weights: Weights,
-    program: super::graph::Program,
-}
-impl VaeDecoder {
-    pub fn load(snapshot: &Path, height: usize, width: usize) -> Result<Self> {
-        Self::load_with_debug(snapshot, height, width, false)
-    }
-    pub fn load_with_debug(
-        snapshot: &Path,
-        height: usize,
-        width: usize,
-        debug: bool,
-    ) -> Result<Self> {
-        let config: VaeConfig = read(snapshot.join("vae/config.json"))?;
-        let mut weights = Weights::open(&snapshot.join("vae/diffusion_pytorch_model.safetensors"))?;
-        let program = super::graph::vae(&config, height, width, debug)?;
-        let shapes = super::preparation::ordered(&program.weights, weight_shapes())?;
-        let ops = super::preparation::Stage::Vae.load(&mut weights, shapes, &program.source)?;
-        Ok(Self {
-            ops,
-            weights,
-            program,
-        })
-    }
-    pub fn decode(&self, latents: &MemOwn, dump: Option<&Path>) -> Result<MemOwn> {
-        let mut args = vec![latents.as_ref().into()];
-        for name in &self.program.weights {
-            args.push(self.weights.gpu_ref(name)?.into());
-        }
-        super::graph::execute(
-            &self.ops.artifact,
-            "flux.decode-image",
-            args,
-            &self.program,
-            dump,
-        )
-    }
-}
-
 /// The checkpoint tensors of `flux.decode-image` and their shapes. All are
 /// stored as F32. `graph::vae` gives the argument order.
 pub fn weight_shapes() -> Vec<(String, Vec<usize>)> {
@@ -131,6 +82,8 @@ fn res(w: &mut Shapes, name: &str, ci: usize, co: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::flux::config::VaeConfig;
+    use anyhow::Result;
 
     #[test]
     fn weight_shapes_cover_program_arguments() -> Result<()> {

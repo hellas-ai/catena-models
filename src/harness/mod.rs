@@ -27,6 +27,13 @@ pub enum Error {
     MaxTokens { requested: usize, max: usize },
     #[error("unknown language code {0}")]
     UnknownLanguage(String),
+    /// An image size and step count the model does not declare.
+    #[error("{width}x{height} images at {steps} steps are not a shape this model runs")]
+    ImageShape {
+        width: usize,
+        height: usize,
+        steps: usize,
+    },
     /// A transcription stopped at the token limit before the model finished.
     #[error("transcription reached the token limit; retry a shorter recording")]
     TokenLimit,
@@ -205,4 +212,45 @@ pub fn output<'a>(outputs: &[(&str, &'a [u8])], name: &'static str) -> Result<&'
         .find(|(slot, _)| *slot == name)
         .map(|(_, bytes)| *bytes)
         .ok_or(Error::InvalidOutput(name))
+}
+
+/// A prompt to an image of `width` by `height` pixels after `steps`
+/// denoising steps, from the noise `seed` draws.
+#[derive(Clone, Copy, Debug)]
+pub struct Paint<'a> {
+    pub prompt: &'a str,
+    pub seed: u64,
+    pub width: usize,
+    pub height: usize,
+    pub steps: usize,
+}
+/// Normalized row-major RGB, three F32 values per pixel.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Picture {
+    pub rgb: Vec<f32>,
+}
+impl Picture {
+    /// Quantize to an 8-bit RGB PNG of `width` by `height` pixels.
+    pub fn png(&self, width: usize, height: usize) -> Result<Vec<u8>> {
+        if self.rgb.len() != width * height * 3 {
+            return Err(Error::InvalidOutput("image output has wrong dimensions"));
+        }
+        let bytes: Vec<_> = self
+            .rgb
+            .iter()
+            .map(|v| (v * 255.).round_ties_even() as u8)
+            .collect();
+        let mut output = Vec::new();
+        let mut png = png::Encoder::new(
+            &mut output,
+            u32::try_from(width).map_err(anyhow::Error::from)?,
+            u32::try_from(height).map_err(anyhow::Error::from)?,
+        );
+        png.set_color(png::ColorType::Rgb);
+        png.set_depth(png::BitDepth::Eight);
+        png.write_header()
+            .and_then(|mut writer| writer.write_image_data(&bytes))
+            .map_err(anyhow::Error::from)?;
+        Ok(output)
+    }
 }

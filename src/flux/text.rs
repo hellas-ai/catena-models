@@ -1,11 +1,5 @@
 //! Klein Qwen3 conditioning; reuses the dense Qwen .hex decoder through layer 27.
-use super::{
-    config::{TextConfig, read},
-    ops::Ops,
-};
-use crate::weights::Weights;
-use anyhow::{Result, ensure};
-use catena_lang::runtime::MemOwn;
+use anyhow::Result;
 use std::path::Path;
 use tokenizers::Tokenizer;
 pub(super) const LAYER_NAMES: [&str; 11] = [
@@ -80,82 +74,6 @@ pub fn weight_shapes(config: &crate::spec::ModelConfig) -> Vec<(String, Vec<usiz
         }
     }
     tensors
-}
-pub struct TextEncoder {
-    pub ops: Ops,
-    weights: Weights,
-    names: Vec<String>,
-    debug: bool,
-    hidden_size: usize,
-}
-impl TextEncoder {
-    pub fn load(snapshot: &Path, valid: usize) -> Result<Self> {
-        Self::load_with_debug(snapshot, valid, false)
-    }
-    pub fn load_with_debug(snapshot: &Path, _valid: usize, debug: bool) -> Result<Self> {
-        let tc: TextConfig = read(snapshot.join("text_encoder/config.json"))?;
-        let config = tc.qwen()?;
-        let mut weights =
-            Weights::open(&snapshot.join("text_encoder/model.safetensors.index.json"))?;
-        let h = config.hidden_size;
-        let shapes = weight_shapes(&config);
-        let names = shapes.iter().map(|(name, _)| name.clone()).collect();
-        let source_start = std::time::Instant::now();
-        let source = generated_source_with_debug(&config, debug)?;
-        super::ops::startup_timing("text source assembly", source_start);
-        let ops = super::preparation::Stage::Text.load(&mut weights, shapes, &source)?;
-        Ok(Self {
-            ops,
-            weights,
-            names,
-            hidden_size: h,
-            debug,
-        })
-    }
-    pub fn encode(&self, tokens: &PromptTokens, dump: Option<&Path>) -> Result<MemOwn> {
-        ensure!(
-            tokens.ids.len() == SEQUENCE && tokens.valid > 0 && tokens.valid <= SEQUENCE,
-            "invalid prompt tokens"
-        );
-        let ids = self.ops.runtime.mem_u64(&tokens.ids)?;
-        let mut args = vec![ids.as_ref().into(), (tokens.valid as u64).into()];
-        for name in &self.names {
-            args.push(self.weights.gpu_ref(name)?.into());
-        }
-        let program = super::graph::Program {
-            source: String::new(),
-            weights: vec![],
-            captures: if self.debug {
-                CAPTURES
-                    .iter()
-                    .map(|n| {
-                        (
-                            format!("text_{n}"),
-                            vec![1, SEQUENCE, self.hidden_size],
-                            true,
-                        )
-                    })
-                    .collect()
-            } else {
-                vec![]
-            },
-        };
-        let result =
-            super::graph::execute(&self.ops.artifact, "flux.encode-text", args, &program, dump)?;
-        super::debug::dump(
-            dump,
-            "conditioning",
-            &result,
-            &[1, SEQUENCE, self.hidden_size * CAPTURES.len()],
-            true,
-        )?;
-        Ok(result)
-    }
-}
-
-/// Generates the complete encoder once; valid length remains a runtime scalar.
-pub fn generated_source(config: &crate::spec::ModelConfig) -> Result<String> {
-    generated_source_with_debug(config, false)
 }
 pub fn generated_source_with_debug(
     config: &crate::spec::ModelConfig,

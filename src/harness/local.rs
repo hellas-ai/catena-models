@@ -73,12 +73,16 @@ pub struct Loaded {
     prepared: State,
 }
 
-/// A GPU runtime over one checkpoint.
+/// A GPU runtime over one checkpoint. A file a plan maps itself is released
+/// after the plan's last call that passes it, so stages of one plan need not
+/// hold each other's weights; files made resident with [`Local::prepare`] stay.
 pub struct Local {
     runtime: Runtime,
     checkpoint: Checkpoint,
     /// Tensors already mapped or copied to the device.
     resident: RefCell<BTreeSet<Tensor>>,
+    /// Files kept for the executor's lifetime.
+    pinned: RefCell<BTreeSet<String>>,
 }
 
 type Inputs<'a> = BTreeMap<&'a str, (&'a Data, MemOwn)>;
@@ -89,6 +93,7 @@ impl Local {
             runtime: Runtime::new(dialect).context("opening the GPU runtime")?,
             checkpoint,
             resident: RefCell::default(),
+            pinned: RefCell::default(),
         })
     }
     pub fn dialect(&self) -> GpuDialect {
@@ -100,23 +105,44 @@ impl Local {
             Data::U64(values) => self.runtime.mem_u64(values)?,
         })
     }
-    /// Map or copy `tensors` to the device now, rather than when a plan
-    /// first passes them. Each tensor is prepared once.
+    /// Map or copy `tensors` to the device now and keep their files for the
+    /// executor's lifetime.
     pub fn prepare<'a>(&self, tensors: impl IntoIterator<Item = &'a Tensor>) -> Result<()> {
         for tensor in tensors {
-            if self.resident.borrow().contains(tensor) {
-                continue;
-            }
-            self.checkpoint.open(&tensor.file)?;
-            self.checkpoint
-                .files
-                .borrow_mut()
-                .get_mut(&tensor.file)
-                .expect("opened above")
-                .prepare_raw(&self.runtime, &tensor.name)?;
-            self.resident.borrow_mut().insert(tensor.clone());
+            self.pinned.borrow_mut().insert(tensor.file.clone());
+            self.map(tensor)?;
         }
         Ok(())
+    }
+    /// Map or copy each tensor `args` passes, once.
+    fn map_args<'a>(&self, args: impl IntoIterator<Item = &'a Arg>) -> anyhow::Result<()> {
+        for arg in args {
+            if let Arg::Tensor(tensor) = arg {
+                self.map(tensor)?;
+            }
+        }
+        Ok(())
+    }
+    fn map(&self, tensor: &Tensor) -> anyhow::Result<()> {
+        if self.resident.borrow().contains(tensor) {
+            return Ok(());
+        }
+        self.checkpoint.open(&tensor.file)?;
+        self.checkpoint
+            .files
+            .borrow_mut()
+            .get_mut(&tensor.file)
+            .expect("opened above")
+            .prepare_raw(&self.runtime, &tensor.name)?;
+        self.resident.borrow_mut().insert(tensor.clone());
+        Ok(())
+    }
+    /// Drop an unpinned file's mappings and device copies.
+    fn release(&self, file: &str) {
+        if !self.pinned.borrow().contains(file) {
+            self.checkpoint.files.borrow_mut().remove(file);
+            self.resident.borrow_mut().retain(|t| t.file != file);
+        }
     }
 }
 
@@ -188,6 +214,10 @@ impl Executor for Local {
         shared: Option<&State>,
         emit: &mut dyn FnMut(u64) -> bool,
     ) -> Result<Vec<(String, Vec<u8>)>> {
+        // The last call that passes each unpinned file or reads each slot; the
+        // step loop counts as one call after the others.
+        let mut files = BTreeMap::new();
+        let mut slots = BTreeMap::new();
         let step_args = plan
             .step
             .iter()
@@ -196,16 +226,20 @@ impl Executor for Local {
                 StepArg::Arg(arg) => [Some(arg), None],
                 StepArg::FirstThen { first, then } => [Some(first), Some(then)],
             });
-        self.prepare(
-            plan.calls
-                .iter()
-                .flat_map(|c| &c.args)
-                .chain(step_args.flatten())
-                .filter_map(|arg| match arg {
-                    Arg::Tensor(tensor) => Some(tensor),
-                    _ => None,
-                }),
-        )?;
+        let uses = (plan.calls.iter().enumerate())
+            .flat_map(|(i, c)| c.args.iter().map(move |a| (i, a)))
+            .chain(step_args.flatten().map(|a| (plan.calls.len(), a)));
+        for (i, arg) in uses {
+            match arg {
+                Arg::Tensor(tensor) => {
+                    files.insert(tensor.file.as_str(), i);
+                }
+                Arg::Slot(name) => {
+                    slots.insert(name.as_str(), i);
+                }
+                _ => {}
+            }
+        }
         let inputs = plan
             .inputs
             .iter()
@@ -217,11 +251,29 @@ impl Executor for Local {
             inputs: &inputs,
             shared,
         };
-        for c in &plan.calls {
+        for (i, c) in plan.calls.iter().enumerate() {
+            self.map_args(&c.args)?;
             let args = c.args.iter().collect::<Vec<_>>();
             call.run(&c.entry, &args, &c.bind, 0, state)?;
+            for (file, _) in files.iter().filter(|(_, last)| **last == i) {
+                self.release(file);
+            }
+            state.0.retain(|name, _| {
+                slots.get(name.as_str()) != Some(&i)
+                    || plan.keep.contains(name)
+                    || plan.outputs.iter().any(|o| o.slot == *name)
+            });
         }
         if let Some(step) = &plan.step {
+            self.map_args(
+                step.args
+                    .iter()
+                    .flat_map(|a| match a {
+                        StepArg::Arg(arg) => [Some(arg), None],
+                        StepArg::FirstThen { first, then } => [Some(first), Some(then)],
+                    })
+                    .flatten(),
+            )?;
             for i in 0..step.max_steps {
                 let args = step
                     .args
@@ -269,6 +321,9 @@ impl Executor for Local {
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
         state.0.retain(|name, _| plan.keep.contains(name));
+        for file in files.keys() {
+            self.release(file);
+        }
         Ok(outputs)
     }
 
