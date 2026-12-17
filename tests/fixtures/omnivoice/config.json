@@ -1,0 +1,21 @@
+{
+  "model_type": "omnivoice",
+  "num_audio_codebook": 8,
+  "audio_vocab_size": 1025,
+  "audio_mask_id": 1024,
+  "llm_config": {
+    "model_type": "qwen3",
+    "vocab_size": 151676,
+    "hidden_size": 1024,
+    "intermediate_size": 3072,
+    "num_hidden_layers": 28,
+    "num_attention_heads": 16,
+    "num_key_value_heads": 8,
+    "head_dim": 128,
+    "rope_parameters": {"rope_theta": 1000000, "rope_type": "default"},
+    "rms_norm_eps": 1e-6,
+    "attention_bias": false,
+    "hidden_act": "silu",
+    "max_position_embeddings": 40960
+  }
+}

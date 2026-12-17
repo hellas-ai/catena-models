@@ -1,223 +1,232 @@
 //! Text-only k2-fsa/OmniVoice synthesis with the bundled Higgs audio decoder.
 mod graph;
 mod prompt;
+pub mod setup;
 
 use crate::{
-    catena, hfhub, model,
-    spec::{ModelConfig, WeightDtype, weight_specs},
+    harness::{
+        self, Arg, Buffer, Call, Data, Error, Output, Plan, Program, Speak, Tensor, Tensors,
+    },
+    hfhub,
+    spec::ModelConfig,
     tts::Audio,
-    weights::{Weights, bf16},
+    weights::preparation::Binding,
 };
-use anyhow::{Context, Result, anyhow, ensure};
-use catena_lang::runtime::{Artifact, MemOwn, Runtime, Value};
-use graph::{Packing, Tensor};
+use anyhow::{Result, ensure};
+use catena_lang::runtime::GpuDialect;
 use serde_json::{Value as Json, json};
 use std::path::Path;
 use tokenizers::Tokenizer;
 
 pub const DEFAULT_MODEL: &str = "k2-fsa/OmniVoice";
 pub const DEFAULT_NUM_STEP: u32 = 32;
-const SAMPLE_RATE: u32 = 24_000;
-const FRAME_SAMPLES: usize = 960;
-const MAX_FRAMES: usize = 30 * SAMPLE_RATE as usize / FRAME_SAMPLES;
-const FILES: &[&str] = &[
+pub const SAMPLE_RATE: u32 = 24_000;
+pub const FRAME_SAMPLES: usize = 960;
+pub const MAX_FRAMES: usize = 30 * SAMPLE_RATE as usize / FRAME_SAMPLES;
+pub const FILES: &[&str] = &[
     "config.json",
     "tokenizer.json",
-    "model.safetensors",
+    setup::MODEL,
     "audio_tokenizer/config.json",
-    "audio_tokenizer/model.safetensors",
+    setup::CODEC,
 ];
+/// The plan output holding the F32 waveform.
+pub const WAVEFORM: &str = "waveform";
 
-/// Conditioning and refinement settings for one utterance.
-pub struct SynthesisOptions<'a> {
-    pub instruct: Option<&'a str>,
+/// The K depth of the wide WMMA projection tiles. K64 won the HIP
+/// benchmark; on sm_80, K32 avoids the K64 spills.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tile {
+    K64,
+    K32,
+}
+impl Tile {
+    /// The measured choice for `dialect`.
+    pub fn for_dialect(dialect: GpuDialect) -> Self {
+        match dialect {
+            GpuDialect::Hip => Self::K64,
+            GpuDialect::Cuda => Self::K32,
+        }
+    }
+}
+
+/// Conditioning and refinement settings, fixed when the model is opened.
+#[derive(Clone, Debug)]
+pub struct Options {
+    pub seed: u64,
+    /// English voice directions, such as "whisper"; emotion directions are
+    /// experimental.
+    pub instruct: Option<String>,
     /// Number of masked refinement steps. Must be positive.
     pub num_step: u32,
 }
 
-impl Default for SynthesisOptions<'_> {
+impl Default for Options {
     fn default() -> Self {
         Self {
+            seed: 0,
             instruct: None,
             num_step: DEFAULT_NUM_STEP,
         }
     }
 }
 
+/// Text-only OmniVoice: one synthesis call after a setup that prepares the
+/// backbone and codec weights.
 pub struct OmniVoice {
-    runtime: Runtime,
-    artifact: Artifact,
-    model: Weights,
-    model_names: Vec<String>,
-    codec: Weights,
-    codec_weights: Vec<Tensor>,
-    quantizer: [MemOwn; 3],
     tokenizer: Tokenizer,
     config: ModelConfig,
+    program: Program,
+    weights: Vec<Arg>,
+    #[cfg(test)]
+    model_weights: usize,
+    options: Options,
 }
 
 impl OmniVoice {
-    /// Resolve the OmniVoice checkpoint through Hugging Face Hub and load the HEX graph.
-    pub fn load() -> Result<Self> {
-        let directory = hfhub::resolve_model_files(DEFAULT_MODEL, FILES)?;
-        Self::load_snapshot(&directory, false)
-    }
-
-    fn load_snapshot(directory: &Path, diagnostics: bool) -> Result<Self> {
-        let config = config(directory)?;
-        let tokenizer = Tokenizer::from_file(directory.join("tokenizer.json"))
-            .map_err(|err| anyhow!("loading OmniVoice tokenizer: {err}"))?;
-        let dialect = model::configured_gpu_dialect()?;
-        let (source, codec_weights) = graph::build(&config, diagnostics, dialect);
-        let mut model = Weights::open(&directory.join("model.safetensors"))?;
-        let (model_names, model_f32, model_bf16) = model_bindings(&config, &model)?;
-        let mut codec = Weights::open(&directory.join("audio_tokenizer/model.safetensors"))?;
-        for tensor in &codec_weights {
-            codec.validate(&tensor.name, &tensor.shape)?;
+    /// Read the snapshot in `dir`; `tensors` describes its two checkpoint
+    /// files. `diagnostics` adds the entries the reference test calls.
+    pub fn open(
+        dir: &Path,
+        tensors: &impl Tensors,
+        tile: Tile,
+        options: Options,
+        diagnostics: bool,
+    ) -> harness::Result<Self> {
+        if options.num_step == 0 {
+            return Err(Error::Usage("OmniVoice num_step must be positive"));
         }
-        let (runtime, artifact) = catena::load_runtime(catena::runtime_sources(&source), dialect)
-            .context("compiling and loading OmniVoice HEX")?;
-        model.prepare(&runtime, &model_f32, true)?;
-        model.prepare(&runtime, &model_bf16, false)?;
-        let codec_names = |f32_storage| {
-            codec_weights
-                .iter()
-                .filter(|tensor| {
-                    matches!(
-                        (tensor.packing, f32_storage),
-                        (Packing::F32, true) | (Packing::Bf16, false)
-                    )
-                })
-                .map(|tensor| tensor.name.clone())
-                .collect::<Vec<_>>()
+        let config = config(dir)?;
+        let tokenizer =
+            Tokenizer::from_file(dir.join("tokenizer.json")).map_err(Error::Tokenizer)?;
+        let built = setup::program(&config, diagnostics, tile, |file, name, shape| {
+            let dtype = tensors.tensor(file, name, shape)?;
+            let tensor = Tensor {
+                file: file.into(),
+                name: name.into(),
+            };
+            Ok((tensor, dtype))
+        })?;
+        let slot = |i| format!("weight-{i}");
+        let setup = Call {
+            entry: "omnivoice.setup".into(),
+            args: built.inputs.into_iter().map(Arg::Tensor).collect(),
+            bind: (0..built.outputs).map(|i| Some(slot(i))).collect(),
         };
-        codec.prepare(&runtime, &codec_names(true), true)?;
-        codec.prepare(&runtime, &codec_names(false), false)?;
-        for tensor in &codec_weights {
-            if let Packing::TransposedConv = tensor.packing {
-                let [input, output, taps] = *tensor.shape.as_slice() else {
-                    unreachable!("transposed-convolution dimensions")
-                };
-                let data = codec.host_f32(&tensor.name)?;
-                let mut packed = Vec::with_capacity(data.len());
-                for co in 0..output {
-                    for ci in 0..input {
-                        let start = (ci * output + co) * taps;
-                        packed.extend_from_slice(&data[start..start + taps]);
-                    }
-                }
-                codec.insert_prepared(&tensor.name, runtime.mem_u16(&bf16(&packed))?)?;
-            }
-        }
-        let quantizer = [
-            prepare_quantizer(&runtime, &codec, "codebook.embed", &[1024, 64])?,
-            prepare_quantizer(&runtime, &codec, "project_out.weight", &[1024, 64])?,
-            prepare_quantizer(&runtime, &codec, "project_out.bias", &[1024])?,
-        ];
+        let weights = built
+            .weights
+            .into_iter()
+            .map(|binding| match binding {
+                Binding::Asset(tensor) => Arg::Tensor(tensor),
+                Binding::Prepared(i) => Arg::Slot(slot(i)),
+            })
+            .collect();
         Ok(Self {
-            runtime,
-            artifact,
-            model,
-            model_names,
-            codec,
-            codec_weights,
-            quantizer,
             tokenizer,
             config,
+            program: Program {
+                source: built.source,
+                setup: vec![setup],
+            },
+            weights,
+            #[cfg(test)]
+            model_weights: built.model_weights,
+            options,
+        })
+    }
+    pub fn program(&self) -> &Program {
+        &self.program
+    }
+
+    /// One utterance in the default voice at its natural speed.
+    pub fn plan(&self, request: Speak<'_>) -> harness::Result<Plan> {
+        if request.voice != "default" {
+            return Err(Error::Usage("OmniVoice uses the default voice"));
+        }
+        if request.speed != 1. {
+            return Err(Error::Usage("OmniVoice supports speed 1 only"));
+        }
+        let (ids, frames) = prepare(
+            &self.tokenizer,
+            &self.config,
+            request.text,
+            self.options.instruct.as_deref(),
+        )?;
+        let mut args = vec![
+            Arg::Input("text".into()),
+            Arg::U64(ids.len() as u64),
+            Arg::U64(frames as u64),
+            Arg::U64(self.options.seed),
+            Arg::U32(self.options.num_step),
+        ];
+        args.extend(self.weights.iter().cloned());
+        Ok(Plan {
+            inputs: vec![Buffer {
+                name: "text".into(),
+                data: Data::U64(ids),
+            }],
+            calls: vec![Call {
+                entry: "omnivoice.synthesize".into(),
+                args,
+                bind: vec![Some(WAVEFORM.into())],
+            }],
+            outputs: vec![Output {
+                slot: WAVEFORM.into(),
+                max_bytes: 4 * waveform_samples(frames) as u64,
+            }],
+            ..Plan::default()
         })
     }
 
-    /// Generate a single text-only utterance with reproducible sampling.
-    pub fn synthesize(&self, text: &str, seed: u64) -> Result<Audio> {
-        self.synthesize_with_instruct(text, seed, None)
-    }
-
-    /// Generate an utterance with optional English voice directions.
-    /// Free-form emotion directions are experimental.
-    pub fn synthesize_with_instruct(
-        &self,
-        text: &str,
-        seed: u64,
-        instruct: Option<&str>,
-    ) -> Result<Audio> {
-        self.synthesize_with_options(
-            text,
-            seed,
-            SynthesisOptions {
-                instruct,
-                ..Default::default()
-            },
-        )
-    }
-
-    /// Generate an utterance using the requested refinement step count.
-    pub fn synthesize_with_options(
-        &self,
-        text: &str,
-        seed: u64,
-        options: SynthesisOptions<'_>,
-    ) -> Result<Audio> {
-        ensure!(options.num_step > 0, "OmniVoice num_step must be positive");
-        let tokens = prompt::tokens(&self.tokenizer, text, options.instruct)?;
-        let frames = prompt::duration_frames(text);
-        ensure!(
-            frames <= MAX_FRAMES,
-            "OmniVoice supports up to 30 seconds per utterance"
-        );
-        ensure!(
-            tokens.len() + frames <= self.config.max_position_embeddings
-                && tokens
-                    .iter()
-                    .all(|&id| id < self.config.vocabulary_size as u64),
-            "OmniVoice prompt exceeds the checkpoint's context or vocabulary"
-        );
-        let text = self.runtime.mem_u64(&tokens)?;
-        let mut args = vec![
-            text.as_ref().into(),
-            (tokens.len() as u64).into(),
-            (frames as u64).into(),
-            seed.into(),
-            options.num_step.into(),
-        ];
-        for name in &self.model_names {
-            args.push(self.model.gpu_ref(name)?.into());
+    /// The waveform of a plan's outputs.
+    pub fn decode(&self, outputs: &[(&str, &[u8])]) -> harness::Result<Audio> {
+        let (samples, []) = harness::output(outputs, WAVEFORM)?.as_chunks::<4>() else {
+            return Err(Error::InvalidOutput("waveform is not whole F32 samples"));
+        };
+        let samples: Vec<_> = samples.iter().copied().map(f32::from_le_bytes).collect();
+        if !((waveform_samples(1)..=waveform_samples(MAX_FRAMES)).contains(&samples.len())
+            && (samples.len() - waveform_samples(0)).is_multiple_of(FRAME_SAMPLES)
+            && samples.iter().all(|x| x.is_finite()))
+        {
+            return Err(Error::InvalidOutput(
+                "invalid OmniVoice sample count or value",
+            ));
         }
-        self.codec_args(&mut args)?;
-        let wave = self.execute("omnivoice.synthesize", args)?;
-        let samples = wave.try_to_f32_vec()?;
-        ensure!(
-            samples.len() == frames * FRAME_SAMPLES + SAMPLE_RATE as usize / 5
-                && samples.iter().all(|x| x.is_finite()),
-            "OmniVoice returned an invalid waveform"
-        );
         Ok(Audio {
             samples,
             sample_rate: SAMPLE_RATE,
         })
     }
-
-    fn codec_args<'a>(&'a self, args: &mut Vec<Value<'a>>) -> Result<()> {
-        args.extend(self.quantizer.iter().map(|mem| mem.as_ref().into()));
-        for tensor in &self.codec_weights {
-            args.push(self.codec.gpu_ref(&tensor.name)?.into());
-        }
-        Ok(())
-    }
-
-    fn execute(&self, entry: &str, args: Vec<Value<'_>>) -> Result<MemOwn> {
-        let mut results = self
-            .artifact
-            .exec_values(entry, args)
-            .context("executing OmniVoice HEX")?;
-        ensure!(results.len() == 1, "invalid OmniVoice output count");
-        match results.pop() {
-            Some(Value::MemOwn(samples)) => Ok(samples),
-            _ => Err(anyhow!("invalid OmniVoice output type")),
-        }
-    }
 }
 
-fn config(directory: &Path) -> Result<ModelConfig> {
+/// Prompt tokens and the frame count of one utterance, checked against the checkpoint.
+pub fn prepare(
+    tokenizer: &Tokenizer,
+    config: &ModelConfig,
+    text: &str,
+    instruct: Option<&str>,
+) -> Result<(Vec<u64>, usize)> {
+    let tokens = prompt::tokens(tokenizer, text, instruct)?;
+    let frames = prompt::duration_frames(text);
+    ensure!(
+        frames <= MAX_FRAMES,
+        "OmniVoice supports up to 30 seconds per utterance"
+    );
+    ensure!(
+        tokens.len() + frames <= config.max_position_embeddings
+            && tokens.iter().all(|&id| id < config.vocabulary_size as u64),
+        "OmniVoice prompt exceeds the checkpoint's context or vocabulary"
+    );
+    Ok((tokens, frames))
+}
+
+/// The F32 sample count `omnivoice.synthesize` returns for a frame count.
+pub fn waveform_samples(frames: usize) -> usize {
+    frames * FRAME_SAMPLES + SAMPLE_RATE as usize / 5
+}
+
+/// Validate the model and codec configuration files of a snapshot directory.
+pub fn config(directory: &Path) -> Result<ModelConfig> {
     let model: Json = hfhub::read_json(directory.join("config.json"))?;
     let codec: Json = hfhub::read_json(directory.join("audio_tokenizer/config.json"))?;
     let mut qwen = ModelConfig::qwen3_0_6b();
@@ -305,69 +314,140 @@ fn config(directory: &Path) -> Result<ModelConfig> {
     Ok(qwen)
 }
 
-fn model_bindings(
-    config: &ModelConfig,
-    weights: &Weights,
-) -> Result<(Vec<String>, Vec<String>, Vec<String>)> {
-    let specs = weight_specs(config)?;
-    let mut names = vec![
-        "llm.embed_tokens.weight".to_owned(),
-        "audio_embeddings.weight".to_owned(),
-        "audio_heads.weight".to_owned(),
-        "llm.norm.weight".to_owned(),
-    ];
-    let mut f32_names = vec![names[3].clone()];
-    let mut bf16_names = names[..3].to_vec();
-    weights.validate(&names[0], &[config.vocabulary_size, config.hidden_size])?;
-    for name in &names[1..3] {
-        weights.validate(name, &[8200, config.hidden_size])?;
-    }
-    weights.validate(&names[3], &[config.hidden_size])?;
-    for spec in specs
-        .iter()
-        .filter(|spec| spec.name.starts_with("model.layers."))
-    {
-        let name = spec.name.replacen("model.", "llm.", 1);
-        weights.validate(&name, &spec.shape)?;
-        names.push(name.clone());
-        match spec.dtype {
-            WeightDtype::F32 => f32_names.push(name),
-            WeightDtype::Bf16 | WeightDtype::F16 => bf16_names.push(name),
-        }
-    }
-    ensure!(
-        names.len() == 4 + config.num_layers * 11,
-        "invalid Qwen3 layer bindings"
-    );
-    Ok((names, f32_names, bf16_names))
-}
-
-fn prepare_quantizer(
-    runtime: &Runtime,
-    weights: &Weights,
-    suffix: &str,
-    shape: &[usize],
-) -> Result<MemOwn> {
-    let mut values = Vec::with_capacity(8 * shape.iter().product::<usize>());
-    for codebook in 0..8 {
-        let name = format!("quantizer.quantizers.{codebook}.{suffix}");
-        weights.validate(&name, shape)?;
-        values.extend(weights.host_f32(&name)?);
-    }
-    Ok(runtime.mem_f32(&values)?)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use catena_lang::runtime::GpuDialect;
+    use crate::{
+        catena,
+        harness::{
+            Executor,
+            local::{Checkpoint, Local},
+        },
+    };
+    use catena_lang::runtime::Value;
+
+    #[test]
+    fn synthesize_signature_matches_bindings() -> Result<()> {
+        for tile in [Tile::K64, Tile::K32] {
+            let p = setup::program(&ModelConfig::qwen3_0_6b(), false, tile, |_, _, _| {
+                Ok(((), safetensors::Dtype::F32))
+            })?;
+            let signature = |name: &str| {
+                p.source
+                    .lines()
+                    .find(|line| line.starts_with(&format!("(def program {name} :")))
+                    .unwrap()
+                    .split_once(" -> ")
+                    .unwrap()
+            };
+            let (inputs, outputs) = signature("omnivoice.setup");
+            assert_eq!(inputs.matches(graph::REF).count(), p.inputs.len());
+            assert_eq!(outputs.matches(graph::OWN).count(), p.outputs);
+            let (inputs, _) = signature("omnivoice.synthesize");
+            assert_eq!(inputs.matches(graph::REF).count(), 1 + p.weights.len());
+            assert_eq!(inputs.matches("(u64 val)").count(), 3);
+            assert_eq!(inputs.matches("(u32 val)").count(), 1);
+        }
+        assert_eq!(waveform_samples(67), 69_120);
+        Ok(())
+    }
+
+    /// Every tensor is F32.
+    struct F32;
+    impl Tensors for F32 {
+        fn tensor(&self, _: &str, _: &str, _: &[usize]) -> Result<safetensors::Dtype> {
+            Ok(safetensors::Dtype::F32)
+        }
+        fn stored(&self, _: &str, _: &str) -> Result<crate::harness::Stored> {
+            anyhow::bail!("only dtypes are known")
+        }
+    }
+    fn fixture() -> OmniVoice {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/omnivoice");
+        OmniVoice::open(&dir, &F32, Tile::K64, Options::default(), false).unwrap()
+    }
+    fn speak(text: &str) -> Speak<'_> {
+        Speak {
+            text,
+            voice: "default",
+            speed: 1.,
+        }
+    }
+
+    #[test]
+    fn plan_synthesizes_after_one_setup() {
+        let model = fixture();
+        let [setup] = model.program().setup.as_slice() else {
+            panic!("one setup call")
+        };
+        assert_eq!(setup.entry, "omnivoice.setup");
+        let plan = model.plan(speak("Hello there.")).unwrap();
+        let [call] = plan.calls.as_slice() else {
+            panic!("one synthesis call")
+        };
+        assert_eq!(call.entry, "omnivoice.synthesize");
+        let (ids, frames) = prepare(&model.tokenizer, &model.config, "Hello there.", None).unwrap();
+        assert_eq!(
+            call.args[..5],
+            [
+                Arg::Input("text".into()),
+                Arg::U64(ids.len() as u64),
+                Arg::U64(frames as u64),
+                Arg::U64(0),
+                Arg::U32(DEFAULT_NUM_STEP)
+            ]
+        );
+        assert_eq!(call.args[5..], model.weights);
+        assert_eq!(plan.inputs[0].data, Data::U64(ids));
+        assert_eq!(
+            plan.outputs[0].max_bytes,
+            4 * waveform_samples(frames) as u64
+        );
+        for request in [
+            Speak {
+                voice: "other",
+                ..speak("Hello")
+            },
+            Speak {
+                speed: 2.,
+                ..speak("Hello")
+            },
+        ] {
+            assert!(matches!(model.plan(request), Err(Error::Usage(_))));
+        }
+    }
+
+    #[test]
+    fn decode_checks_whole_frames() {
+        let model = fixture();
+        let wave = |samples: usize, value: f32| -> Vec<u8> {
+            (0..samples).flat_map(|_| value.to_le_bytes()).collect()
+        };
+        let decode = |bytes: &[u8]| model.decode(&[(WAVEFORM, bytes)]);
+        let audio = decode(&wave(waveform_samples(2), 0.25)).unwrap();
+        assert_eq!(audio.samples.len(), waveform_samples(2));
+        assert_eq!(audio.sample_rate, SAMPLE_RATE);
+        for bad in [
+            wave(waveform_samples(0), 0.),
+            wave(waveform_samples(2) + 1, 0.),
+            wave(waveform_samples(2), f32::NAN),
+            vec![0; 3],
+        ] {
+            assert!(matches!(decode(&bad), Err(Error::InvalidOutput(_))));
+        }
+    }
 
     #[test]
     #[ignore = "compiles the full OmniVoice graph for HIP and CUDA"]
     fn graph_compiles_for_both_gpu_dialects() -> Result<()> {
         for dialect in [GpuDialect::Hip, GpuDialect::Cuda] {
-            let (source, _) = graph::build(&ModelConfig::qwen3_0_6b(), false, dialect);
-            let module = catena::compile_sources(catena::runtime_sources(&source), dialect)?;
+            let p = setup::program(
+                &ModelConfig::qwen3_0_6b(),
+                false,
+                Tile::for_dialect(dialect),
+                |_, _, _| Ok(((), safetensors::Dtype::F32)),
+            )?;
+            let module = catena::compile_sources(catena::runtime_sources(&p.source), dialect)?;
             ensure!(
                 !module.source.contains("catena_host_read"),
                 "unexpected model readback"
@@ -376,22 +456,27 @@ mod tests {
         Ok(())
     }
 
-    fn compare_reference(output: &[u16], variable: &str, minimum: f32) -> Result<()> {
+    fn compare_reference(output: &[u8], variable: &str, minimum: f32) -> Result<()> {
         let Some(path) = std::env::var_os(variable) else {
             return Ok(());
         };
         let bytes = std::fs::read(path)?;
         ensure!(
-            bytes.len() == 4 * output.len(),
+            bytes.len() == 2 * output.len(),
             "unexpected reference length"
         );
-        let reference = bytes
-            .chunks_exact(4)
-            .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
-            .collect::<Vec<_>>();
-        let wave: Vec<_> = output
+        let reference: Vec<_> = bytes
+            .as_chunks::<4>()
+            .0
             .iter()
-            .map(|&x| crate::weights::bf16_to_f32(x))
+            .copied()
+            .map(f32::from_le_bytes)
+            .collect();
+        let wave: Vec<_> = output
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|x| crate::weights::bf16_to_f32(u16::from_le_bytes(*x)))
             .collect();
         let dot = |a: &[f32], b: &[f32]| -> f32 { a.iter().zip(b).map(|(x, y)| x * y).sum() };
         let similarity =
@@ -408,7 +493,21 @@ mod tests {
     #[ignore = "requires a GPU and the OmniVoice checkpoint"]
     fn gpu_reference() -> Result<()> {
         let directory = hfhub::resolve_model_files(DEFAULT_MODEL, FILES)?;
-        let model = OmniVoice::load_snapshot(&directory, true)?;
+        let dialect = crate::model::configured_gpu_dialect()?;
+        let local = Local::new(Checkpoint::new(&directory), dialect)?;
+        let model = OmniVoice::open(
+            &directory,
+            &local,
+            Tile::for_dialect(dialect),
+            Options::default(),
+            true,
+        )?;
+        // The schedule is scalar arithmetic: run it directly.
+        let mut runtime = catena_lang::runtime::Runtime::new(dialect)?;
+        let artifact = runtime.load(catena::compile_sources(
+            catena::runtime_sources(&model.program().source),
+            dialect,
+        )?)?;
         // Expected unmasking counts from the Python reference schedule.
         for (slots, expected) in [
             (536u64, &[536u64][..]),
@@ -417,7 +516,7 @@ mod tests {
         ] {
             let mut remaining = slots;
             for (step, &expected_take) in expected.iter().enumerate() {
-                let [Value::U64(take)] = model.artifact.exec(
+                let [Value::U64(take)] = artifact.exec(
                     "omnivoice.schedule",
                     [
                         (step as u64).into(),
@@ -434,6 +533,7 @@ mod tests {
             }
             assert_eq!(remaining, 0);
         }
+        drop(artifact);
         let text = "This is a sentence without any voice prompt.";
         let ids = prompt::tokens(&model.tokenizer, text, None)?;
         assert_eq!(
@@ -460,18 +560,50 @@ mod tests {
         );
         assert_eq!(prompt::duration_frames("你好，世界！"), 38);
 
+        let program = local.load(model.program())?;
+        // One diagnostic entry over plan inputs, returning its buffer.
+        let run = |entry: &str, args: Vec<Arg>, inputs: Vec<Buffer>| -> Result<Vec<u8>> {
+            let plan = Plan {
+                inputs,
+                calls: vec![Call {
+                    entry: entry.into(),
+                    args,
+                    bind: vec![Some("out".into())],
+                }],
+                outputs: vec![Output {
+                    slot: "out".into(),
+                    max_bytes: u64::MAX,
+                }],
+                ..Plan::default()
+            };
+            let mut outputs = local.run(
+                &program,
+                &plan,
+                &mut Default::default(),
+                None,
+                &mut |_, _| true,
+            )?;
+            Ok(outputs.remove(0).1)
+        };
+        let buffer = |name: &str, data| Buffer {
+            name: name.into(),
+            data,
+        };
         let frames = 3u64;
         let codes: Vec<u64> = (0..frames * 8).map(|i| (i * 37 + 13) % 1024).collect();
-        let mut args = vec![model.runtime.mem_u64(&codes)?.into(), frames.into()];
-        model.codec_args(&mut args)?;
-        let wave = model.execute("omnivoice.decode", args)?.try_to_u16_vec()?;
+        let mut args = vec![Arg::Input("codes".into()), Arg::U64(frames)];
+        args.extend(model.weights[model.model_weights..].iter().cloned());
+        let wave = run(
+            "omnivoice.decode",
+            args,
+            vec![buffer("codes", Data::U64(codes.clone()))],
+        )?;
         ensure!(
-            wave.len() == frames as usize * FRAME_SAMPLES,
+            wave.len() == 2 * frames as usize * FRAME_SAMPLES,
             "unexpected decoder length"
         );
         compare_reference(&wave, "OMNIVOICE_REFERENCE_DECODER", 0.95)?;
 
-        let tokens = model.runtime.mem_u64(&ids)?;
         for (frames, reference) in [
             (3u64, "OMNIVOICE_REFERENCE_LOGITS"),
             (127, "OMNIVOICE_REFERENCE_LOGITS_127"),
@@ -481,32 +613,50 @@ mod tests {
             let mut masked = vec![1024; frames as usize * 8];
             masked[8..16].copy_from_slice(&codes[..8]);
             let mut args = vec![
-                tokens.as_ref().into(),
-                (ids.len() as u64).into(),
-                frames.into(),
-                model.runtime.mem_u64(&masked)?.into(),
+                Arg::Input("tokens".into()),
+                Arg::U64(ids.len() as u64),
+                Arg::U64(frames),
+                Arg::Input("masked".into()),
             ];
-            for name in &model.model_names {
-                args.push(model.model.gpu_ref(name)?.into());
-            }
-            let logits = model.execute("omnivoice.logits", args)?.try_to_u16_vec()?;
+            args.extend(model.weights[..model.model_weights].iter().cloned());
+            let logits = run(
+                "omnivoice.logits",
+                args,
+                vec![
+                    buffer("tokens", Data::U64(ids.clone())),
+                    buffer("masked", Data::U64(masked)),
+                ],
+            )?;
             ensure!(
-                logits.len() == frames as usize * 8200,
+                logits.len() == 2 * frames as usize * 8200,
                 "unexpected logit count"
             );
             compare_reference(&logits, reference, 0.98)?;
         }
 
-        let codes = model.runtime.mem_u64(&[1024, 1024, 7, 1024, 1024])?;
-        let scores = model
-            .runtime
-            .mem_f32(&[0.5, 3., 1., 5., f32::MIN, 6., 1., 9., -2., 4.])?;
-        let selected = model
-            .execute(
-                "omnivoice.select",
-                vec![codes.into(), scores.into(), 5u64.into(), 2u64.into()],
-            )?
-            .try_to_u64_vec()?;
+        let selected = run(
+            "omnivoice.select",
+            vec![
+                Arg::Input("codes".into()),
+                Arg::Input("scores".into()),
+                Arg::U64(5),
+                Arg::U64(2),
+            ],
+            vec![
+                buffer("codes", Data::U64(vec![1024, 1024, 7, 1024, 1024])),
+                buffer(
+                    "scores",
+                    Data::F32(vec![0.5, 3., 1., 5., f32::MIN, 6., 1., 9., -2., 4.]),
+                ),
+            ],
+        )?;
+        let selected: Vec<_> = selected
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .copied()
+            .map(u64::from_le_bytes)
+            .collect();
         assert_eq!(selected, [1024, 5, 7, 9, 1024]);
         Ok(())
     }
