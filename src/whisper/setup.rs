@@ -1,6 +1,7 @@
 //! Original Whisper weights for the encoder, cross attention, and decoder.
 use super::{Config, graph, weight_shapes};
 use crate::{
+    catena::InferenceOptions,
     qwen::{c, call, header},
     weights::preparation::Binding,
 };
@@ -21,9 +22,19 @@ pub struct Program<T> {
 pub fn program<T>(
     config: &Config,
     debug: bool,
+    tensor: impl FnMut(&str, &[usize]) -> Result<(T, Dtype)>,
+) -> Result<Program<T>> {
+    program_with_options(config, debug, InferenceOptions::default(), tensor)
+}
+
+/// Bind the same checkpoint arguments with explicit graph options.
+pub fn program_with_options<T>(
+    config: &Config,
+    debug: bool,
+    options: InferenceOptions,
     mut tensor: impl FnMut(&str, &[usize]) -> Result<(T, Dtype)>,
 ) -> Result<Program<T>> {
-    let mut source = graph::bundle(config, debug)?;
+    let mut source = graph::bundle_with_options(config, debug, options)?;
     let shapes = weight_shapes(config)
         .into_iter()
         .collect::<BTreeMap<_, _>>();
@@ -91,7 +102,16 @@ pub fn from_checkpoint(
     debug: bool,
     weights: &crate::weights::Weights,
 ) -> Result<Program<String>> {
-    program(config, debug, |name, shape| {
+    from_checkpoint_with_options(config, debug, InferenceOptions::default(), weights)
+}
+
+pub fn from_checkpoint_with_options(
+    config: &Config,
+    debug: bool,
+    options: InferenceOptions,
+    weights: &crate::weights::Weights,
+) -> Result<Program<String>> {
+    program_with_options(config, debug, options, |name, shape| {
         weights.validate(name, shape)?;
         Ok((name.to_owned(), weights.tensors[name].dtype))
     })

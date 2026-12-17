@@ -3,6 +3,7 @@ pub mod graph;
 pub mod hub;
 mod kernels;
 pub mod setup;
+use crate::catena::InferenceOptions;
 use crate::weights::Weights;
 use anyhow::{Context, Result, bail, ensure};
 use catena_lang::runtime::{Artifact, MemOwn, Runtime, Value};
@@ -256,6 +257,14 @@ impl Whisper {
         Self::load_with_debug(dir, timings, false)
     }
     pub fn load_with_debug(dir: &Path, timings: bool, debug: bool) -> Result<Self> {
+        Self::load_with_options(dir, timings, debug, InferenceOptions::default())
+    }
+    pub fn load_with_options(
+        dir: &Path,
+        timings: bool,
+        debug: bool,
+        options: InferenceOptions,
+    ) -> Result<Self> {
         let start = Instant::now();
         let config = Config::read(dir)?;
         let mut checkpoint = Weights::open(&dir.join("model.safetensors"))?;
@@ -266,7 +275,7 @@ impl Whisper {
             tokenizer.get_vocab_size(true) == config.vocab_size,
             "tokenizer vocabulary does not match model"
         );
-        let program = setup::from_checkpoint(&config, debug, &checkpoint)?;
+        let program = setup::from_checkpoint_with_options(&config, debug, options, &checkpoint)?;
         let (runtime, artifact) = crate::catena::load_runtime(
             crate::catena::runtime_sources(&program.source),
             crate::model::configured_gpu_dialect()?,
@@ -623,9 +632,59 @@ mod tests {
     }
 
     #[test]
+    fn matrix_cores_are_limited_to_aligned_encoder_and_cross_projections() -> Result<()> {
+        use crate::catena::{KernelKind, PrefillDtype};
+        use catena_lang::runtime::GpuDialect;
+
+        let mut cfg = tiny()?;
+        let fast = InferenceOptions::default().with_wmma_prefill(true);
+        let program = setup::program_with_options(&cfg, false, fast, |_, _| {
+            Ok(((), safetensors::Dtype::BF16))
+        })?;
+        assert!(program.inputs.is_empty());
+        let source = program.source;
+        assert_eq!(source, graph::bundle_with_options(&cfg, false, fast)?);
+        assert_eq!(
+            source.matches("} stdlib.whisper.wmma-linear [").count(),
+            6 + 2 * cfg.decoder_layers
+        );
+        assert!(source.contains("} stdlib.whisper.linear [logits.]"));
+        assert!(source.contains("} stdlib.whisper.linear [projected.]"));
+        for dialect in [GpuDialect::Cuda, GpuDialect::Hip] {
+            let prepared =
+                crate::catena::program_sources(crate::catena::runtime_sources(&source), dialect)?;
+            let program = prepared.theories.get(&"program".parse().unwrap()).unwrap();
+            assert!(
+                program
+                    .arrows
+                    .keys()
+                    .any(|n| n.as_str() == "stdlib.qwen35.batch.wmma-project.kernel")
+            );
+        }
+        let portable = graph::bundle(&cfg, false)?;
+        for options in [
+            fast.with_kernels(KernelKind::Reference),
+            fast.with_prefill_dtype(PrefillDtype::Fp8),
+        ] {
+            assert_eq!(graph::bundle_with_options(&cfg, false, options)?, portable);
+        }
+        for (d, ff) in [(390, 1536), (384, 1538)] {
+            cfg.d_model = d;
+            cfg.encoder_ffn_dim = ff;
+            cfg.decoder_ffn_dim = ff;
+            assert_eq!(
+                graph::bundle_with_options(&cfg, false, fast)?,
+                graph::bundle(&cfg, false)?
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn bundle_uses_portable_reductions() -> Result<()> {
         let config = tiny()?;
         let source = graph::bundle(&config, false)?;
+        assert!(!source.contains("wmma-project"));
         assert!(!source.contains("bf16x2.dot-f32"));
         assert!(source.contains("stdlib.models.simt.or"));
         let raw =

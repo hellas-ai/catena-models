@@ -348,6 +348,10 @@ cargo run -r --bin whisper-asr -- --model openai/whisper-small speech.wav
 ```
 
 Whisper accepts 16 kHz WAV input up to 30 seconds and defaults to Whisper small.
+Add `--wmma-prefill` to use the shared BF16 matrix-core projections (CUDA
+`mma.sync` or HIP WMMA) for the encoder layers and cross-attention keys and
+values. Widths must be multiples of 16. Other shapes and single-token decoding
+retain SIMT. Different accumulation order can change the transcript.
 Its model, kernels, cache updates, and bounded generation use the same compiler
 adapter as the other applications. `--language`, `--max-new-tokens`, `--timings`,
 and `--dump-dir` control transcription and diagnostics. `--inspect`,

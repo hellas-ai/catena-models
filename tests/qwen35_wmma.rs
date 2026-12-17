@@ -43,6 +43,7 @@ fn experimental_wmma_projection_matches_cpu() -> anyhow::Result<()> {
         (17, 19, 32, false),
         (31, 7, 48, false),
         (17, 19, 2048, false),
+        (1500, 17, 16, false), // Whisper encoder row count and a partial column tile.
         // Identity rows isolate every fragment coordinate and both column halves.
         (16, 16, 16, true),
         (32, 32, 32, true),

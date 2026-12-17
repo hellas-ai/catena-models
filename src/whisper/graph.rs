@@ -1,4 +1,5 @@
 use super::Config;
+use crate::catena::{InferenceOptions, KernelKind, PrefillDtype};
 use anyhow::Result;
 const MODEL: &str = include_str!("../catena/whisper_model.hex");
 pub const ATTN: &[&str] = &[
@@ -110,12 +111,17 @@ pub fn source(cfg: &Config) -> Result<String> {
     source_with_debug(cfg, false)
 }
 pub fn source_with_debug(cfg: &Config, debug: bool) -> Result<String> {
-    super::kernels::source(cfg, debug)
+    bundle_with_options(cfg, debug, InferenceOptions::default())
 }
 
 /// Metadata-derived model composition using typed core memory values.
-pub(crate) fn model_source(cfg: &Config) -> String {
-    let mut s = MODEL.to_string();
+pub(crate) fn model_source(cfg: &Config, wmma: bool) -> String {
+    let batch = if wmma {
+        "stdlib.whisper.wmma-linear"
+    } else {
+        "stdlib.whisper.linear"
+    };
+    let mut s = MODEL.replace("{{BATCH_LINEAR}}", batch);
     for (k, n) in [
         ("DIM", cfg.d_model),
         ("FF", cfg.encoder_ffn_dim),
@@ -209,7 +215,7 @@ pub(crate) fn model_source(cfg: &Config) -> String {
         let vv = format!("v{l}");
         b += &call(
             &[v("encoder"), v(&format!("w{}", l * 3)), c(rows), c(d), c(d)],
-            "stdlib.whisper.linear",
+            batch,
             &[&k],
         );
         b += &call(
@@ -220,7 +226,7 @@ pub(crate) fn model_source(cfg: &Config) -> String {
                 c(d),
                 c(d),
             ],
-            "stdlib.whisper.linear",
+            batch,
             &[&vr],
         );
         b += &call(
@@ -329,4 +335,16 @@ pub(crate) fn model_source(cfg: &Config) -> String {
 /// Full deployable model asset; the receiving node supplies only compiler stdlib.
 pub fn bundle(cfg: &Config, debug: bool) -> Result<String> {
     source_with_debug(cfg, debug)
+}
+
+/// Select the existing BF16 matrix-core projection for encoder and cross-KV
+/// batches. The tile helper masks partial rows (including Whisper's 1500)
+/// but requires both reduction widths to be multiples of 16.
+pub fn bundle_with_options(cfg: &Config, debug: bool, options: InferenceOptions) -> Result<String> {
+    let wmma = options.wmma_prefill
+        && options.kernels == KernelKind::Fused
+        && options.prefill_dtype == PrefillDtype::Bf16
+        && cfg.d_model.is_multiple_of(16)
+        && cfg.encoder_ffn_dim.is_multiple_of(16);
+    super::kernels::source(cfg, debug, wmma)
 }

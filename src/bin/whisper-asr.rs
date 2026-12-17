@@ -1,4 +1,5 @@
 use anyhow::{Result, ensure};
+use catena_models::catena::InferenceOptions;
 use catena_models::whisper::{self, Config, Options, Whisper};
 use clap::Parser;
 use std::path::PathBuf;
@@ -14,6 +15,9 @@ struct Args {
     language: Option<String>,
     #[arg(long, default_value_t = 256)]
     max_new_tokens: usize,
+    /// Use BF16 matrix cores for aligned encoder and cross-attention projections.
+    #[arg(long)]
+    wmma_prefill: bool,
     #[arg(long)]
     timings: bool,
     #[arg(long)]
@@ -30,6 +34,7 @@ struct Args {
 }
 fn main() -> Result<()> {
     let a = Args::parse();
+    let options = InferenceOptions::default().with_wmma_prefill(a.wmma_prefill);
     let model_dir = whisper::hub::snapshot(&a.model)?;
     let config = Config::read(&model_dir)?;
     if a.timings || a.inspect {
@@ -39,7 +44,13 @@ fn main() -> Result<()> {
         let weights = catena_models::weights::Weights::open(&model_dir.join("model.safetensors"))?;
         std::fs::write(
             path,
-            whisper::setup::from_checkpoint(&config, a.dump_dir.is_some(), &weights)?.source,
+            whisper::setup::from_checkpoint_with_options(
+                &config,
+                a.dump_dir.is_some(),
+                options,
+                &weights,
+            )?
+            .source,
         )?;
         return Ok(());
     }
@@ -64,7 +75,7 @@ fn main() -> Result<()> {
         whisper::dump_f32(a.dump_dir.as_deref(), "log_mel", &mel, &[3000, 80])?;
         return Ok(());
     }
-    let model = Whisper::load_with_debug(&model_dir, a.timings, a.dump_dir.is_some())?;
+    let model = Whisper::load_with_options(&model_dir, a.timings, a.dump_dir.is_some(), options)?;
     let text = model.transcribe(
         &samples,
         &Options {

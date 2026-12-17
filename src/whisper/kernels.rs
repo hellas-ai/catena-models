@@ -364,12 +364,12 @@ fn generation(cfg: &Config, debug: bool) -> String {
     source
 }
 
-pub(super) fn source(cfg: &Config, debug: bool) -> Result<String> {
+pub(super) fn source(cfg: &Config, debug: bool, wmma: bool) -> Result<String> {
     cfg.validate()?;
-    Ok(render(cfg, debug))
+    Ok(render(cfg, debug, wmma))
 }
-fn render(cfg: &Config, debug: bool) -> String {
-    let model = graph::model_source(cfg);
+fn render(cfg: &Config, debug: bool, wmma: bool) -> String {
+    let model = graph::model_source(cfg, wmma);
     let mut layer = extract(&model, "whisper.decoder-layer")
         .replacen(
             "whisper.decoder-layer :",
@@ -420,6 +420,18 @@ fn render(cfg: &Config, debug: bool) -> String {
         &composition,
     ] {
         crate::qwen::fused::append_hex(&mut source, fragment);
+    }
+    if wmma {
+        crate::qwen::fused::append_hex(
+            &mut source,
+            include_str!("../catena/qwen35_batch_wmma.hex"),
+        );
+        // Same signature as whisper.linear. The shared tile kernel infers rows from the buffer.
+        source.push_str(
+            "(def program stdlib.whisper.wmma-linear : {((cap.own mem) val) ((cap.ref mem) val) (u64 val) (u64 val) (u64 val)} -> ((cap.own mem) val) =
+  ([input weight rows ci co.] ({[.input] [.weight] [.ci] [.co]} stdlib.qwen35.batch.wmma-project)))
+",
+        );
     }
     // Only these four entries belong to the runtime ABI; helper definitions prune normally.
     let public = [
