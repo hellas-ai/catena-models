@@ -1,4 +1,7 @@
 //! Validated, mmap-backed weights with GPU borrows tied to their storage.
+pub mod preparation;
+pub(crate) use preparation::{cast_to_bf16_source, widen_bf16_source};
+
 use crate::checkpoint::{GgufDtype, GpuRegistration, parse_gguf};
 use anyhow::{Context, Result, bail, ensure};
 use catena_lang::{
@@ -51,7 +54,7 @@ pub struct TensorInfo {
     pub shape: Vec<usize>,
     pub dtype: Dtype,
     file: usize,
-    offset: usize,
+    pub(crate) offset: usize,
     len: usize,
 }
 struct Shard {
@@ -327,6 +330,9 @@ impl Weights {
             .with_context(|| format!("missing tensor {name}"))?;
         Ok(&self.shards[t.file].bytes[t.offset..t.offset + t.len])
     }
+    pub(crate) fn upload_raw(&self, runtime: &Runtime, name: &str) -> Result<MemOwn> {
+        Ok(runtime.mem_u8(self.raw_bytes(name)?)?)
+    }
     pub fn host_f32(&self, name: &str) -> Result<Vec<f32>> {
         let t = self
             .tensors
@@ -396,15 +402,25 @@ impl Weights {
         if f32_storage {
             self.converted
                 .insert(name.to_owned(), runtime.mem_f32(&self.host_f32(name)?)?);
-        // CUDA weights live in device memory. HIP can map aligned BF16 tensors.
-        } else if t.dtype != Dtype::BF16
-            || runtime.dialect() == GpuDialect::Cuda
-            || t.offset % 2 != 0
-        {
+        } else if t.dtype != Dtype::BF16 {
             self.converted
                 .insert(name.to_owned(), runtime.mem_u16(&self.host_bf16(name)?)?);
+        } else {
+            return self.prepare_raw(runtime, name);
+        }
+        Ok(())
+    }
+    /// Preserve the checkpoint dtype. HIP can map aligned ranges directly.
+    pub(crate) fn prepare_raw(&mut self, runtime: &Runtime, name: &str) -> Result<()> {
+        let t = &self.tensors[name];
+        if runtime.dialect() == GpuDialect::Cuda
+            || !t.offset.is_multiple_of(t.dtype.bitsize().div_ceil(8))
+        {
+            self.converted
+                .insert(name.to_owned(), self.upload_raw(runtime, name)?);
         } else if !self.map_whole_shards {
-            self.prepare_bf16_mapping(name)?;
+            let mapping = MappedWeight::from_file(&self.shards[t.file].file, t.offset, t.len)?;
+            self.mapped.insert(name.to_owned(), mapping);
         } else if self.shards[t.file].registration.is_none() {
             self.shards[t.file].registration = Some(GpuRegistration::new(
                 &self.shards[t.file].bytes,

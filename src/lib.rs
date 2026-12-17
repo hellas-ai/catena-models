@@ -2,6 +2,7 @@ pub mod acestep;
 pub mod catena;
 pub mod checkpoint;
 pub mod flux;
+pub mod harness;
 pub mod hfhub;
 mod lfm3;
 pub mod lfm3_audio;

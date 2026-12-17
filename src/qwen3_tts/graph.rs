@@ -58,7 +58,7 @@ pub(super) fn build(
         include_str!("../catena/bf16_attention.hex"),
         include_str!("../catena/whisper.hex"),
         include_str!("../catena/state_buffers.hex"),
-        include_str!("../catena/tts_model.hex"),
+        crate::tts::graph::SOURCE.as_str(),
     ] {
         qwen::fused::append_hex(&mut s, fragment);
     }
