@@ -1,7 +1,10 @@
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 
-use crate::spec::{Lfm3Config, ModelArchitecture, ModelConfig};
+use crate::{
+    qwen_checkpoint::Quantization,
+    spec::{Lfm3Config, ModelArchitecture, ModelConfig},
+};
 
 pub(crate) fn text_tensor_name(name: &str, prefix: &str) -> Result<Option<String>> {
     let source = match name {
@@ -44,11 +47,7 @@ pub(crate) fn text_tensor_name(name: &str, prefix: &str) -> Result<Option<String
 }
 
 pub(crate) fn parse_config(root: &Value, repo: &str) -> Result<ModelConfig> {
-    let text = if root["model_type"] == "lfm3_vl" {
-        &root["text_config"]
-    } else {
-        root
-    };
+    let text = text_config(root);
     ensure!(text["model_type"] == "lfm3", "expected LFM3 text config");
     quantization(root, text)?;
     ensure!(
@@ -87,7 +86,7 @@ pub(crate) fn parse_config(root: &Value, repo: &str) -> Result<ModelConfig> {
         );
     }
     let head_dim = uint("head_dim")?;
-    rope_mask(text, head_dim)?;
+    rotary_pairs(root, head_dim)?;
     let mut config = ModelConfig::qwen3_0_6b();
     config.architecture = ModelArchitecture::Lfm3;
     config.model_name = Some(repo.to_owned());
@@ -133,8 +132,11 @@ pub(crate) fn float(value: &Value, key: &str) -> Result<f32> {
         .with_context(|| format!("invalid {key}"))
 }
 
-fn rope_mask(text: &Value, head_dim: usize) -> Result<Vec<f32>> {
-    let full = &text["rope_parameters"]["full_attention"];
+/// How many of each `head_dim`-channel head's channel pairs LFM3 rotates,
+/// from config.json `root`. The GGUF layout's `rope_freqs` mask holds 1 for
+/// those and 1e30 for the rest.
+pub(crate) fn rotary_pairs(root: &Value, head_dim: usize) -> Result<usize> {
+    let full = &text_config(root)["rope_parameters"]["full_attention"];
     let partial = if full["partial_rotary_factor"].is_null() {
         1.0
     } else {
@@ -142,26 +144,31 @@ fn rope_mask(text: &Value, head_dim: usize) -> Result<Vec<f32>> {
     };
     let pairs = (partial * head_dim as f32) as usize / 2;
     ensure!(partial <= 1.0 && pairs > 0, "invalid LFM3 rotary fraction");
-    Ok((0..head_dim / 2)
-        .map(|i| if i < pairs { 1.0 } else { 1e30 })
-        .collect())
+    Ok(pairs)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Quantization {
-    None,
-    BlockFp8,
-    ModelOpt,
+/// The quantization of the LFM3 checkpoint whose config.json is `root`, if any.
+pub(crate) fn checkpoint_quantization(root: &Value) -> Result<Option<Quantization>> {
+    quantization(root, text_config(root))
 }
 
-fn quantization(root: &Value, text: &Value) -> Result<Quantization> {
+/// The text model's part of config.json `root`.
+fn text_config(root: &Value) -> &Value {
+    if root["model_type"] == "lfm3_vl" {
+        &root["text_config"]
+    } else {
+        root
+    }
+}
+
+fn quantization(root: &Value, text: &Value) -> Result<Option<Quantization>> {
     let q = if root["quantization_config"].is_null() {
         &text["quantization_config"]
     } else {
         &root["quantization_config"]
     };
     if q.is_null() {
-        return Ok(Quantization::None);
+        return Ok(None);
     }
     let groups = q["config_groups"]
         .as_object()
@@ -180,7 +187,7 @@ fn quantization(root: &Value, text: &Value) -> Result<Quantization> {
             }),
             "unsupported LFM3 compressed-tensors FP8 weights"
         );
-        Ok(Quantization::BlockFp8)
+        Ok(Some(Quantization::CompressedTensors(Some([128, 128]))))
     } else if q["quant_method"] == "modelopt" {
         ensure!(
             q["quant_algo"] == "NVFP4"
@@ -192,7 +199,7 @@ fn quantization(root: &Value, text: &Value) -> Result<Quantization> {
                 }),
             "unsupported LFM3 ModelOpt NVFP4 weights"
         );
-        Ok(Quantization::ModelOpt)
+        Ok(Some(Quantization::ModelOpt))
     } else {
         bail!("unsupported LFM3 quantization format {}", q["quant_method"])
     }

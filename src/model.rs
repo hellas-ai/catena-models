@@ -7,7 +7,7 @@ use crate::{
     catena::InferenceOptions,
     checkpoint::read_gguf_model_config,
     harness::{
-        Error, Executor,
+        Executor,
         local::{self, Loaded, Local},
     },
     hfhub::HubCheckpoint,
@@ -16,7 +16,7 @@ use crate::{
 };
 
 /// A loaded text model: plain GGUF Qwen3, Qwen3.5 and LFM3 checkpoints, and
-/// Qwen3 and Qwen3.5 safetensors, run as [`harness`](crate::harness)
+/// Qwen3, Qwen3.5 and LFM3 safetensors, run as [`harness`](crate::harness)
 /// plans on a local executor.
 pub struct Model {
     text: Text,
@@ -50,11 +50,6 @@ impl Model {
                 options,
                 configured_gpu_dialect()?,
             ),
-            HubCheckpoint::Safetensors { config, .. }
-                if config.architecture == ModelArchitecture::Lfm3 =>
-            {
-                Err(Error::Unsupported("LFM3 safetensors").into())
-            }
             HubCheckpoint::Safetensors { path, config } => {
                 let dir = path.parent().unwrap_or(Path::new(""));
                 let local = Local::new(local::Checkpoint::new(dir), configured_gpu_dialect()?)?;

@@ -1,9 +1,10 @@
-# NVFP4 weights (compressed-tensors nvfp4-pack-quantized): two E2M1 values
-# per byte, low nibble first, scaled by one E4M3 value per 16 elements
-# divided by the tensor's F32 global scale. Element loops read the packed
-# 32-bit word as F32 and take back its bits, as for FP8.
-(def program stdlib.qwen.weights.nvfp4-value : {((cap.ref mem) val) ((cap.ref mem) val) ((cap.ref mem) val) (u64 val)} -> (f32 val) =
- ([packed scales tensor-scale source.]
+# NVFP4 weights: two E2M1 values per byte, low nibble first, scaled by one
+# E4M3 value per 16 elements and the tensor's F32 global scale, which
+# compressed-tensors divides by (`divide` 1) and ModelOpt multiplies by
+# (`divide` 0). Element loops read the packed 32-bit word as F32 and take
+# back its bits, as for FP8.
+(def program stdlib.qwen.weights.nvfp4-value : {((cap.ref mem) val) ((cap.ref mem) val) ((cap.ref mem) val) (u64 val) (u64 val)} -> (f32 val) =
+ ([packed scales tensor-scale divide source.]
   ({[.source] (const.u64.0x0000000000000008)} stdlib.models.memory.u64.div [word-index.])
   ({[.source] (const.u64.0x0000000000000008)} stdlib.models.memory.u64.rem [nibble.])
   ({[.nibble] (const.u64.0x0000000000000001)} stdlib.models.memory.u64.equal [nibble1.])
@@ -42,7 +43,10 @@
   ({[.source] (const.u64.0x0000000000000010)} stdlib.models.memory.u64.div [group.])
   ({[.scales] [.group] (const.u32.0x3F800000 u32.bitcast-f32)} stdlib.qwen.weights.fp8-value [group-scale.])
   ({[.tensor-scale] (const.u64.0x0000000000000000)} stdlib.models.memory.ref-read-f32 [global.])
-  ({[.group-scale] [.global]} stdlib.models.memory.f32.div [scale.])
+  ({[.group-scale] [.global]} stdlib.models.memory.f32.div [divided.])
+  ({[.group-scale] [.global]} stdlib.models.memory.f32.mul [multiplied.])
+  ({[.divide] (const.u64.0x0000000000000001)} stdlib.models.memory.u64.equal [dividing.])
+  ({[.dividing] [.divided] [.multiplied]} stdlib.models.memory.select-f32 [scale.])
   ({[.value] [.scale]} stdlib.models.memory.f32.mul [scaled.])
   ({[.scaled]} stdlib.models.memory.f32.negate [minus.])
   ({(const.u32.0x00000008) [.code]} stdlib.models.memory.u32.less_equal [negative.])

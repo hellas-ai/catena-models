@@ -1,4 +1,5 @@
-//! Qwen text checkpoints stored as Hugging Face safetensors.
+//! Qwen text checkpoints stored as Hugging Face safetensors, and the setup
+//! planning LFM3 ones share (see [`lfm3`]).
 //!
 //! The program reads the GGUF layout. Hugging Face stores Qwen3.5 norms
 //! without their +1, `A_log` instead of `-exp(A_log)`, and linear-attention
@@ -21,17 +22,21 @@ use crate::{
     catena::PrefillDtype,
     harness::{Arg, Call, Error, Result, Tensor, Tensors},
     hfhub::{SafetensorsIndex, read_json},
+    lfm3_checkpoint,
     qwen_checkpoint::{Quantization, checkpoint_quantization},
-    spec::{LayerType, ModelConfig, TensorSpec, WeightDtype, weight_specs},
+    spec::{LayerType, ModelArchitecture, ModelConfig, TensorSpec, WeightDtype, weight_specs},
 };
 
 mod hex;
+mod lfm3;
 
-/// What a Qwen safetensors checkpoint stores where: the shard holding each
+/// What a safetensors checkpoint stores where: the shard holding each
 /// tensor, and how its matrices are quantized.
 pub struct Safetensors {
     shards: BTreeMap<String, String>,
     quantization: Option<Quantization>,
+    /// LFM3's rotated channel pairs per head, from config.json.
+    rotary_pairs: Option<usize>,
 }
 
 impl Safetensors {
@@ -43,13 +48,21 @@ impl Safetensors {
             .and_then(|name| name.to_str())
             .with_context(|| format!("checkpoint path {} has no file name", path.display()))?;
         let root = read_json(path.with_file_name("config.json"))?;
-        let quantization = checkpoint_quantization(&root, config.architecture)?;
+        let (quantization, rotary_pairs) = if config.architecture == ModelArchitecture::Lfm3 {
+            (
+                lfm3_checkpoint::checkpoint_quantization(&root)?,
+                Some(lfm3_checkpoint::rotary_pairs(&root, config.head_dim)?),
+            )
+        } else {
+            (checkpoint_quantization(&root, config.architecture)?, None)
+        };
         if file.ends_with(".index.json") {
             let index: SafetensorsIndex = read_json(path)?;
             index.shards()?; // Validate the shard names.
             return Ok(Self {
                 shards: index.weight_map,
                 quantization,
+                rotary_pairs,
             });
         }
         let reader = std::fs::File::open(path).with_context(|| format!("opening {file}"))?;
@@ -63,6 +76,7 @@ impl Safetensors {
         Ok(Self {
             shards,
             quantization,
+            rotary_pairs,
         })
     }
 }
@@ -169,14 +183,17 @@ fn storage(name: &str, dtype: Dtype) -> Result<&'static str> {
 }
 
 /// Plan the setup of `checkpoint` for `prefill`: FP8 prefill passes its
-/// operands after the weights, and NVFP4 prefill passes the experts and
-/// shared experts as NVFP4 row records.
+/// operands after the weights, and NVFP4 prefill passes the matrices its
+/// programs read as NVFP4 row records.
 pub(super) fn setup(
     config: &ModelConfig,
     checkpoint: &Safetensors,
     tensors: &impl Tensors,
     prefill: PrefillDtype,
 ) -> Result<Setup> {
+    if config.architecture == ModelArchitecture::Lfm3 {
+        return lfm3::plan(config, checkpoint, tensors, prefill);
+    }
     plan(config, checkpoint, tensors, prefill)
 }
 
@@ -546,11 +563,12 @@ impl<T: Tensors> Planner<'_, T> {
         let name = &experts[0].0.name;
         if fp8 {
             match self.checkpoint.quantization {
-                Some(Quantization::Block([128, 128])) => {}
-                Some(Quantization::CompressedTensors) => {
-                    return Err(Error::Usage(
-                        "compressed-tensors checkpoints need BF16 prefill",
-                    ));
+                Some(
+                    Quantization::Block([128, 128])
+                    | Quantization::CompressedTensors(Some([128, 128])),
+                ) => {}
+                Some(Quantization::CompressedTensors(None)) => {
+                    return Err(Error::Usage("per-row FP8 checkpoints need BF16 prefill"));
                 }
                 _ => return Err(anyhow!("{name}: FP8 prefill needs 128x128 weight blocks").into()),
             }
@@ -698,10 +716,12 @@ impl<T: Tensors> Planner<'_, T> {
         }
         let (scale, [block_rows, block_columns]) = match self.checkpoint.quantization {
             Some(Quantization::Block(block)) => (format!("{name}_scale_inv"), block),
-            Some(Quantization::CompressedTensors) => (format!("{name}_scale"), [1, columns]),
-            None => {
+            Some(Quantization::CompressedTensors(block)) => {
+                (format!("{name}_scale"), block.unwrap_or([1, columns]))
+            }
+            Some(Quantization::ModelOpt) | None => {
                 return Err(
-                    anyhow!("{name} is FP8 but config.json declares no quantization").into(),
+                    anyhow!("{name} is FP8 but config.json declares no FP8 quantization").into(),
                 );
             }
         };
@@ -761,17 +781,35 @@ impl<T: Tensors> Planner<'_, T> {
     /// The packed values, group scales and global scale of `name`, the
     /// matrix of `shape`, if the checkpoint stores it as NVFP4.
     fn nvfp4_matrix(&self, name: &str, shape: &[usize]) -> Result<Option<[Tensor; 3]>> {
-        let packed = format!("{name}_packed");
-        if !name.ends_with(".weight") || !self.checkpoint.shards.contains_key(&packed) {
+        let shards = &self.checkpoint.shards;
+        // ModelOpt packs `weight` itself; compressed-tensors beside it.
+        let modelopt = self.checkpoint.quantization == Some(Quantization::ModelOpt);
+        let (packed, global, global_shape) = if modelopt {
+            (name.to_owned(), format!("{name}_scale_2"), vec![])
+        } else {
+            (
+                format!("{name}_packed"),
+                format!("{name}_global_scale"),
+                vec![1],
+            )
+        };
+        let marker = if modelopt { &global } else { &packed };
+        if !name.ends_with(".weight") || !shards.contains_key(marker) {
             return Ok(None);
         }
-        if self.checkpoint.quantization != Some(Quantization::CompressedTensors) {
-            return Err(
-                anyhow!("{name} is NVFP4 but config.json declares no compressed-tensors").into(),
-            );
-        }
-        if self.checkpoint.shards.contains_key(name) {
-            return Err(anyhow!("{name} is stored both packed and unpacked").into());
+        if !modelopt {
+            if !matches!(
+                self.checkpoint.quantization,
+                Some(Quantization::CompressedTensors(_))
+            ) {
+                return Err(anyhow!(
+                    "{name} is NVFP4 but config.json declares no compressed-tensors"
+                )
+                .into());
+            }
+            if shards.contains_key(name) {
+                return Err(anyhow!("{name} is stored both packed and unpacked").into());
+            }
         }
         let &[rows, columns] = shape else {
             return Err(anyhow!("{name}: NVFP4 weights must be matrices, not {shape:?}").into());
@@ -784,12 +822,15 @@ impl<T: Tensors> Planner<'_, T> {
             .into());
         }
         let mut tensors = Vec::new();
-        for (suffix, shape, dtype) in [
-            ("_packed", vec![rows, columns / 2], Dtype::U8),
-            ("_scale", vec![rows, columns / 16], Dtype::F8_E4M3),
-            ("_global_scale", vec![1], Dtype::F32),
+        for (tensor, shape, dtype) in [
+            (packed, vec![rows, columns / 2], Dtype::U8),
+            (
+                format!("{name}_scale"),
+                vec![rows, columns / 16],
+                Dtype::F8_E4M3,
+            ),
+            (global, global_shape, Dtype::F32),
         ] {
-            let tensor = format!("{name}{suffix}");
             let file = self.file(&tensor)?;
             let stored = self.tensors.tensor(file, &tensor, &shape)?;
             if stored != dtype {
@@ -801,6 +842,13 @@ impl<T: Tensors> Planner<'_, T> {
             });
         }
         Ok(tensors.try_into().ok())
+    }
+
+    /// The NVFP4 loops' `divide`: whether the global scale divides.
+    fn divide(&self) -> Arg {
+        Arg::U64(u64::from(
+            self.checkpoint.quantization != Some(Quantization::ModelOpt),
+        ))
     }
 
     /// Dequantize `count` elements of the NVFP4 `matrix`, read in `layout`, to BF16.
@@ -825,6 +873,7 @@ impl<T: Tensors> Planner<'_, T> {
         let args = matrix
             .map(Arg::Tensor)
             .into_iter()
+            .chain([self.divide()])
             .chain(numbers.map(|n| Arg::U64(n as u64)))
             .collect();
         self.call(entry, args)
@@ -853,6 +902,7 @@ impl<T: Tensors> Planner<'_, T> {
         let args = matrices
             .into_iter()
             .flat_map(|matrix| matrix.map(Arg::Tensor))
+            .chain([self.divide()])
             .chain(numbers.map(|n| Arg::U64(n as u64)))
             .collect();
         Ok(self.call(entry, args))
@@ -914,6 +964,9 @@ impl<T: Tensors> Planner<'_, T> {
         let count = shape.iter().product::<usize>();
         let numbers = [count].into_iter().chain(fp8.into_iter().flatten());
         args.extend(numbers.map(|n| Arg::U64(n as u64)));
+        if input == "nvfp4" {
+            args.push(self.divide());
+        }
         Ok(self.call(entry, args))
     }
 }
@@ -998,7 +1051,7 @@ mod tests {
 
     /// Every tensor a config reads, under the nested language-model prefix,
     /// split over two shards.
-    struct Checkpoint(BTreeMap<String, (Dtype, Vec<usize>, u64)>);
+    pub(super) struct Checkpoint(pub(super) BTreeMap<String, (Dtype, Vec<usize>, u64)>);
     impl Tensors for Checkpoint {
         fn tensor(&self, _: &str, name: &str, shape: &[usize]) -> anyhow::Result<Dtype> {
             let (dtype, stored, _) = &self.0[name];
@@ -1101,6 +1154,7 @@ mod tests {
             Safetensors {
                 shards,
                 quantization: fp8,
+                rotary_pairs: None,
             },
             Checkpoint(tensors),
         )
@@ -1388,16 +1442,24 @@ mod tests {
             .collect();
         let expected = crate::weights::bf16(&expected);
         let inputs = [&packed, &scales, &global];
-        let out = run("nvfp4", &inputs, &[64, 0, 1, 1, 1, 64, 0, 64])?;
+        let out = run("nvfp4", &inputs, &[1, 64, 0, 1, 1, 1, 64, 0, 64])?;
+        assert_eq!(out.try_to_u16_vec()?, expected);
+        // ModelOpt multiplies by its global scale instead.
+        let half = runtime.mem_f32(&[0.5])?;
+        let out = run(
+            "nvfp4",
+            &[&packed, &scales, &half],
+            &[0, 64, 0, 1, 1, 1, 64, 0, 64],
+        )?;
         assert_eq!(out.try_to_u16_vec()?, expected);
         let out = run(
             "pack",
             &[&packed, &scales, &global, &packed, &scales, &global],
-            &[64],
+            &[64, 1],
         )?;
         assert_eq!(out.try_to_u16_vec()?, [expected.clone(), expected].concat());
         // Two 2x64 experts: each row's 32 packed bytes, 4 scale bytes and
-        // the inverse global scale.
+        // the inverse global scale, or for ModelOpt the global scale.
         let experts: Vec<Vec<u8>> = (0..2_u8)
             .map(|e| (0..64).map(|i| i + 64 * e).collect())
             .collect();
@@ -1414,23 +1476,30 @@ mod tests {
         };
         let [first, second] = [memory(0)?, memory(1)?];
         let inputs: Vec<_> = first.iter().chain(&second).collect();
-        let out = run("records", &inputs, &[8, 1, 2 * 10])?;
-        let mut expected = Vec::new();
-        for e in 0..2 {
-            for row in 0..2 {
-                expected.extend_from_slice(&experts[e][32 * row..32 * (row + 1)]);
-                expected.extend_from_slice(&group_scales[e][4 * row..4 * (row + 1)]);
-                expected.extend_from_slice(&globals[e].recip().to_le_bytes());
+        for divide in [1, 0] {
+            let out = run("records", &inputs, &[divide, 8, 1, 2 * 10])?;
+            let mut expected = Vec::new();
+            for e in 0..2 {
+                let multiplier = if divide == 1 {
+                    globals[e].recip()
+                } else {
+                    globals[e]
+                };
+                for row in 0..2 {
+                    expected.extend_from_slice(&experts[e][32 * row..32 * (row + 1)]);
+                    expected.extend_from_slice(&group_scales[e][4 * row..4 * (row + 1)]);
+                    expected.extend_from_slice(&multiplier.to_le_bytes());
+                }
             }
+            assert_eq!(out.try_to_u8_vec()?, expected);
         }
-        assert_eq!(out.try_to_u8_vec()?, expected);
         Ok(())
     }
 
     /// Compare the safetensors `repo`, prefilled in `prefill`, with the BF16
     /// GGUF `gguf` over four greedy steps: the first `same` tokens must
     /// agree, and every logit within `tolerance` while they do.
-    fn compare_with_gguf(
+    pub(super) fn compare_with_gguf(
         repo: &str,
         prefill: PrefillDtype,
         gguf: &str,
@@ -1768,7 +1837,7 @@ mod tests {
                 tensors.0.insert(tensor, (dtype, shape, 0));
             }
         }
-        checkpoint.quantization = Some(Quantization::CompressedTensors);
+        checkpoint.quantization = Some(Quantization::CompressedTensors(None));
         (checkpoint, tensors)
     }
 
@@ -1805,18 +1874,20 @@ mod tests {
         assert!(
             matches!(&q.args[2], Arg::Tensor(t) if t.name.ends_with("q_proj.weight_global_scale"))
         );
-        assert_eq!(q.args.len(), 3 + 7 + 1);
+        assert_eq!(q.args.len(), 3 + 1 + 7 + 1);
+        // compressed-tensors divides by the global scale.
+        assert_eq!(q.args[3], Arg::U64(1));
         // Value heads reorder the quantized columns too.
         let out = call("model.layers.0.linear_attn.out_proj.weight");
         let keys = config.linear_group_count.unwrap();
         let replicas = config.linear_time_step_rank.unwrap() / keys;
         assert_eq!(
-            out.args[6..8],
+            out.args[7..9],
             [Arg::U64(keys as u64), Arg::U64(replicas as u64)]
         );
         let pack = call("model.layers.0.mlp.experts.gate_proj.weight");
         assert_eq!(pack.entry, "qwen.weights.pack-4-nvfp4");
-        assert_eq!(pack.args.len(), 3 * 4 + 1);
+        assert_eq!(pack.args.len(), 3 * 4 + 2);
         let shared = call("model.layers.0.mlp.shared_expert.down_proj.weight");
         assert_eq!(shared.entry, "qwen.weights.nvfp4");
         let source = [
@@ -1865,7 +1936,7 @@ mod tests {
         let words = rows * (columns / 8 + columns / 64 + 1);
         assert_eq!(
             gate.args[12..],
-            [columns / 8, columns / 64, words].map(|n| Arg::U64(n as u64))
+            [1, columns / 8, columns / 64, words].map(|n| Arg::U64(n as u64))
         );
         let shared = entry("model.layers.1.mlp.shared_expert.up_proj.weight");
         assert_eq!(shared.entry, "qwen.weights.nvfp4-records-1");

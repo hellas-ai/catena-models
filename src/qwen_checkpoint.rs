@@ -247,9 +247,13 @@ pub(crate) enum Quantization {
     /// FP8 with `weight_scale_inv`, one F32 scale per block of this many
     /// rows and columns.
     Block([usize; 2]),
-    /// compressed-tensors: FP8 with `weight_scale`, one F32 scale per row,
-    /// and NVFP4 packed as `weight_packed`.
-    CompressedTensors,
+    /// compressed-tensors: FP8 with `weight_scale`, one F32 scale per block
+    /// of this many rows and columns or else per row, and NVFP4 packed as
+    /// `weight_packed`.
+    CompressedTensors(Option<[usize; 2]>),
+    /// ModelOpt NVFP4: `weight` packed, and its group scales multiplied by
+    /// `weight_scale_2`.
+    ModelOpt,
 }
 
 /// The quantization of the checkpoint whose config.json is `root`, if any.
@@ -298,7 +302,7 @@ fn quantization_config(
             "unsupported compressed-tensors weight scheme in {name}"
         );
     }
-    Ok(Some(Quantization::CompressedTensors))
+    Ok(Some(Quantization::CompressedTensors(None)))
 }
 
 const NVFP4_GROUP_SIZE: usize = 16;
