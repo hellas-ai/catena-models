@@ -143,7 +143,6 @@ impl<T> Builder<T> {
 /// The callback validates the shape in the original shard and supplies its byte offset.
 pub fn build<T: Clone>(
     config: &Config,
-    voice_dtype: Dtype,
     mut tensor: impl FnMut(bool, &str, &[usize]) -> Result<(T, Dtype, usize)>,
 ) -> Result<Program<T>> {
     let mut builder = Builder {
@@ -202,22 +201,18 @@ pub fn build<T: Clone>(
     source.push_str(&builder.body);
     writeln!(source, "  {{[.{}]}}\n ))", builder.outputs.join("] [.")).unwrap();
 
-    // The frame count lives in the argument's byte length, so the same voice
-    // prep entry works for every utterance without a scalar request argument.
-    let (count, cast) = match voice_dtype {
-        Dtype::F32 => (
-            "stdlib.models.memory.ref-count-f32",
-            "inference.f32-to-bf16",
-        ),
-        Dtype::BF16 => (
-            "stdlib.models.memory.ref-count-bf16",
-            "qwen3.copy-buffer-16",
-        ),
-        _ => bail!("unsupported voice storage {voice_dtype:?}"),
-    };
+    // F32 voices are narrowed to BF16 for `phonon.setup`; BF16 voices are
+    // passed to it as stored. The frame count lives in the argument's byte
+    // length, so the entry works for every voice.
     header(&mut source, VOICE_ENTRY, &[("voice", REF)], OWN);
+    let count = "stdlib.models.memory.ref-count-f32";
     call(&mut source, &["voice"], count, "elements");
-    call(&mut source, &["voice", "elements"], cast, "ready");
+    call(
+        &mut source,
+        &["voice", "elements"],
+        "inference.f32-to-bf16",
+        "ready",
+    );
     source.push_str("  [.ready]\n ))\n");
     // Internal GPU helpers must never become externally callable kernels.
     let renames = source

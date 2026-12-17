@@ -1,16 +1,18 @@
 //! Gradium Phonon speech generation and Mimi decoding through Catena.
 pub mod preparation;
 use crate::{
-    catena, hfhub, model,
-    weights::{Weights, preparation::Binding as Operand},
+    harness::{
+        self, Arg, Buffer, Call, Data, Error, Output, Plan, Program, Speak, Tensor, Tensors,
+        local::Checkpoint,
+    },
+    hfhub,
+    weights::preparation::Binding as Operand,
 };
 use anyhow::{Context, Result, bail, ensure};
-use catena_lang::runtime::{Artifact, MemOwn, Runtime, Value};
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    time::{Duration, Instant},
 };
 use tokenizers::{Encoding, Tokenizer};
 
@@ -58,10 +60,48 @@ pub struct Config {
     source: &'static str,
 }
 
-struct Assets {
-    model: PathBuf,
-    codec: PathBuf,
-    voice: PathBuf,
+/// Where a checkpoint's three parts are: the model and codec snapshots and
+/// the voice catalog's directory. Files are named `model/...`, `codec/...`
+/// and `voices/...` within it.
+pub struct Layout {
+    pub model: PathBuf,
+    pub codec: PathBuf,
+    pub voices: PathBuf,
+}
+impl Layout {
+    /// The parts as subdirectories of `dir`.
+    pub fn of(dir: &Path) -> Self {
+        Self {
+            model: dir.join("model"),
+            codec: dir.join("codec"),
+            voices: dir.join("voices"),
+        }
+    }
+    /// `model`, the pinned codec and the pinned voice catalog from the Hub.
+    /// Voice files are fetched with [`Layout::fetch`].
+    pub fn resolve(model: &str) -> Result<Self> {
+        let voices = hfhub::resolve_revision(VOICE_REPO, VOICE_REPO_REVISION, &[VOICE_CATALOG])?;
+        Ok(Self {
+            model: hfhub::resolve_model_files(model, &MODEL_FILES)?,
+            codec: hfhub::resolve_revision(CODEC, CODEC_REVISION, &CODEC_FILES)?,
+            voices,
+        })
+    }
+    /// Fetch the catalog's voice `file` (`voices/...`) from the Hub.
+    pub fn fetch(&self, file: &str) -> Result<()> {
+        let name = file.strip_prefix("voices/").context("not a voice file")?;
+        hfhub::resolve_revision(VOICE_REPO, VOICE_REPO_REVISION, &[name])
+            .with_context(|| format!("resolving Phonon voice file {name}"))?;
+        Ok(())
+    }
+    /// The files of all three parts.
+    pub fn checkpoint(&self) -> Checkpoint {
+        Checkpoint::mounted([
+            ("model", self.model.as_path()),
+            ("codec", self.codec.as_path()),
+            ("voices", self.voices.as_path()),
+        ])
+    }
 }
 
 #[derive(Deserialize)]
@@ -70,67 +110,28 @@ struct VoiceEntry {
     filename: String,
 }
 
-/// The requested name is absent from the Gradium voice catalog.
-#[derive(Debug)]
-pub struct UnknownVoice(String);
-
-impl std::fmt::Display for UnknownVoice {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "unknown Phonon voice {:?}. See {VOICE_REPO}/{VOICE_CATALOG} for names",
-            self.0
-        )
-    }
-}
-
-impl std::error::Error for UnknownVoice {}
-
-/// The checkpoint filename of a voice in the `VOICE_CATALOG` text.
-fn voice_filename(catalog: &str, name: &str) -> Result<String> {
-    let mut filename = None;
-    for (index, line) in catalog.lines().enumerate() {
+/// Each catalog voice's file, as `voices/...`.
+fn catalog(text: &str) -> Result<BTreeMap<String, String>> {
+    let mut voices = BTreeMap::new();
+    for (index, line) in text.lines().enumerate() {
         if line.trim().is_empty() {
             continue;
         }
         let voice: VoiceEntry = serde_json::from_str(line)
             .with_context(|| format!("parsing {VOICE_CATALOG} line {}", index + 1))?;
-        if voice.name == name {
-            ensure!(filename.is_none(), "ambiguous Phonon voice {name:?}");
-            ensure!(
-                voice.filename.ends_with(".safetensors"),
-                "invalid checkpoint filename for Phonon voice {name:?}"
-            );
-            filename = Some(voice.filename);
-        }
+        ensure!(
+            voice.filename.ends_with(".safetensors"),
+            "invalid checkpoint filename for Phonon voice {:?}",
+            voice.name
+        );
+        let file = format!("voices/{}", voice.filename);
+        ensure!(
+            voices.insert(voice.name.clone(), file).is_none(),
+            "ambiguous Phonon voice {:?}",
+            voice.name
+        );
     }
-    filename.ok_or_else(|| UnknownVoice(name.to_owned()).into())
-}
-
-fn resolve_voice(name: &str) -> Result<PathBuf> {
-    let name = name.trim();
-    ensure!(!name.is_empty(), "Phonon voice name must not be blank");
-    let root = hfhub::resolve_revision(VOICE_REPO, VOICE_REPO_REVISION, &[VOICE_CATALOG])?;
-    let catalog = root.join(VOICE_CATALOG);
-    let data = std::fs::read_to_string(&catalog)
-        .with_context(|| format!("reading {}", catalog.display()))?;
-    let filename = voice_filename(&data, name)?;
-    let snapshot = hfhub::resolve_revision(VOICE_REPO, VOICE_REPO_REVISION, &[&filename])
-        .with_context(|| format!("resolving Phonon voice {name:?}"))?;
-    Ok(snapshot.join(filename))
-}
-
-impl Assets {
-    fn resolve(model: &str, voice: &str) -> Result<Self> {
-        let voice = resolve_voice(voice)?;
-        let model = hfhub::resolve_model_files(model, &MODEL_FILES)?;
-        let codec = hfhub::resolve_revision(CODEC, CODEC_REVISION, &CODEC_FILES)?;
-        Ok(Self {
-            model,
-            codec,
-            voice,
-        })
-    }
+    Ok(voices)
 }
 
 impl Config {
@@ -394,272 +395,244 @@ pub fn read_tokenizer(dir: &Path) -> Result<Tokenizer> {
         .context("loading Phonon tokenizer")
 }
 
-fn outputs<const N: usize>(values: Vec<Value<'static>>) -> Result<[MemOwn; N]> {
-    values
-        .into_iter()
-        .map(|v| match v {
-            Value::MemOwn(mem) => Ok(mem),
-            _ => bail!("invalid Phonon entrypoint result"),
-        })
-        .collect::<Result<Vec<_>>>()?
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("invalid Phonon entrypoint result count"))
-}
+/// The checkpoint files of the model and codec.
+pub const MODEL_FILE: &str = "model/model.safetensors";
+pub const CODEC_FILE: &str = "codec/model.safetensors";
+/// A voice file's conditioning tensor.
+const SPEAKER: &str = "speaker_wavs";
 
-type Key = (bool, String);
-
-struct Graphs {
-    runtime: Runtime,
-    artifact: Artifact,
-    direct: BTreeMap<Key, MemOwn>,
-    prepared: Vec<MemOwn>,
-    setup: Vec<Operand<Key>>,
-    synth: Vec<Operand<Key>>,
-    latents: [Operand<Key>; 2],
-}
-
-impl Graphs {
-    fn load(
-        model: &Weights,
-        codec: &Weights,
-        voice_dtype: safetensors::Dtype,
-        config: &Config,
-    ) -> Result<Self> {
-        let shard = |is_codec: bool| if is_codec { codec } else { model };
-        let program = preparation::build(config, voice_dtype, |is_codec, name, shape| {
-            let weights = shard(is_codec);
-            weights.validate(name, shape)?;
-            let info = &weights.tensors[name];
-            Ok(((is_codec, name.to_owned()), info.dtype, info.offset))
-        })?;
-        let (runtime, artifact) = catena::load_runtime(
-            catena::runtime_sources(&program.source),
-            model::configured_gpu_dialect()?,
-        )?;
-        let upload = |key: &Key| shard(key.0).upload_raw(&runtime, &key.1);
-        let raw = program.raw.iter().map(upload).collect::<Result<Vec<_>>>()?;
-        let prepared = artifact
-            .exec_values(
-                preparation::WEIGHT_ENTRY,
-                raw.iter().map(|m| m.as_ref().into()).collect(),
-            )?
-            .into_iter()
-            .map(|v| match v {
-                Value::MemOwn(m) => Ok(m),
-                _ => bail!("expected prepared weight"),
-            })
-            .collect::<Result<Vec<_>>>()?;
-        ensure!(
-            prepared.len() == program.outputs,
-            "wrong number of prepared weights"
-        );
-        drop(raw);
-        let mut direct = BTreeMap::new();
-        for operand in program
-            .setup
-            .iter()
-            .chain(&program.synth)
-            .chain(&program.latents)
-        {
-            if let Operand::Asset(key) = operand
-                && !direct.contains_key(key)
-            {
-                direct.insert(key.clone(), upload(key)?);
-            }
-        }
-        Ok(Self {
-            runtime,
-            artifact,
-            direct,
-            prepared,
-            setup: program.setup,
-            synth: program.synth,
-            latents: program.latents,
-        })
-    }
-
-    fn weight(&self, operand: &Operand<Key>) -> &MemOwn {
-        match operand {
-            Operand::Asset(key) => &self.direct[key],
-            Operand::Prepared(index) => &self.prepared[*index],
-        }
-    }
-    fn execute<'a>(
-        &'a self,
-        entry: &str,
-        mut inputs: Vec<Value<'a>>,
-    ) -> Result<Vec<Value<'static>>> {
-        let weights = match entry {
-            "setup" => &self.setup,
-            "synthesize" => &self.synth,
-            _ => bail!("unknown Phonon entry"),
-        };
-        inputs.extend(
-            weights
-                .iter()
-                .map(|operand| self.weight(operand).as_ref().into()),
-        );
-        Ok(self
-            .artifact
-            .exec_values(&format!("phonon.{entry}"), inputs)?)
-    }
-    fn run<'a, const N: usize>(
-        &'a self,
-        entry: &str,
-        inputs: Vec<Value<'a>>,
-    ) -> Result<[MemOwn; N]> {
-        outputs(self.execute(entry, inputs)?)
-            .with_context(|| format!("decoding Phonon {entry} outputs"))
-    }
-}
-
-/// Phonon speech synthesis with a catalog voice and Mimi decoder.
+/// Phonon speech synthesis with catalog voices and the Mimi decoder. The
+/// program is the same for every voice; each plan reads its voice's tensor.
 pub struct Phonon {
-    graphs: Graphs,
     tokenizer: Tokenizer,
-    voice_frames: usize,
-    voice: MemOwn,
-    cond: MemOwn,
-    bos: MemOwn,
-    time: MemOwn,
-    zero: MemOwn,
+    program: Program,
+    setup: Vec<Arg>,
+    synth: Vec<Arg>,
+    latents: [Arg; 2],
+    voices: BTreeMap<String, String>,
+    seed: u64,
 }
 
 impl Phonon {
-    pub fn load() -> Result<Self> {
-        Self::load_model(DEFAULT_MODEL)
-    }
-
-    /// Load a compatible Phonon checkpoint from the Hugging Face Hub.
-    pub fn load_model(model: &str) -> Result<Self> {
-        Self::load_model_with_voice(model, DEFAULT_VOICE)
-    }
-
-    /// Load a compatible Phonon checkpoint and a voice by its catalog name.
-    pub fn load_model_with_voice(model: &str, voice: &str) -> Result<Self> {
-        let assets = Assets::resolve(model, voice)?;
-        let config = Config::read(&assets.model, &assets.codec)?;
-        let tokenizer = read_tokenizer(&assets.model)?;
-        let model = Weights::open(&assets.model.join("model.safetensors"))?;
-        let codec = Weights::open(&assets.codec.join("model.safetensors"))?;
-        let voice_weights = Weights::open(&assets.voice)?;
-        let voice = voice_weights
-            .tensors
-            .get("speaker_wavs")
-            .context("missing speaker_wavs")?;
-        let frames = voice_frames(&voice.shape)?;
-        let graphs = Graphs::load(&model, &codec, voice.dtype, &config)?;
-        let runtime = &graphs.runtime;
-        let raw_voice = voice_weights.upload_raw(runtime, "speaker_wavs")?;
-        let [conditioning] = outputs(
-            graphs
-                .artifact
-                .exec_values(preparation::VOICE_ENTRY, vec![raw_voice.as_ref().into()])?,
+    /// Read the checkpoint in `layout`; `tensors` describes its model and
+    /// codec files. `seed` fixes the sampling of every utterance.
+    pub fn open(layout: &Layout, tensors: &impl Tensors, seed: u64) -> harness::Result<Self> {
+        let config = Config::read(&layout.model, &layout.codec)?;
+        let tokenizer = read_tokenizer(&layout.model)?;
+        let path = layout.voices.join(VOICE_CATALOG);
+        let voices = catalog(
+            &std::fs::read_to_string(&path)
+                .with_context(|| format!("reading {}", path.display()))?,
         )?;
-        let mut setup = graphs.execute(
-            "setup",
-            vec![conditioning.as_ref().into(), (frames as u64).into()],
-        )?;
-        let Some(Value::U64(text_limit)) = setup.pop() else {
-            bail!("invalid Phonon setup result");
+        let built = preparation::build(&config, |codec, name, shape| {
+            let file = if codec { CODEC_FILE } else { MODEL_FILE };
+            let dtype = tensors.tensor(file, name, shape)?;
+            let offset = usize::try_from(tensors.stored(file, name)?.offset)?;
+            let tensor = Tensor {
+                file: file.into(),
+                name: name.into(),
+            };
+            Ok((tensor, dtype, offset))
+        })?;
+        let operand = |operand: Operand<Tensor>| match operand {
+            Operand::Asset(tensor) => Arg::Tensor(tensor),
+            Operand::Prepared(i) => Arg::Slot(format!("weight-{i}")),
         };
-        ensure!(text_limit > 0, "Phonon voice leaves no room for text");
-        let [voice, cond, bos, time] = outputs(setup)?;
-        let zero = runtime.mem_f32(&[0.0; SCRATCH])?;
+        let setup = Call {
+            entry: preparation::WEIGHT_ENTRY.into(),
+            args: built.raw.into_iter().map(Arg::Tensor).collect(),
+            bind: (0..built.outputs)
+                .map(|i| Some(format!("weight-{i}")))
+                .collect(),
+        };
         Ok(Self {
-            graphs,
             tokenizer,
-            voice_frames: frames,
-            voice,
-            cond,
-            bos,
-            time,
-            zero,
+            program: Program {
+                source: built.source,
+                setup: vec![setup],
+            },
+            setup: built.setup.into_iter().map(operand).collect(),
+            synth: built.synth.into_iter().map(operand).collect(),
+            latents: built.latents.map(operand),
+            voices,
+            seed,
         })
     }
+    pub fn program(&self) -> &Program {
+        &self.program
+    }
+    /// The checkpoint tensors every plan passes, for executors that keep
+    /// them resident across requests.
+    pub fn weights(&self) -> impl Iterator<Item = &Tensor> {
+        (self.setup.iter().chain(&self.synth).chain(&self.latents)).filter_map(|arg| match arg {
+            Arg::Tensor(tensor) => Some(tensor),
+            _ => None,
+        })
+    }
+    /// The file of the catalog voice `name`; `default` is [`DEFAULT_VOICE`].
+    pub fn voice(&self, name: &str) -> harness::Result<&str> {
+        let name = if name == "default" {
+            DEFAULT_VOICE
+        } else {
+            name
+        };
+        self.voices
+            .get(name)
+            .map(String::as_str)
+            .ok_or_else(|| Error::UnknownVoice(name.to_owned()))
+    }
 
-    /// Synthesize text as one or more utterances with a reproducible sampling seed.
-    pub fn synthesize(&self, text: &str, seed: u64, timings: bool) -> Result<Audio> {
-        let prompts = Prompt::split(&self.tokenizer, text)?;
-        let mut samples = Vec::new();
-        let mut synthesis = Duration::ZERO;
-        for (index, prompt) in prompts.iter().enumerate() {
-            let started = Instant::now();
-            let chunk = self.synthesize_utterance(prompt, seed, index as u64)?;
-            synthesis += started.elapsed();
-            if index == 0 {
-                samples = chunk;
-            } else {
-                samples.resize(samples.len() + PAUSE_SAMPLES, 0.0);
-                samples.extend(chunk);
-            }
+    /// The text as utterances in one voice, conditioned once. `tensors`
+    /// describes the voice's file.
+    pub fn plan(&self, request: Speak<'_>, tensors: &impl Tensors) -> harness::Result<Plan> {
+        if request.speed != 1. {
+            return Err(Error::Usage("this speech model supports speed 1 only"));
         }
-        if timings {
-            let synthesis = synthesis.as_secs_f64();
-            let seconds = samples.len() as f64 / f64::from(SAMPLE_RATE);
-            eprintln!(
-                "Phonon synthesis {synthesis:.3}s, audio {seconds:.3}s, real-time factor {:.3} ({} utterances)",
-                synthesis / seconds,
-                prompts.len()
+        let file = self.voice(request.voice)?;
+        let voice = Tensor {
+            file: file.into(),
+            name: SPEAKER.into(),
+        };
+        let stored = tensors.stored(file, SPEAKER)?;
+        let frames = voice_frames(&stored.shape)? as u64;
+        let prompts = Prompt::split(&self.tokenizer, request.text)?;
+        let slot = |name: &str| Arg::Slot(name.into());
+        let mut plan = Plan::default();
+        let speaker = match stored.dtype {
+            safetensors::Dtype::BF16 => Arg::Tensor(voice),
+            safetensors::Dtype::F32 => {
+                plan.calls.push(Call {
+                    entry: preparation::VOICE_ENTRY.into(),
+                    args: vec![Arg::Tensor(voice)],
+                    bind: vec![Some("speaker".into())],
+                });
+                slot("speaker")
+            }
+            _ => return Err(Error::Usage("unsupported Phonon voice storage")),
+        };
+        let mut args = vec![speaker, Arg::U64(frames)];
+        args.extend(self.setup.iter().cloned());
+        plan.calls.push(Call {
+            entry: "phonon.setup".into(),
+            args,
+            bind: ["voice", "cond", "bos", "time"]
+                .map(|name| Some(name.into()))
+                .into_iter()
+                .chain([None])
+                .collect(),
+        });
+        for (i, prompt) in prompts.into_iter().enumerate() {
+            let (ids, waveform, result) = (
+                format!("ids-{i:02}"),
+                format!("waveform-{i:02}"),
+                format!("result-{i:02}"),
             );
+            let tokens = prompt.ids.len();
+            let [std, mean] = self.latents.clone();
+            let mut args = vec![
+                Arg::Input(ids.clone()),
+                slot("voice"),
+                slot("bos"),
+                slot("cond"),
+                slot("time"),
+                Arg::Zeroed(SCRATCH as u64 * 4),
+                std,
+                mean,
+                Arg::U64(frames),
+                Arg::U64(tokens as u64),
+                Arg::U64(prompt.words as u64),
+                Arg::U64(self.seed),
+                Arg::U64(i as u64),
+            ];
+            args.extend(self.synth.iter().cloned());
+            plan.calls.push(Call {
+                entry: "phonon.synthesize".into(),
+                args,
+                bind: vec![Some(waveform.clone()), Some(result.clone())],
+            });
+            plan.inputs.push(Buffer {
+                name: ids,
+                data: Data::U64(prompt.ids),
+            });
+            plan.outputs.extend([
+                Output {
+                    slot: result,
+                    max_bytes: 16,
+                },
+                Output {
+                    slot: waveform,
+                    max_bytes: waveform_samples(tokens) as u64 * 4,
+                },
+            ]);
+        }
+        Ok(plan)
+    }
+
+    /// The utterances of a plan's outputs in order, separated by short pauses.
+    pub fn decode(&self, outputs: &[(&str, &[u8])]) -> harness::Result<Audio> {
+        let utterances = outputs.len() / 2;
+        if utterances == 0 || outputs.len() != utterances * 2 {
+            return Err(Error::InvalidOutput(
+                "expected a waveform and result per utterance",
+            ));
+        }
+        let output = |name: String| {
+            outputs
+                .iter()
+                .find(|(slot, _)| *slot == name)
+                .map(|(_, bytes)| *bytes)
+                .ok_or(Error::InvalidOutput("missing speech output"))
+        };
+        let mut samples = Vec::new();
+        for i in 0..utterances {
+            let (result, []) = output(format!("result-{i:02}"))?.as_chunks::<8>() else {
+                return Err(Error::InvalidOutput("invalid speech result descriptor"));
+            };
+            let result: Vec<u64> = result.iter().map(|b| u64::from_le_bytes(*b)).collect();
+            let (waveform, []) = output(format!("waveform-{i:02}"))?.as_chunks::<4>() else {
+                return Err(Error::InvalidOutput("waveform is not whole F32 samples"));
+            };
+            let waveform = waveform.iter().copied().map(f32::from_le_bytes).collect();
+            if i > 0 {
+                samples.resize(samples.len() + PAUSE_SAMPLES, 0.);
+            }
+            samples.extend(decode_utterance(&result, waveform)?);
         }
         Ok(Audio {
             samples,
             sample_rate: SAMPLE_RATE,
         })
     }
-
-    fn synthesize_utterance(&self, prompt: &Prompt, seed: u64, index: u64) -> Result<Vec<f32>> {
-        let ids = self.graphs.runtime.mem_u64(&prompt.ids)?;
-        let [waveform, descriptor] = self.graphs.run(
-            "synthesize",
-            vec![
-                ids.as_ref().into(),
-                self.voice.as_ref().into(),
-                self.bos.as_ref().into(),
-                self.cond.as_ref().into(),
-                self.time.as_ref().into(),
-                self.zero.as_ref().into(),
-                self.graphs.weight(&self.graphs.latents[0]).as_ref().into(),
-                self.graphs.weight(&self.graphs.latents[1]).as_ref().into(),
-                (self.voice_frames as u64).into(),
-                (prompt.ids.len() as u64).into(),
-                (prompt.words as u64).into(),
-                seed.into(),
-                index.into(),
-            ],
-        )?;
-        let samples = waveform.try_to_f32_vec()?;
-        ensure!(
-            samples.len() <= waveform_samples(prompt.ids.len()),
-            "Phonon returned more audio than its frame budget"
-        );
-        decode_utterance(&descriptor.try_to_u64_vec()?, samples)
-    }
 }
 
 /// The samples of one `phonon.synthesize` result. The descriptor is
 /// `[sample_count, status]`, and only status 0 carries audio.
-pub fn decode_utterance(descriptor: &[u64], mut samples: Vec<f32>) -> Result<Vec<f32>> {
-    let [sample_count, error] = descriptor else {
-        bail!("invalid Phonon result descriptor");
+pub fn decode_utterance(descriptor: &[u64], mut samples: Vec<f32>) -> harness::Result<Vec<f32>> {
+    let [sample_count, status] = descriptor else {
+        return Err(Error::InvalidOutput("invalid Phonon result descriptor"));
     };
-    match error {
+    match status {
         0 => {}
-        1 => bail!("text and audio frame budget exceed Phonon's context window"),
-        2 => bail!("Phonon produced an invalid end-of-speech score"),
-        _ => bail!("invalid Phonon generation status"),
+        1 => {
+            return Err(Error::InvalidOutput(
+                "text and audio frame budget exceed Phonon's context window",
+            ));
+        }
+        2 => {
+            return Err(Error::InvalidOutput(
+                "Phonon produced an invalid end-of-speech score",
+            ));
+        }
+        _ => return Err(Error::InvalidOutput("invalid Phonon generation status")),
     }
-    let valid = usize::try_from(*sample_count).context("invalid Phonon sample count")?;
-    ensure!(
-        valid > 0 && valid <= samples.len(),
-        "invalid Phonon sample count"
-    );
+    let valid = usize::try_from(*sample_count).unwrap_or(usize::MAX);
+    if valid == 0 || valid > samples.len() {
+        return Err(Error::InvalidOutput("invalid Phonon sample count"));
+    }
     samples.truncate(valid);
-    ensure!(
-        samples.iter().all(|x| x.is_finite()),
-        "Mimi produced non-finite audio"
-    );
+    if !samples.iter().all(|x| x.is_finite()) {
+        return Err(Error::InvalidOutput("Mimi produced non-finite audio"));
+    }
     Ok(samples)
 }
 
@@ -686,6 +659,9 @@ mod tests {
             assert!(text_limit(frames).is_err());
         }
         assert_eq!(waveform_samples(50), 234 * FRAME_SAMPLES);
+        assert_eq!(voice_frames(&[1, 512, 250])?, 250);
+        assert!(voice_frames(&[1, 512, 0]).is_err());
+        assert!(voice_frames(&[1, 256, 250]).is_err());
         Ok(())
     }
 
@@ -719,18 +695,11 @@ mod tests {
 
     #[test]
     fn catalog_and_result_validation() -> Result<()> {
-        let catalog = "{\"name\":\"A\",\"filename\":\"a.safetensors\"}\n\n\
-            {\"name\":\"B\",\"filename\":\"b.bin\"}\n\
-            {\"name\":\"C\",\"filename\":\"c.safetensors\"}\n\
-            {\"name\":\"C\",\"filename\":\"d.safetensors\"}";
-        assert_eq!(voice_filename(catalog, "A")?, "a.safetensors");
-        assert!(voice_filename(catalog, "B").is_err());
-        assert!(voice_filename(catalog, "C").is_err());
-        assert!(
-            voice_filename(catalog, "D")
-                .unwrap_err()
-                .is::<UnknownVoice>()
-        );
+        let a = "{\"name\":\"A\",\"filename\":\"a.safetensors\"}\n\n";
+        assert_eq!(catalog(a)?["A"], "voices/a.safetensors");
+        let b = "{\"name\":\"B\",\"filename\":\"b.bin\"}";
+        assert!(catalog(&format!("{a}{b}")).is_err());
+        assert!(catalog(&format!("{a}{a}")).is_err());
 
         assert_eq!(decode_utterance(&[2, 0], vec![0.5, -0.5, 9.])?, [0.5, -0.5]);
         for descriptor in [&[2, 1][..], &[2, 2], &[2, 3], &[0, 0], &[4, 0], &[2]] {
@@ -740,23 +709,180 @@ mod tests {
         Ok(())
     }
 
+    /// A Phonon with voices `Easton` (`one`) and `Zoey` (`two`) and no weights.
+    fn stub() -> Result<Phonon> {
+        let tokenizer = Tokenizer::from_file(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/whisper-mini/tokenizer.json"
+        ))
+        .map_err(anyhow::Error::msg)?;
+        Ok(Phonon {
+            tokenizer,
+            program: Program {
+                source: String::new(),
+                setup: vec![],
+            },
+            setup: vec![],
+            synth: vec![],
+            latents: [Arg::Slot("std".into()), Arg::Slot("mean".into())],
+            voices: catalog(
+                "{\"name\":\"Easton\",\"filename\":\"one.safetensors\"}\n\
+                 {\"name\":\"Zoey\",\"filename\":\"two.safetensors\"}",
+            )?,
+            seed: 0,
+        })
+    }
+
+    #[test]
+    fn voices_choose_their_preparation() -> Result<()> {
+        /// Voice `one` is F32 with 3 frames, `two` BF16 with 5.
+        struct Voices;
+        impl Tensors for Voices {
+            fn tensor(&self, _: &str, _: &str, _: &[usize]) -> Result<safetensors::Dtype> {
+                bail!("plans read only voices")
+            }
+            fn stored(&self, file: &str, _: &str) -> Result<harness::Stored> {
+                let (dtype, frames) = match file {
+                    "voices/one.safetensors" => (safetensors::Dtype::F32, 3),
+                    "voices/two.safetensors" => (safetensors::Dtype::BF16, 5),
+                    _ => bail!("no {file}"),
+                };
+                Ok(harness::Stored {
+                    dtype,
+                    shape: vec![1, VOICE_CHANNELS, frames],
+                    offset: 0,
+                })
+            }
+        }
+        let phonon = stub()?;
+        let speak = |voice, speed| Speak {
+            text: "hi",
+            voice,
+            speed,
+        };
+        let voice = |file: &str| {
+            Arg::Tensor(Tensor {
+                file: file.into(),
+                name: SPEAKER.into(),
+            })
+        };
+        let weight = Tensor {
+            file: MODEL_FILE.into(),
+            name: "w".into(),
+        };
+        let phonon = Phonon {
+            synth: vec![Arg::Tensor(weight.clone()), Arg::Slot("weight-0".into())],
+            ..phonon
+        };
+        assert_eq!(phonon.weights().collect::<Vec<_>>(), [&weight]);
+        let first = phonon.plan(speak("default", 1.), &Voices)?;
+        assert_eq!(first.calls[0].entry, preparation::VOICE_ENTRY);
+        assert_eq!(first.calls[0].args, [voice("voices/one.safetensors")]);
+        assert_eq!(
+            first.calls[1].args[..2],
+            [Arg::Slot("speaker".into()), Arg::U64(3)]
+        );
+        let second = phonon.plan(speak("Zoey", 1.), &Voices)?;
+        assert_eq!(second.calls[0].entry, "phonon.setup");
+        assert_eq!(
+            second.calls[0].args[..2],
+            [voice("voices/two.safetensors"), Arg::U64(5)]
+        );
+        assert_eq!(second.inputs.len(), 1);
+        assert_eq!(second.outputs.len(), 2);
+        assert!(matches!(
+            phonon.plan(speak("Nobody", 1.), &Voices),
+            Err(Error::UnknownVoice(name)) if name == "Nobody"
+        ));
+        assert!(matches!(
+            phonon.plan(speak("Zoey", 2.), &Voices),
+            Err(Error::Usage(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn utterances_are_joined_by_pauses() -> Result<()> {
+        let phonon = stub()?;
+        // The result and waveform bytes of each utterance.
+        let bytes = |utterances: &[(&[f32], u64, u64)]| -> Vec<(String, Vec<u8>)> {
+            let mut outputs = Vec::new();
+            for (i, (samples, count, status)) in utterances.iter().enumerate() {
+                let result = [count.to_le_bytes(), status.to_le_bytes()].concat();
+                let waveform = samples.iter().flat_map(|x| x.to_le_bytes()).collect();
+                outputs.push((format!("result-{i:02}"), result));
+                outputs.push((format!("waveform-{i:02}"), waveform));
+            }
+            outputs
+        };
+        let decode = |outputs: &[(String, Vec<u8>)]| {
+            let outputs: Vec<_> = outputs
+                .iter()
+                .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
+                .collect();
+            phonon.decode(&outputs)
+        };
+        let audio = decode(&bytes(&[(&[0.5, 0.25, 9.], 2, 0), (&[-0.5], 1, 0)]))?;
+        assert_eq!(audio.sample_rate, SAMPLE_RATE);
+        let mut expected = vec![0.5, 0.25];
+        expected.resize(2 + PAUSE_SAMPLES, 0.);
+        expected.push(-0.5);
+        assert_eq!(audio.samples, expected);
+        for invalid in [
+            bytes(&[]),
+            bytes(&[(&[0.5], 1, 1)]),
+            bytes(&[(&[0.5], 2, 0)]),
+            bytes(&[(&[f32::NAN], 1, 0)]),
+        ] {
+            assert!(decode(&invalid).is_err());
+        }
+        for (output, extra) in [(0, 8), (1, 1)] {
+            let mut ragged = bytes(&[(&[0.5], 1, 0)]);
+            let bytes = &mut ragged[output].1;
+            bytes.resize(bytes.len() + extra, 0);
+            assert!(decode(&ragged).is_err(), "{output}");
+        }
+        let mut missing = bytes(&[(&[0.5], 1, 0), (&[0.5], 1, 0)]);
+        missing.remove(2);
+        assert!(decode(&missing).is_err());
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires the three cached Gradium repositories"]
     fn cached_assets_and_prompt() -> Result<()> {
-        let assets = Assets::resolve(DEFAULT_MODEL, DEFAULT_VOICE)?;
-        let config = Config::read(&assets.model, &assets.codec)?;
-        let model = Weights::open(&assets.model.join("model.safetensors"))?;
-        let codec = Weights::open(&assets.codec.join("model.safetensors"))?;
-        let voice = Weights::open(&assets.voice)?;
-        let info = &voice.tensors["speaker_wavs"];
-        assert_eq!(voice_frames(&info.shape)?, 125);
-        preparation::build(&config, info.dtype, |is_codec, name, shape| {
-            let checkpoint = if is_codec { &codec } else { &model };
-            checkpoint.validate(name, shape)?;
-            let t = &checkpoint.tensors[name];
-            Ok(((), t.dtype, t.offset))
-        })?;
-        let tokenizer = read_tokenizer(&assets.model)?;
+        let layout = Layout::resolve(DEFAULT_MODEL)?;
+        let checkpoint = layout.checkpoint();
+        let phonon = Phonon::open(&layout, &checkpoint, 0)?;
+        let voice = phonon.voice("default")?.to_owned();
+        layout.fetch(&voice)?;
+        let plan = phonon.plan(
+            Speak {
+                text: "Hello from Phonon.",
+                voice: "default",
+                speed: 1.,
+            },
+            &checkpoint,
+        )?;
+        let setup = plan.calls.iter().find(|call| call.entry == "phonon.setup");
+        assert!(
+            setup
+                .context("missing setup")?
+                .args
+                .contains(&Arg::U64(125))
+        );
+        assert!(matches!(
+            phonon.plan(
+                Speak {
+                    text: "Hello",
+                    voice: "Nobody",
+                    speed: 1.,
+                },
+                &checkpoint,
+            ),
+            Err(Error::UnknownVoice(_))
+        ));
+        let tokenizer = read_tokenizer(&layout.model)?;
         let prompts = Prompt::split(&tokenizer, " Hello from Phonon. ")?;
         let [prompt] = prompts.as_slice() else {
             bail!("short text should produce one utterance");
@@ -793,9 +919,10 @@ mod tests {
     #[test]
     #[ignore = "compiles both Phonon backbones for HIP and CUDA"]
     fn synthesis_compiles_without_host_reads() -> Result<()> {
+        use crate::catena;
         use catena_lang::runtime::GpuDialect;
         for config in CONFIGS {
-            let program = preparation::build(&config, safetensors::Dtype::F32, |codec, _, _| {
+            let program = preparation::build(&config, |codec, _, _| {
                 // Exercise the halfword copy for unaligned backbone tensors and
                 // the codec's BF16 widening and convolution permutations.
                 let offset = if codec { 0 } else { 2 };

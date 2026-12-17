@@ -16,21 +16,42 @@ use std::{
 /// The safetensors and GGUF files of a checkpoint directory, each opened on
 /// first use.
 pub struct Checkpoint {
-    dir: PathBuf,
+    /// Where files under each directory name are; the first match wins.
+    mounts: Vec<(String, PathBuf)>,
     files: RefCell<BTreeMap<String, Weights>>,
 }
 impl Checkpoint {
     pub fn new(dir: &Path) -> Self {
+        Self::mounted([("", dir)])
+    }
+    /// A checkpoint whose files under `name/` are in `dir`, for each pair;
+    /// the name "" holds every other file.
+    pub fn mounted<'a>(mounts: impl IntoIterator<Item = (&'a str, &'a Path)>) -> Self {
         Self {
-            dir: dir.to_owned(),
+            mounts: mounts
+                .into_iter()
+                .map(|(name, dir)| (name.to_owned(), dir.to_owned()))
+                .collect(),
             files: RefCell::default(),
         }
+    }
+    fn path(&self, file: &str) -> anyhow::Result<PathBuf> {
+        self.mounts
+            .iter()
+            .find_map(|(name, dir)| {
+                if name.is_empty() {
+                    return Some(dir.join(file));
+                }
+                let rest = file.strip_prefix(name.as_str())?.strip_prefix('/')?;
+                Some(dir.join(rest))
+            })
+            .with_context(|| format!("no checkpoint directory holds {file}"))
     }
     fn open(&self, file: &str) -> anyhow::Result<()> {
         if self.files.borrow().contains_key(file) {
             return Ok(());
         }
-        let path = self.dir.join(file);
+        let path = self.path(file)?;
         let weights = if file.ends_with(".gguf") {
             // Bind every tensor under its own name and shape.
             let bindings = tensor_inventory(&path)?
@@ -111,6 +132,15 @@ impl Local {
     }
     pub fn dialect(&self) -> GpuDialect {
         self.runtime.dialect()
+    }
+    fn zeroed(&self, bytes: u64) -> anyhow::Result<MemOwn> {
+        ensure!(
+            bytes.is_multiple_of(4),
+            "zeroed buffers hold whole 4-byte words"
+        );
+        Ok(self
+            .runtime
+            .mem_f32(&vec![0.; usize::try_from(bytes / 4)?])?)
     }
     fn upload(&self, data: &Data) -> anyhow::Result<MemOwn> {
         Ok(match data {
@@ -398,15 +428,28 @@ impl Call<'_> {
                     (Arg::Input(name), ValueKind::MemOwn) => {
                         Some(Value::MemOwn(self.local.upload(input(name)?.0)?))
                     }
+                    (Arg::Zeroed(bytes), ValueKind::MemOwn) => {
+                        Some(Value::MemOwn(self.local.zeroed(*bytes)?))
+                    }
                     _ => None,
                 })
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        // Zeroed buffers passed by reference live until the call returns.
+        let scratch = args
+            .iter()
+            .zip(&owned)
+            .map(|(arg, owned)| match (arg, owned) {
+                (Arg::Zeroed(bytes), None) => self.local.zeroed(*bytes).map(Some),
+                _ => Ok(None),
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
         let files = self.local.checkpoint.files.borrow();
         let values = args
             .iter()
             .zip(&mut owned)
-            .map(|(arg, owned)| {
+            .zip(&scratch)
+            .map(|((arg, owned), scratch)| {
                 if let Some(value) = owned.take() {
                     return Ok(value);
                 }
@@ -418,6 +461,7 @@ impl Call<'_> {
                         Value::U64(base.checked_add(step).context("step counter overflow")?)
                     }
                     Arg::Input(name) => Value::MemRef(input(name)?.1.as_ref()),
+                    Arg::Zeroed(_) => Value::MemRef(scratch.as_ref().expect("made above").as_ref()),
                     Arg::Tensor(Tensor { file, name }) => Value::MemRef(
                         files
                             .get(file)

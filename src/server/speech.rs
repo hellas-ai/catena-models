@@ -13,7 +13,13 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use catena_models::phonon::{DEFAULT_MODEL, Phonon, UnknownVoice};
+use catena_models::{
+    harness::{
+        self, Executor, Speak,
+        local::{Loaded, Local},
+    },
+    phonon::{DEFAULT_MODEL, Layout, Phonon},
+};
 use serde::Deserialize;
 use tokio::sync::oneshot;
 
@@ -83,9 +89,39 @@ pub(super) async fn convert(
     }
 }
 
+/// The last requested model, loaded once for all of its voices.
 #[derive(Default)]
 pub(super) struct VoiceCache {
-    active: Option<(String, String, Phonon)>,
+    active: Option<Active>,
+}
+
+struct Active {
+    model_id: String,
+    layout: Layout,
+    local: Local,
+    phonon: Phonon,
+    program: Loaded,
+}
+
+impl Active {
+    fn open(model_id: String) -> anyhow::Result<Self> {
+        let layout = Layout::resolve(&model_id)?;
+        let local = Local::new(
+            layout.checkpoint(),
+            catena_models::model::configured_gpu_dialect()?,
+        )?;
+        let phonon = Phonon::open(&layout, &local, 0)?;
+        let program = local.load(phonon.program())?;
+        // Every request passes these, so map them once rather than per request.
+        local.prepare(phonon.weights())?;
+        Ok(Self {
+            model_id,
+            layout,
+            local,
+            phonon,
+            program,
+        })
+    }
 }
 
 impl VoiceCache {
@@ -98,22 +134,43 @@ impl VoiceCache {
         if self
             .active
             .as_ref()
-            .is_none_or(|(model, name, _)| model != &model_id || name != &voice)
+            .is_none_or(|active| active.model_id != model_id)
         {
             // Release the previous model's device buffers before loading its replacement.
             self.active = None;
-            let phonon = Phonon::load_model_with_voice(&model_id, &voice).map_err(|error| {
-                if error.is::<UnknownVoice>() {
-                    Failure::invalid(error.to_string())
-                } else {
-                    speech_failure(error)
-                }
-            })?;
-            self.active = Some((model_id, voice, phonon));
+            self.active = Some(Active::open(model_id).map_err(speech_failure)?);
         }
-        let (_, _, phonon) = self.active.as_ref().expect("Phonon loaded");
-        let audio = phonon.synthesize(text, 0, false).map_err(speech_failure)?;
+        let Active {
+            layout,
+            local,
+            phonon,
+            program,
+            ..
+        } = self.active.as_ref().expect("Phonon loaded");
+        let file = phonon.voice(&voice).map_err(harness_failure)?;
+        layout.fetch(file).map_err(speech_failure)?;
+        let request = Speak {
+            text,
+            voice: &voice,
+            speed: 1.,
+        };
+        let plan = phonon.plan(request, local).map_err(harness_failure)?;
+        let outputs = local
+            .run(program, &plan, &mut Default::default(), None, &mut |_| true)
+            .map_err(harness_failure)?;
+        let outputs: Vec<_> = outputs
+            .iter()
+            .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
+            .collect();
+        let audio = phonon.decode(&outputs).map_err(harness_failure)?;
         Ok(STANDARD.encode(audio.wav_bytes().map_err(speech_failure)?))
+    }
+}
+
+fn harness_failure(error: harness::Error) -> Failure {
+    match error {
+        harness::Error::UnknownVoice(_) => Failure::invalid(error.to_string()),
+        error => speech_failure(error.into()),
     }
 }
 

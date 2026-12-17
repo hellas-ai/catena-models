@@ -27,6 +27,8 @@ pub enum Error {
     MaxTokens { requested: usize, max: usize },
     #[error("unknown language code {0}")]
     UnknownLanguage(String),
+    #[error("unknown voice {0:?}")]
+    UnknownVoice(String),
     /// An image size and step count the model does not declare.
     #[error("{width}x{height} images at {steps} steps are not a shape this model runs")]
     ImageShape {
@@ -94,6 +96,8 @@ pub enum Arg {
     Tensor(Tensor),
     /// A value bound by an earlier call, an earlier plan or the program's setup.
     Slot(String),
+    /// A fresh buffer of this many zero bytes.
+    Zeroed(u64),
     /// `base` plus the step index; only meaningful in a [`Step`].
     Counter(u64),
 }
