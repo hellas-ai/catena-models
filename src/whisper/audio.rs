@@ -2,6 +2,7 @@ use anyhow::{Result, ensure};
 use rustfft::{FftPlanner, num_complex::Complex};
 use std::path::Path;
 
+pub const RATE: u32 = 16_000;
 pub const SAMPLES: usize = 480_000;
 pub const FRAMES: usize = 3000;
 pub const MELS: usize = 80;

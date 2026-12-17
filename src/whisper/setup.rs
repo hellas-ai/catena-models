@@ -85,14 +85,3 @@ pub fn program<T>(
         weights,
     })
 }
-
-pub fn from_checkpoint(
-    config: &Config,
-    debug: bool,
-    weights: &crate::weights::Weights,
-) -> Result<Program<String>> {
-    program(config, debug, |name, shape| {
-        weights.validate(name, shape)?;
-        Ok((name.to_owned(), weights.tensors[name].dtype))
-    })
-}

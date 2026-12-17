@@ -421,13 +421,8 @@ fn render(cfg: &Config, debug: bool) -> String {
     ] {
         crate::qwen::fused::append_hex(&mut source, fragment);
     }
-    // Only these four entries belong to the runtime ABI; helper definitions prune normally.
-    let public = [
-        "whisper.encode",
-        "whisper.prepare-cross-kv",
-        "whisper.decode-step",
-        "whisper.transcribe",
-    ];
+    // Only transcription belongs to the runtime ABI; helper definitions prune normally.
+    let public = ["whisper.transcribe"];
     let mut mapping = BTreeMap::new();
     for def in source.split("(def program ").skip(1) {
         let name = def.split_whitespace().next().unwrap();
