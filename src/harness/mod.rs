@@ -61,6 +61,18 @@ pub trait Tensors {
     /// The stored type of tensor `name` in checkpoint file `file`. Fails if
     /// the tensor is missing or its shape is not `shape`.
     fn tensor(&self, file: &str, name: &str, shape: &[usize]) -> anyhow::Result<Dtype>;
+    /// What `file` stores for tensor `name`, for models that check its
+    /// alignment or whose request decides its shape.
+    fn stored(&self, file: &str, name: &str) -> anyhow::Result<Stored>;
+}
+
+/// One tensor as a checkpoint file stores it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stored {
+    pub dtype: Dtype,
+    pub shape: Vec<usize>,
+    /// Bytes from the start of the file.
+    pub offset: u64,
 }
 
 /// A tensor of one checkpoint file, passed to the program unchanged.
@@ -75,7 +87,10 @@ pub struct Tensor {
 pub enum Arg {
     /// A plan input buffer by name.
     Input(String),
+    U32(u32),
     U64(u64),
+    /// An f32 by its bits, so arguments compare exactly.
+    F32Bits(u32),
     Tensor(Tensor),
     /// A value bound by an earlier call, an earlier plan or the program's setup.
     Slot(String),
@@ -253,4 +268,12 @@ impl Picture {
             .map_err(anyhow::Error::from)?;
         Ok(output)
     }
+}
+
+/// `text` spoken in `voice` at `speed` times the model's natural rate.
+#[derive(Clone, Copy, Debug)]
+pub struct Speak<'a> {
+    pub text: &'a str,
+    pub voice: &'a str,
+    pub speed: f32,
 }

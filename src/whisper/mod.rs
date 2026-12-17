@@ -597,6 +597,9 @@ mod tests {
                 safetensors::Dtype::F32
             })
         }
+        fn stored(&self, _: &str, _: &str) -> anyhow::Result<crate::harness::Stored> {
+            anyhow::bail!("only shapes are known")
+        }
     }
 
     #[test]

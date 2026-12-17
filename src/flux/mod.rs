@@ -471,6 +471,9 @@ mod tests {
         fn tensor(&self, _: &str, _: &str, _: &[usize]) -> anyhow::Result<safetensors::Dtype> {
             Ok(safetensors::Dtype::BF16)
         }
+        fn stored(&self, _: &str, _: &str) -> anyhow::Result<crate::harness::Stored> {
+            anyhow::bail!("only shapes are known")
+        }
     }
     fn fixture(debug: bool) -> Flux {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/flux-klein");

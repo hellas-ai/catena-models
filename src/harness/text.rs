@@ -592,6 +592,9 @@ mod tests {
             assert_eq!(file, "model.gguf");
             self.0.get(name).copied().context("missing tensor")
         }
+        fn stored(&self, _: &str, _: &str) -> anyhow::Result<crate::harness::Stored> {
+            anyhow::bail!("only shapes are known")
+        }
     }
 
     fn config() -> ModelConfig {

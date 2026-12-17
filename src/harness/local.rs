@@ -1,5 +1,5 @@
 //! Run plans on this process's GPU.
-use super::{Arg, Data, Executor, Plan, Program, Result, StepArg, Tensor, Tensors};
+use super::{Arg, Data, Executor, Plan, Program, Result, StepArg, Stored, Tensor, Tensors};
 use crate::{
     checkpoint::tensor_inventory,
     weights::{GgufBinding, Weights},
@@ -58,6 +58,19 @@ impl Tensors for Checkpoint {
             .validate_shape(name, shape)
             .with_context(|| format!("in {file}"))?;
         Ok(info.dtype)
+    }
+    fn stored(&self, file: &str, name: &str) -> anyhow::Result<Stored> {
+        self.open(file)?;
+        let files = self.files.borrow();
+        let info = files[file]
+            .tensors
+            .get(name)
+            .with_context(|| format!("missing tensor {name} in {file}"))?;
+        Ok(Stored {
+            dtype: info.dtype,
+            shape: info.shape.clone(),
+            offset: info.offset as u64,
+        })
     }
 }
 
@@ -149,6 +162,9 @@ impl Local {
 impl Tensors for Local {
     fn tensor(&self, file: &str, name: &str, shape: &[usize]) -> anyhow::Result<Dtype> {
         self.checkpoint.tensor(file, name, shape)
+    }
+    fn stored(&self, file: &str, name: &str) -> anyhow::Result<Stored> {
+        self.checkpoint.stored(file, name)
     }
 }
 
@@ -395,7 +411,9 @@ impl Call<'_> {
                     return Ok(value);
                 }
                 Ok(match arg {
+                    Arg::U32(n) => Value::from(*n),
                     Arg::U64(n) => Value::U64(*n),
+                    Arg::F32Bits(bits) => Value::from(f32::from_bits(*bits)),
                     Arg::Counter(base) => {
                         Value::U64(base.checked_add(step).context("step counter overflow")?)
                     }

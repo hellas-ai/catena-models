@@ -2,13 +2,9 @@
 use super::{Config, bindings, graph};
 use crate::{
     qwen::{c, call, header},
-    weights::{
-        Weights,
-        preparation::{Binding, Storage, cast},
-    },
+    weights::preparation::{Binding, Storage, cast},
 };
-use anyhow::{Result, bail, ensure};
-use catena_lang::runtime::{Artifact, MemOwn, Runtime, Value};
+use anyhow::{Result, bail};
 use safetensors::Dtype;
 use std::{collections::BTreeMap, fmt::Write};
 
@@ -159,57 +155,11 @@ pub fn build<T>(
     })
 }
 
-impl Program<String> {
-    pub fn checkpoint(config: &Config, checkpoint: &Weights) -> Result<Self> {
-        build(config, |name, shape| {
-            checkpoint.validate(name, shape)?;
-            let info = &checkpoint.tensors[name];
-            Ok((name.to_owned(), info.dtype, info.offset))
-        })
-    }
-
-    pub fn prepare(
-        &self,
-        checkpoint: &Weights,
-        runtime: &Runtime,
-        artifact: &Artifact,
-    ) -> Result<Vec<MemOwn>> {
-        let inputs = self
-            .inputs
-            .iter()
-            .map(|name| checkpoint.upload_raw(runtime, name))
-            .collect::<Result<Vec<_>>>()?;
-        let mut prepared = artifact
-            .exec_values(
-                SETUP_ENTRY,
-                inputs.iter().map(|m| m.as_ref().into()).collect(),
-            )?
-            .into_iter()
-            .map(|v| match v {
-                Value::MemOwn(m) => Ok(Some(m)),
-                _ => bail!("invalid MMS setup result"),
-            })
-            .collect::<Result<Vec<_>>>()?;
-        ensure!(
-            prepared.len() == self.outputs,
-            "wrong MMS setup result count"
-        );
-        drop(inputs);
-        self.weights
-            .iter()
-            .map(|weight| match weight {
-                Binding::Asset(name) => checkpoint.upload_raw(runtime, name),
-                Binding::Prepared(i) => Ok(prepared[*i].take().unwrap()),
-            })
-            .collect()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::catena::{compile_sources, runtime_sources};
-    use catena_lang::runtime::GpuDialect;
+    use catena_lang::runtime::{GpuDialect, Runtime, Value};
 
     #[test]
     #[ignore = "requires GPU"]
