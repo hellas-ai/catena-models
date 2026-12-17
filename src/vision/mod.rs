@@ -3,16 +3,140 @@ mod config;
 mod graph;
 pub mod image;
 mod kernels;
+mod prompt;
 pub(crate) mod video;
 pub use config::{ImageResize, VisionConfig, VisionKind};
+pub use prompt::{Image, ImagePrompt, ImageSpan};
 
-use crate::checkpoint::{Checkpoint, GgufDtype};
-use anyhow::{Context, Result, ensure};
+use crate::{
+    checkpoint::{Checkpoint, GgufDtype},
+    harness::{Arg, Buffer, Call, Data, Plan, Program, Tensor, Tensors},
+};
+use anyhow::{Context, Result, anyhow, ensure};
 use catena_lang::{
     codegen::GpuDialect,
     runtime::{Artifact, MemOwn, Runtime, Value},
 };
+use safetensors::Dtype;
 use std::{collections::BTreeMap, path::Path, time::Instant};
+
+/// The vision encoder and projector of a GGUF projector file, as a harness
+/// program. Setup widens BF16 tensors to the F32 its kernels read; each
+/// image is one plan whose embedding stays in the caller's state as a slot.
+pub struct Vision {
+    config: VisionConfig,
+    program: Program,
+    weights: Vec<Arg>,
+}
+
+const ENCODE: &str = "vision.encode";
+
+impl Vision {
+    /// Open the projector at `path`, the file `file` that `tensors`
+    /// describes, resizing images to at most `max_pixels` where given.
+    pub fn open(
+        path: &Path,
+        file: &str,
+        tensors: &impl Tensors,
+        max_pixels: Option<usize>,
+    ) -> Result<Self> {
+        let mut config = VisionConfig::from_gguf(path)?;
+        if let Some(max) = max_pixels {
+            config.max_pixels = max;
+        }
+        config.validate()?;
+        let specs = config.weight_specs(path)?;
+        let mut setup = Vec::new();
+        let mut weights = Vec::new();
+        for spec in &specs {
+            let tensor = Tensor {
+                file: file.to_owned(),
+                name: spec.gguf_name.clone(),
+            };
+            match tensors.tensor(file, &spec.gguf_name, &spec.shape)? {
+                Dtype::F32 => weights.push(Arg::Tensor(tensor)),
+                Dtype::BF16 => {
+                    let slot = format!("vision-{}", setup.len());
+                    setup.push(Call {
+                        entry: "vision.widen-bf16".into(),
+                        args: vec![Arg::Tensor(tensor), Arg::U64(spec.element_count() as u64)],
+                        bind: vec![Some(slot.clone())],
+                    });
+                    weights.push(Arg::Slot(slot));
+                }
+                dtype => {
+                    return Err(anyhow!(
+                        "{}: vision projector tensors must be F32 or BF16, not {dtype:?}",
+                        spec.gguf_name
+                    ));
+                }
+            }
+        }
+        let mut names: Vec<_> = specs.into_iter().map(|s| s.gguf_name).collect();
+        names.push("__zero".into());
+        let source = kernels::source(&config, &names);
+        Ok(Self {
+            config,
+            program: Program { source, setup },
+            weights,
+        })
+    }
+
+    pub fn config(&self) -> &VisionConfig {
+        &self.config
+    }
+    pub fn program(&self) -> &Program {
+        &self.program
+    }
+    /// The projector tensors every plan passes as stored.
+    pub fn weights(&self) -> impl Iterator<Item = &Tensor> {
+        self.weights.iter().filter_map(|arg| match arg {
+            Arg::Tensor(tensor) => Some(tensor),
+            _ => None,
+        })
+    }
+
+    /// The image `patches` will be once encoded into slot `slot`, for a prompt.
+    pub fn image(&self, patches: &image::ImagePatches, slot: &str) -> Image {
+        Image {
+            slot: slot.to_owned(),
+            grid: patches.grid,
+            kind: self.config.kind,
+        }
+    }
+
+    /// The plan that encodes `patches` into the kept slot `slot`.
+    pub fn encode(&self, patches: &image::ImagePatches, slot: &str) -> Result<Plan> {
+        check_patches(&self.config, patches)?;
+        let inputs = [
+            ("pixels", Data::F32(patches.pixels.clone())),
+            ("positions", Data::U64(patches.positions.clone())),
+            ("indices", Data::U64(patches.bilinear_indices.clone())),
+            ("coefficients", Data::F32(patches.bilinear_weights.clone())),
+            ("frequencies", Data::F32(frequencies(&self.config))),
+        ]
+        .map(|(name, data)| Buffer {
+            name: name.into(),
+            data,
+        });
+        let mut args: Vec<_> = inputs.iter().map(|b| Arg::Input(b.name.clone())).collect();
+        if self.config.kind == VisionKind::Lfm3 {
+            args.push(Arg::U64(patches.grid[2] as u64));
+        }
+        args.extend(self.weights.iter().cloned());
+        args.push(Arg::Zeroed(4 * zero_width(&self.config) as u64));
+        Ok(Plan {
+            inputs: inputs.into(),
+            calls: vec![Call {
+                entry: ENCODE.into(),
+                args,
+                bind: vec![Some(slot.to_owned())],
+            }],
+            keep: vec![slot.to_owned()],
+            ..Plan::default()
+        })
+    }
+}
 
 pub struct VisionModel {
     runtime: Runtime,
@@ -128,19 +252,8 @@ impl VisionModel {
         weights: VisionWeights,
         config: VisionConfig,
     ) -> Result<Self> {
-        let zero_width = if config.kind == VisionKind::Lfm3 {
-            (4 * config.hidden_size)
-                .max(config.intermediate_size)
-                .max(config.output_size)
-        } else {
-            config.hidden_size
-        };
-        let zero = runtime.mem_f32(&vec![0.0; zero_width])?;
-        let dim = config.hidden_size / config.heads;
-        let inv: Vec<_> = (0..dim / 4)
-            .map(|i| config.rope_theta.powf(-4. * i as f32 / dim as f32))
-            .collect();
-        let frequencies = runtime.mem_f32(&inv)?;
+        let zero = runtime.mem_f32(&vec![0.0; zero_width(&config)])?;
+        let frequencies = runtime.mem_f32(&frequencies(&config))?;
         Ok(Self {
             runtime,
             artifact,
@@ -187,53 +300,7 @@ impl VisionModel {
         patches: &image::ImagePatches,
         second: Option<&image::ImagePatches>,
     ) -> Result<ImageEmbedding> {
-        let rows = patches.grid[1]
-            .checked_mul(patches.grid[2])
-            .context("image grid overflow")?;
-        ensure!(
-            patches.grid[0] == 1
-                && patches.grid[1].is_multiple_of(2)
-                && patches.grid[2].is_multiple_of(2)
-                && rows > 0,
-            "invalid still-image grid"
-        );
-        ensure!(
-            patches.pixels.len() == rows * 3 * self.config.patch_size * self.config.patch_size
-                && patches.positions.len() == rows * 2
-                && patches.bilinear_indices.len() == rows * 4
-                && patches.bilinear_weights.len() == rows * 4,
-            "image patch buffer mismatch"
-        );
-        ensure!(
-            patches
-                .bilinear_indices
-                .iter()
-                .all(|&i| i < (self.config.position_side * self.config.position_side) as u64),
-            "image interpolation index out of range"
-        );
-        ensure!(
-            patches
-                .positions
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .all(|p| p[0] < patches.grid[1] as u64 && p[1] < patches.grid[2] as u64),
-            "image rotary position out of range"
-        );
-        ensure!(
-            patches.pixels.iter().all(|v| v.is_finite())
-                && patches
-                    .bilinear_weights
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .all(|w| w.iter().all(|v| v.is_finite() && *v >= 0.)
-                        && (w.iter().sum::<f32>() - 1.).abs() < 1e-5),
-            "invalid image pixels or interpolation weights"
-        );
-        if self.config.kind == VisionKind::Lfm3 {
-            ensure!(patches.positions.chunks_exact(2).enumerate().all(|(i,p)|p == [(i/patches.grid[2]) as u64,(i%patches.grid[2]) as u64]),"LFM3 vision patches must be in raster order");
-        }
+        let rows = check_patches(&self.config, patches)?;
         let pixels = self.runtime.mem_f32(&patches.pixels)?;
         let positions = self.runtime.mem_u64(&patches.positions)?;
         let indices = self.runtime.mem_u64(&patches.bilinear_indices)?;
@@ -287,6 +354,84 @@ impl VisionModel {
     }
 }
 
+/// Check `patches` against what the encoder reads, and return its patch count.
+fn check_patches(config: &VisionConfig, patches: &image::ImagePatches) -> Result<usize> {
+    let rows = patches.grid[1]
+        .checked_mul(patches.grid[2])
+        .context("image grid overflow")?;
+    ensure!(
+        patches.grid[0] == 1
+            && patches.grid[1].is_multiple_of(2)
+            && patches.grid[2].is_multiple_of(2)
+            && rows > 0,
+        "invalid still-image grid"
+    );
+    ensure!(
+        patches.pixels.len() == rows * 3 * config.patch_size * config.patch_size
+            && patches.positions.len() == rows * 2
+            && patches.bilinear_indices.len() == rows * 4
+            && patches.bilinear_weights.len() == rows * 4,
+        "image patch buffer mismatch"
+    );
+    ensure!(
+        patches
+            .bilinear_indices
+            .iter()
+            .all(|&i| i < (config.position_side * config.position_side) as u64),
+        "image interpolation index out of range"
+    );
+    ensure!(
+        patches
+            .positions
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .all(|p| p[0] < patches.grid[1] as u64 && p[1] < patches.grid[2] as u64),
+        "image rotary position out of range"
+    );
+    ensure!(
+        patches.pixels.iter().all(|v| v.is_finite())
+            && patches
+                .bilinear_weights
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|w| w.iter().all(|v| v.is_finite() && *v >= 0.)
+                    && (w.iter().sum::<f32>() - 1.).abs() < 1e-5),
+        "invalid image pixels or interpolation weights"
+    );
+    if config.kind == VisionKind::Lfm3 {
+        ensure!(
+            patches
+                .positions
+                .chunks_exact(2)
+                .enumerate()
+                .all(|(i, p)| p == [(i / patches.grid[2]) as u64, (i % patches.grid[2]) as u64]),
+            "LFM3 vision patches must be in raster order"
+        );
+    }
+    Ok(rows)
+}
+
+/// The rotary inverse frequencies of each attention head.
+fn frequencies(config: &VisionConfig) -> Vec<f32> {
+    let dim = config.hidden_size / config.heads;
+    (0..dim / 4)
+        .map(|i| config.rope_theta.powf(-4. * i as f32 / dim as f32))
+        .collect()
+}
+
+/// The F32 width of the zero row the encoder reads.
+fn zero_width(config: &VisionConfig) -> usize {
+    if config.kind == VisionKind::Lfm3 {
+        (4 * config.hidden_size)
+            .max(config.intermediate_size)
+            .max(config.output_size)
+    } else {
+        config.hidden_size
+    }
+}
+
 fn load_graph(
     config: &VisionConfig,
     mut names: Vec<String>,
@@ -301,4 +446,69 @@ fn load_graph(
     };
     crate::catena::load_runtime(crate::catena::runtime_sources(&source), dialect)
         .context("compiling vision encoder/projector graph")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::harness::{Executor, Output, local};
+
+    /// Encode a synthetic image through the harness plan and through the
+    /// runtime-held encoder, and compare the embeddings.
+    fn encode_like_vision_model(projector: &Path) -> Result<()> {
+        let dialect = crate::model::configured_gpu_dialect()?;
+        let dir = projector.parent().context("projector has no directory")?;
+        let file = projector
+            .file_name()
+            .and_then(|name| name.to_str())
+            .context("projector has no file name")?;
+        let local = local::Local::new(local::Checkpoint::new(dir), dialect)?;
+        let vision = Vision::open(projector, file, &local, None)?;
+        let program = local.load(vision.program())?;
+        local.prepare(vision.weights())?;
+
+        let (w, h) = (96, 64);
+        let rgb: Vec<u8> = (0..w * h * 3).map(|i| (i * 37 % 251) as u8).collect();
+        let patches = image::ImagePatches::from_rgb(&rgb, w, h, vision.config())?;
+        let image = vision.image(&patches, "image");
+        let mut plan = vision.encode(&patches, &image.slot)?;
+        let width = vision.config().output_size;
+        plan.outputs.push(Output {
+            slot: image.slot.clone(),
+            max_bytes: (image.token_count() * width * 4) as u64,
+        });
+        let mut state = Default::default();
+        let outputs = local.run(&program, &plan, &mut state, None, &mut |_, _| true)?;
+        let ours: Vec<f32> = outputs[0]
+            .1
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&b| f32::from_le_bytes(b))
+            .collect();
+        let reference = VisionModel::load_gguf(projector, dialect, None)?
+            .encode_patches(&patches)?
+            .to_f32_vec()?;
+        ensure!(ours.len() == reference.len(), "embedding sizes differ");
+        let scale = reference.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let error = ours
+            .iter()
+            .zip(&reference)
+            .fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+        ensure!(
+            error <= 1e-3 * scale,
+            "max error {error} against max magnitude {scale}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a GPU and the Qwen3.5 projector; set LFM3_VL_PROJECTOR to check LFM3 too"]
+    fn plan_encodes_like_vision_model() -> Result<()> {
+        encode_like_vision_model(&crate::hfhub::download_mmproj("unsloth/Qwen3.5-0.8B-GGUF")?)?;
+        if let Some(path) = std::env::var_os("LFM3_VL_PROJECTOR") {
+            encode_like_vision_model(Path::new(&path))?;
+        }
+        Ok(())
+    }
 }

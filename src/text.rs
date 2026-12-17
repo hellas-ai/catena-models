@@ -6,13 +6,17 @@
 //! keeps that state in its executor between plans. A decision model (LFM3 d1)
 //! only prefills whole prompts and reads their logits.
 use crate::{
-    catena::{InferenceOptions, PrefillDtype, generated_model_source_for_options},
+    catena::{
+        InferenceOptions, PrefillDtype, generated_model_source_for_options,
+        generated_multimodal_source,
+    },
     checkpoint::tensor_paths,
     harness::{
         Arg, Buffer, Call, Chunk, Data, Error, Executor, Output, Plan, Program, Result, Step,
         StepArg, Stop, Tensor, Tensors,
     },
     spec::{ModelArchitecture, ModelConfig, WeightDtype, weight_specs},
+    vision::{ImagePrompt, VisionKind},
 };
 use anyhow::{Context, ensure};
 use safetensors::Dtype;
@@ -34,6 +38,8 @@ pub struct Text {
     weights: Vec<Arg>,
     /// Slot names of the session state, in `qwen3.init` output order.
     states: Vec<String>,
+    /// Whether the program has `qwen3.multimodal` for image prompts.
+    images: bool,
 }
 
 impl Text {
@@ -76,7 +82,7 @@ impl Text {
                 }))
             })
             .collect::<anyhow::Result<_>>()?;
-        Self::with_weights(config, weights, Default::default(), options)
+        Self::with_weights(config, weights, Default::default(), options, false)
     }
 
     /// Open the local GGUF at `path`: one file, a shard of a set, or a
@@ -91,13 +97,25 @@ impl Text {
     ) -> Result<Self> {
         supported(&config)?;
         gguf_prefill(options)?;
-        Ok(Self::build_gguf(path, config, full, options)?)
+        Ok(Self::build_gguf(path, config, full, options, false)?)
+    }
+
+    /// [`Text::open_gguf`], with the entry that reads image prompts.
+    pub fn open_gguf_for_images(
+        path: &Path,
+        config: ModelConfig,
+        options: InferenceOptions,
+    ) -> Result<Self> {
+        supported(&config)?;
+        gguf_prefill(options)?;
+        Ok(Self::build_gguf(path, config, None, options, true)?)
     }
     fn build_gguf(
         path: &Path,
         config: ModelConfig,
         full: Option<&ModelConfig>,
         options: InferenceOptions,
+        images: bool,
     ) -> anyhow::Result<Self> {
         validate(&config, options)?;
         let specs = weight_specs(&config)?;
@@ -120,7 +138,7 @@ impl Text {
                 }))
             })
             .collect::<anyhow::Result<_>>()?;
-        Self::with_weights(config, weights, Default::default(), options)
+        Self::with_weights(config, weights, Default::default(), options, images)
     }
 
     /// Open the Qwen3, Qwen3.5 or LFM3 model `config` describes, stored as
@@ -140,18 +158,25 @@ impl Text {
             setup.weights,
             (setup.source, setup.calls),
             options,
+            false,
         )?)
     }
 
     /// `weights` are the arguments of `weight_specs(&config)`, in order;
     /// `setup` holds the entries and calls that make the slots among them.
+    /// `images` adds the entry that reads image prompts.
     fn with_weights(
         config: ModelConfig,
         weights: Vec<Arg>,
         (entries, setup): (String, Vec<Call>),
         options: InferenceOptions,
+        images: bool,
     ) -> anyhow::Result<Self> {
-        let mut source = generated_model_source_for_options(&config, options)?;
+        let mut source = if images {
+            generated_multimodal_source(&config, options)?
+        } else {
+            generated_model_source_for_options(&config, options)?
+        };
         source.push_str(&entries);
         let states = (0..state_count(&source)?)
             .map(|i| format!("s{i}"))
@@ -161,6 +186,7 @@ impl Text {
             program: Program { source, setup },
             weights,
             states,
+            images,
         })
     }
 
@@ -301,6 +327,7 @@ impl Text {
             state: Some(state),
             position: 0,
             capacity,
+            rope_position: None,
         })
     }
 
@@ -354,6 +381,7 @@ impl Text {
             state: Some(state),
             position: checkpoint.position,
             capacity: checkpoint.capacity,
+            rope_position: None,
         })
     }
 
@@ -500,6 +528,9 @@ pub struct Session<'a, E: Executor> {
     state: Option<E::State>,
     position: usize,
     capacity: usize,
+    /// The next MRoPE position after a Qwen3.5 image prompt, where it is
+    /// not the cache position; later tokens then go through `qwen3.multimodal`.
+    rope_position: Option<u64>,
 }
 
 impl<E: Executor> Session<'_, E> {
@@ -515,6 +546,10 @@ impl<E: Executor> Session<'_, E> {
         usage(
             !self.text.is_decision(),
             "decision models cannot cache prompt prefixes",
+        )?;
+        usage(
+            self.rope_position.is_none(),
+            "image sessions cannot be checkpointed",
         )?;
         let state = self.take()?;
         let byte_len = self
@@ -584,6 +619,10 @@ impl<E: Executor> Session<'_, E> {
             return Err(Error::NotGenerative);
         }
         usage(self.position > 0, "decode requires a completed prefill")?;
+        usage(
+            self.rope_position.is_none(),
+            "image sessions decode one token at a time",
+        )?;
         usage(
             (self.position as u64).saturating_add(max_new) <= self.capacity as u64,
             "token range exceeds cache capacity",
@@ -664,6 +703,24 @@ impl<E: Executor> Session<'_, E> {
             "token range exceeds cache capacity",
         )?;
         text.check_tokens(tokens)?;
+        if let Some(rope) = self.rope_position {
+            // Each token rotates by its own position, past the image rows.
+            let positions: Vec<_> = (rope..).map(|p| [p; 3]).take(tokens.len()).collect();
+            let rows = vec![Row::Token; tokens.len()];
+            let plan = text.row_plan(
+                tokens,
+                &positions,
+                &rows,
+                self.capacity,
+                self.position,
+                1,
+                output,
+            );
+            let bytes = self.run_text(&plan, output)?;
+            self.position += tokens.len();
+            self.rope_position = Some(rope + tokens.len() as u64);
+            return Ok(bytes);
+        }
         let plan = Plan {
             inputs: vec![self::tokens(PROMPT, tokens)],
             calls: vec![Call {
@@ -693,11 +750,241 @@ impl<E: Executor> Session<'_, E> {
             .map(|(_, bytes)| bytes)
             .ok_or(Error::InvalidOutput(output))
     }
+
+    /// Run `plan` of another program, such as a vision encoder, in this
+    /// session's state; the slots it keeps are there for later plans.
+    pub fn run_plan(&mut self, program: &E::Program, plan: &Plan) -> Result<()> {
+        let mut state = self.take()?;
+        self.executor
+            .run(program, plan, &mut state, None, &mut |_, _| true)?;
+        self.state = Some(state);
+        Ok(())
+    }
+
+    /// Prefill `prompt`, whose images are kept slots of this session's
+    /// state, and return the next token.
+    pub fn prefill_image_prompt(&mut self, prompt: &ImagePrompt) -> Result<u64> {
+        if self.text.is_decision() {
+            return Err(Error::NotGenerative);
+        }
+        let bytes = self.prefill_images(prompt, NEXT)?;
+        let next = u64::from_le_bytes(
+            bytes
+                .try_into()
+                .map_err(|_| Error::InvalidOutput("next token"))?,
+        );
+        self.text.check_tokens([&next])?;
+        Ok(next)
+    }
+
+    /// Prefill `prompt` and read its final-position logits.
+    pub fn prefill_image_logits(&mut self, prompt: &ImagePrompt) -> Result<Vec<f32>> {
+        let bytes = self.prefill_images(prompt, LOGITS)?;
+        self.text.logits(&bytes)
+    }
+
+    fn prefill_images(&mut self, prompt: &ImagePrompt, output: &'static str) -> Result<Vec<u8>> {
+        let text = self.text;
+        usage(
+            text.images,
+            "load the model for images to prefill image prompts",
+        )?;
+        usage(self.position == 0, "a session can only be prefilled once")?;
+        let len = prompt.tokens.len();
+        usage(
+            len > 0 && len <= self.capacity && prompt.positions.len() == len,
+            "image prompt exceeds capacity or has invalid positions",
+        )?;
+        text.check_tokens(&prompt.tokens)?;
+        let lfm3 = text.config.architecture == ModelArchitecture::Lfm3;
+        usage(
+            prompt.images.len() == prompt.spans.len()
+                && prompt
+                    .images
+                    .iter()
+                    .zip(&prompt.spans)
+                    .all(|(image, span)| {
+                        span.len == image.token_count() && (image.kind == VisionKind::Lfm3) == lfm3
+                    }),
+            "image prompt does not match its images or this model",
+        )?;
+        let plan = if lfm3 {
+            text.lfm3_image_plan(prompt, self.capacity, output)
+        } else {
+            let mut rows = vec![Row::Token; len];
+            for (image, span) in prompt.images.iter().zip(&prompt.spans) {
+                for row in 0..span.len {
+                    rows[span.start + row] = Row::Image(&image.slot, row);
+                }
+            }
+            let sequence = len as u64;
+            text.row_plan(
+                &prompt.tokens,
+                &prompt.positions,
+                &rows,
+                self.capacity,
+                0,
+                sequence,
+                output,
+            )
+        };
+        let bytes = self.run_text(&plan, output)?;
+        self.position = len;
+        if !lfm3 && prompt.next_rope_position != len as u64 {
+            self.rope_position = Some(prompt.next_rope_position);
+        }
+        Ok(bytes)
+    }
+
+    /// Run the text plan `plan` and return the bytes of `output`.
+    fn run_text(&mut self, plan: &Plan, output: &'static str) -> Result<Vec<u8>> {
+        let mut state = self.take()?;
+        let mut outputs =
+            self.executor
+                .run(self.program, plan, &mut state, None, &mut |_, _| true)?;
+        self.state = Some(state);
+        outputs
+            .pop()
+            .map(|(_, bytes)| bytes)
+            .ok_or(Error::InvalidOutput(output))
+    }
 }
+
+/// Where one token's input row comes from.
+#[derive(Clone, Copy)]
+enum Row<'a> {
+    Token,
+    /// This row of the image in a slot.
+    Image(&'a str, usize),
+}
+
+const MULTIMODAL: &str = "qwen3.multimodal";
+const HIDDEN: &str = "hidden";
+
+impl Text {
+    /// One `qwen3.multimodal` call per token at its MRoPE position, as
+    /// Qwen3.5 rotates each by its own; the last binds `output`.
+    #[allow(clippy::too_many_arguments)]
+    fn row_plan(
+        &self,
+        tokens: &[u64],
+        positions: &[[u64; 3]],
+        rows: &[Row<'_>],
+        capacity: usize,
+        start: usize,
+        sequence: u64,
+        output: &'static str,
+    ) -> Plan {
+        let mut plan = Plan {
+            outputs: vec![Output {
+                slot: output.into(),
+                max_bytes: self.logits_bytes().max(8),
+            }],
+            keep: self.states.clone(),
+            ..Plan::default()
+        };
+        for (t, ((&token, position), row)) in tokens.iter().zip(positions).zip(rows).enumerate() {
+            let hidden = match *row {
+                Row::Image(slot, row) => Call {
+                    entry: "qwen3.mm-image-row".into(),
+                    args: vec![Arg::Slot(slot.into()), Arg::U64(row as u64)],
+                    bind: vec![Some(HIDDEN.into())],
+                },
+                Row::Token => {
+                    let name = format!("token-{t}");
+                    plan.inputs.push(self::tokens(&name, &[token]));
+                    Call {
+                        entry: "qwen3.embedding".into(),
+                        args: vec![Arg::Input(name), self.weights[0].clone()],
+                        bind: vec![Some(HIDDEN.into())],
+                    }
+                }
+            };
+            let name = format!("position-{t}");
+            plan.inputs.push(self::tokens(&name, position));
+            let last = t + 1 == tokens.len();
+            plan.calls.push(hidden);
+            plan.calls.push(self.multimodal(
+                Arg::Input(name),
+                capacity as u64,
+                (start + t) as u64,
+                sequence,
+                last.then_some(output),
+            ));
+        }
+        plan
+    }
+
+    /// LFM3 reads the whole prompt in one call: token rows with each
+    /// image's rows written over its span.
+    fn lfm3_image_plan(&self, prompt: &ImagePrompt, capacity: usize, output: &'static str) -> Plan {
+        let mut calls = vec![Call {
+            entry: "qwen3.embedding".into(),
+            args: vec![Arg::Input(PROMPT.into()), self.weights[0].clone()],
+            bind: vec![Some(HIDDEN.into())],
+        }];
+        for (image, span) in prompt.images.iter().zip(&prompt.spans) {
+            calls.push(Call {
+                entry: "qwen3.mm-insert-image".into(),
+                args: vec![
+                    Arg::Slot(HIDDEN.into()),
+                    Arg::Slot(image.slot.clone()),
+                    Arg::U64(span.start as u64),
+                    Arg::U64(self.config.hidden_size as u64),
+                ],
+                bind: vec![Some(HIDDEN.into())],
+            });
+        }
+        // LFM3 rotates by cache position, so the positions are unused.
+        calls.push(self.multimodal(
+            Arg::Input(POSITIONS.into()),
+            capacity as u64,
+            0,
+            prompt.tokens.len() as u64,
+            Some(output),
+        ));
+        Plan {
+            inputs: vec![tokens(PROMPT, &prompt.tokens), tokens(POSITIONS, &[0; 3])],
+            calls,
+            outputs: vec![Output {
+                slot: output.into(),
+                max_bytes: self.logits_bytes().max(8),
+            }],
+            keep: self.states.clone(),
+            ..Plan::default()
+        }
+    }
+
+    /// `qwen3.multimodal` over the `hidden` slot, binding `output` if asked.
+    fn multimodal(
+        &self,
+        positions: Arg,
+        capacity: u64,
+        start: u64,
+        sequence: u64,
+        output: Option<&str>,
+    ) -> Call {
+        let mut args = vec![Arg::Slot(HIDDEN.into()), positions];
+        args.extend(self.slots());
+        args.extend([Arg::U64(capacity), Arg::U64(start), Arg::U64(sequence)]);
+        args.extend(self.tensors());
+        Call {
+            entry: MULTIMODAL.into(),
+            args,
+            bind: self.binds(
+                output.filter(|&o| o == LOGITS),
+                output.filter(|&o| o == NEXT),
+            ),
+        }
+    }
+}
+
+const POSITIONS: &str = "positions";
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vision::{Image, ImageSpan};
     use std::{cell::RefCell, collections::BTreeMap};
 
     /// Records plans. State slots are 16-byte buffers; `next` is token 7,
@@ -893,6 +1180,222 @@ mod tests {
             StepArg::Arg(Arg::Counter(2))
         );
         assert_eq!(plans[2].0.keep, text.states);
+        Ok(())
+    }
+
+    /// `config` loaded for image prompts, its tensors as its specs store them.
+    fn image_text(mut config: ModelConfig) -> anyhow::Result<Text> {
+        config.vocabulary_size = 16;
+        let stored = stored(&config)?;
+        let options = InferenceOptions::default();
+        let text = Text::build(config, "model.gguf", &stored, options)?;
+        Text::with_weights(text.config, text.weights, Default::default(), options, true)
+    }
+
+    /// Check every call of `plans` against its entry's declared arity.
+    fn check_arity(source: &str, plans: &[(Plan, bool)]) -> anyhow::Result<()> {
+        let raw = metacat::theory::RawTheorySet::from_text(source)?;
+        let program = "program".parse()?;
+        let width = |types: &hexpr::Hexpr| match types {
+            hexpr::Hexpr::Tensor(items) => items.len(),
+            _ => 1,
+        };
+        for call in plans.iter().flat_map(|(plan, _)| &plan.calls) {
+            let name = call.entry.parse()?;
+            let entry = raw
+                .extensions
+                .iter()
+                .filter(|extension| extension.theory == program)
+                .find_map(|extension| extension.arrows.get(&name))
+                .with_context(|| format!("no entry {}", call.entry))?;
+            let (inputs, outputs) = &entry.type_maps;
+            ensure!(
+                (width(inputs), width(outputs)) == (call.args.len(), call.bind.len()),
+                "{} takes {} and returns {}, called with {} and binding {}",
+                call.entry,
+                width(inputs),
+                width(outputs),
+                call.args.len(),
+                call.bind.len()
+            );
+        }
+        Ok(())
+    }
+
+    /// A small LFM3: a convolution, a full and a sliding attention layer.
+    fn lfm3() -> anyhow::Result<ModelConfig> {
+        let root = serde_json::json!({
+            "model_type": "lfm3", "vocab_size": 1024, "hidden_size": 256,
+            "intermediate_size": 512, "num_hidden_layers": 3,
+            "num_attention_heads": 8, "num_key_value_heads": 2, "head_dim": 128,
+            "norm_eps": 1e-5, "use_sandwich_norm": true, "tie_word_embeddings": true,
+            "conv_L_cache": 7, "conv_bias": false, "sliding_window": 64,
+            "max_position_embeddings": 4096, "eos_token_id": 7,
+            "layer_types": ["conv", "full_attention", "sliding_attention"],
+            "rope_parameters": {
+                "full_attention": {"rope_theta": 1000000.0, "partial_rotary_factor": 0.5},
+                "sliding_attention": {"rope_theta": 10000.0}
+            }
+        });
+        crate::lfm3_checkpoint::parse_config(&root, "test")
+    }
+
+    #[test]
+    fn image_sources_compile_for_both_dialects() -> anyhow::Result<()> {
+        use catena_lang::runtime::GpuDialect;
+        for config in [ModelConfig::qwen35_0_8b(), lfm3()?] {
+            let text = image_text(config)?;
+            for dialect in [GpuDialect::Hip, GpuDialect::Cuda] {
+                crate::catena::compile_sources(
+                    crate::catena::runtime_sources(&text.program.source),
+                    dialect,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn qwen35_image_prompts_read_rows_at_their_positions() -> anyhow::Result<()> {
+        let text = image_text(ModelConfig::qwen35_0_8b())?;
+        let fake = Fake {
+            plans: RefCell::default(),
+            vocab: 16,
+        };
+        let image = Image {
+            slot: "image-0".into(),
+            grid: [1, 4, 4],
+            kind: VisionKind::Qwen35,
+        };
+        // The image's 2x2 rows sit at one temporal position, then text
+        // continues past their widest extent.
+        let next_rope_position = 5;
+        let prompt = ImagePrompt {
+            tokens: vec![1, 2, 2, 2, 2, 3, 4],
+            positions: vec![
+                [0; 3],
+                [1, 1, 1],
+                [1, 1, 2],
+                [1, 2, 1],
+                [1, 2, 2],
+                [3; 3],
+                [4; 3],
+            ],
+            spans: vec![ImageSpan { start: 1, len: 4 }],
+            images: vec![image],
+            next_rope_position,
+        };
+        let mut session = text.session(&fake, &(), 8)?;
+        assert_eq!(session.prefill_image_prompt(&prompt)?, 7);
+        assert_eq!(session.decode_next_token(7)?, 7);
+        assert!(matches!(
+            session.into_checkpoint(),
+            Err(Error::Usage("image sessions cannot be checkpointed"))
+        ));
+
+        let plans = fake.plans.borrow();
+        check_arity(&text.program.source, &plans[1..])?;
+        let [_, prefill, decode] = plans.as_slice() else {
+            panic!("expected three plans, got {}", plans.len())
+        };
+        let entries: Vec<_> = prefill.0.calls.iter().map(|c| c.entry.as_str()).collect();
+        assert_eq!(
+            entries[2..10].iter().step_by(2).collect::<Vec<_>>(),
+            [&"qwen3.mm-image-row"; 4]
+        );
+        assert_eq!(prefill.0.calls[4].args[1], Arg::U64(1));
+        let last = prefill.0.calls.last().unwrap();
+        assert_eq!(last.args[1], Arg::Input("position-6".into()));
+        assert_eq!(
+            prefill.0.inputs.last().unwrap(),
+            &tokens("position-6", &prompt.positions[6])
+        );
+        assert_eq!(last.bind.last().unwrap().as_deref(), Some(NEXT));
+        // Decode rotates past the image rows, which are fewer than its tokens.
+        assert_eq!(
+            decode.0.inputs[1],
+            tokens("position-0", &[next_rope_position; 3])
+        );
+        assert!(next_rope_position < 7);
+        Ok(())
+    }
+
+    #[test]
+    fn lfm3_image_prompts_overwrite_embeddings_in_one_call() -> anyhow::Result<()> {
+        let text = image_text(lfm3()?)?;
+        let fake = Fake {
+            plans: RefCell::default(),
+            vocab: 16,
+        };
+        let image = Image {
+            slot: "image-0".into(),
+            grid: [1, 4, 4],
+            kind: VisionKind::Lfm3,
+        };
+        let prompt = ImagePrompt {
+            tokens: vec![1, 2, 2, 2, 2, 3],
+            positions: vec![[0; 3]; 6],
+            spans: vec![ImageSpan { start: 1, len: 4 }],
+            images: vec![image.clone()],
+            next_rope_position: 6,
+        };
+        let mut session = text.session(&fake, &(), 8)?;
+        let qwen = ImagePrompt {
+            images: vec![Image {
+                kind: VisionKind::Qwen35,
+                ..image
+            }],
+            ..prompt
+        };
+        assert!(matches!(
+            session.prefill_image_logits(&qwen),
+            Err(Error::Usage(
+                "image prompt does not match its images or this model"
+            ))
+        ));
+        let prompt = ImagePrompt {
+            images: vec![Image {
+                kind: VisionKind::Lfm3,
+                ..qwen.images[0].clone()
+            }],
+            ..qwen
+        };
+        assert_eq!(session.prefill_image_logits(&prompt)?, vec![1.0; 16]);
+        // LFM3 rotates by cache position, so decode needs no image positions.
+        assert_eq!(session.decode_next_token(7)?, 7);
+
+        let plans = fake.plans.borrow();
+        check_arity(&text.program.source, &plans[1..])?;
+        let entries: Vec<_> = plans[1].0.calls.iter().map(|c| c.entry.as_str()).collect();
+        assert_eq!(
+            entries,
+            ["qwen3.embedding", "qwen3.mm-insert-image", MULTIMODAL]
+        );
+        assert_eq!(plans[1].0.calls[1].args[2], Arg::U64(1));
+        assert_eq!(plans[2].0.calls[0].entry, APPEND);
+        Ok(())
+    }
+
+    #[test]
+    fn text_loaded_without_images_refuses_image_prompts() -> anyhow::Result<()> {
+        let text = text()?;
+        let fake = Fake {
+            plans: RefCell::default(),
+            vocab: 16,
+        };
+        let prompt = ImagePrompt {
+            tokens: vec![1],
+            positions: vec![[0; 3]],
+            spans: vec![],
+            images: vec![],
+            next_rope_position: 1,
+        };
+        assert!(matches!(
+            text.session(&fake, &(), 8)?.prefill_image_prompt(&prompt),
+            Err(Error::Usage(
+                "load the model for images to prefill image prompts"
+            ))
+        ));
         Ok(())
     }
 

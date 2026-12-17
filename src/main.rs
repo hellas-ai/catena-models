@@ -8,8 +8,9 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use catena_models::{
     catena::{InferenceOptions, KernelKind, PrefillDtype, generated_model_source_for_options},
-    hfhub::{HubCheckpoint, download_model_with_layer_limit},
+    hfhub::{HubCheckpoint, download_mmproj, download_model_with_layer_limit},
     model::Model,
+    vision::ImagePrompt,
 };
 use clap::{CommandFactory, FromArgMatches, Parser};
 
@@ -19,7 +20,7 @@ mod server;
 #[command(about = "Qwen and LFM3 generation and decisions with native Catena GPU execution")]
 struct Args {
     /// Serve Chat Completions/Responses or System One decisions, depending on model.
-    #[arg(long, conflicts_with_all = ["prompt", "bench", "generate_entrypoint", "ignore_eos", "max_new_tokens", "systemone"])]
+    #[arg(long, conflicts_with_all = ["prompt", "image", "bench", "generate_entrypoint", "ignore_eos", "max_new_tokens", "systemone"])]
     serve: bool,
 
     #[command(flatten)]
@@ -44,12 +45,12 @@ struct Args {
     #[arg(long, conflicts_with = "wmma_prefill")]
     no_wmma_prefill: bool,
 
-    /// Text prefix.
-    #[arg(long, required_unless_present_any = ["generate_entrypoint", "bench", "serve", "systemone"])]
+    /// Text prefix, or user-message text when images are supplied.
+    #[arg(long, required_unless_present_any = ["generate_entrypoint", "bench", "image", "serve", "systemone"])]
     prompt: Option<String>,
 
     /// Read a System One JSON request from a file, or - for stdin; print JSON.
-    #[arg(long, value_name = "REQUEST", conflicts_with_all = ["prompt", "bench", "generate_entrypoint", "ignore_eos", "max_new_tokens", "serve"])]
+    #[arg(long, value_name = "REQUEST", conflicts_with_all = ["prompt", "image", "bench", "generate_entrypoint", "ignore_eos", "max_new_tokens", "serve"])]
     systemone: Option<PathBuf>,
 
     /// Write the generated model-specific Hex source under target/, then exit.
@@ -83,6 +84,18 @@ struct Args {
         default_value = "unsloth/Qwen3.6-35B-A3B-GGUF:BF16"
     )]
     model: String,
+
+    /// Still images, in order, preceding the text in one user message.
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["bench", "generate_entrypoint"])]
+    image: Vec<PathBuf>,
+
+    /// Optional HF repository for the companion projector (defaults to --model).
+    #[arg(long, value_name = "MODEL", requires = "image")]
+    mmproj_model: Option<String>,
+
+    /// Override the projector's maximum resized image pixel area.
+    #[arg(long, value_parser = parse_positive_usize, requires = "image")]
+    image_max_pixels: Option<usize>,
 
     /// Maximum number of tokens to generate.
     #[arg(short = 'n', long, default_value_t = 20)]
@@ -204,12 +217,26 @@ fn main() -> Result<()> {
     let tokenizer = checkpoint.tokenizer()?;
     let mut tokens = tokenizer.encode(prompt)?;
     ensure!(
-        !tokens.is_empty(),
+        !tokens.is_empty() || !args.image.is_empty(),
         "the prompt encoded to an empty token prefix"
     );
 
     let load_started = Instant::now();
-    let model = Model::load_checkpoint_with_options(&checkpoint, options)?;
+    let model = if args.image.is_empty() {
+        Model::load_checkpoint_with_options(&checkpoint, options)?
+    } else {
+        let projector = download_mmproj(args.mmproj_model.as_deref().unwrap_or(&args.model))?;
+        Model::load_checkpoint_for_images(&checkpoint, &projector, options, args.image_max_pixels)?
+    };
+    let images = if args.image.is_empty() {
+        None
+    } else {
+        let images = model.open_images(&args.image)?;
+        let described = images.iter().map(|(_, image)| image.clone()).collect();
+        let prompt = ImagePrompt::new(&tokenizer, prompt, described)?;
+        tokens = prompt.tokens().to_vec();
+        Some((images, prompt))
+    };
     let is_eos = |token| {
         model.config().eos_token_id == Some(token)
             || model
@@ -267,12 +294,16 @@ fn main() -> Result<()> {
 
     let mut stdout = io::stdout().lock();
     let mut decode_stream = tokenizer.decode_stream(true);
-    for &token in &tokens {
-        if let Some(chunk) = decode_stream
-            .step(u32::try_from(token)?)
-            .map_err(|error| anyhow::anyhow!(error.to_string()))?
-        {
-            write!(stdout, "{chunk}")?;
+    if images.is_some() {
+        writeln!(stdout, "{prompt}")?;
+    } else {
+        for &token in &tokens {
+            if let Some(chunk) = decode_stream
+                .step(u32::try_from(token)?)
+                .map_err(|error| anyhow::anyhow!(error.to_string()))?
+            {
+                write!(stdout, "{chunk}")?;
+            }
         }
     }
     stdout.flush()?;
@@ -289,7 +320,12 @@ fn main() -> Result<()> {
     let mut session = model.session(capacity)?;
     let generation_started = Instant::now();
     let prompt_started = Instant::now();
-    let mut next_token = session.prefill_next_token(&tokens)?;
+    let mut next_token = if let Some((images, prompt)) = &images {
+        session.encode_images(images)?;
+        session.prefill_image_prompt(prompt)?
+    } else {
+        session.prefill_next_token(&tokens)?
+    };
     let prompt_elapsed = prompt_started.elapsed();
     let mut eval_elapsed = std::time::Duration::ZERO;
     let mut generated = 0_usize;
@@ -514,6 +550,18 @@ mod cli_tests {
             assert!(Args::try_parse_from(["app", "--prompt", "hi", "--num-layers", n]).is_err());
         }
         assert!(
+            Args::try_parse_from([
+                "app",
+                "--prompt",
+                "hi",
+                "--num-layers",
+                "4",
+                "--image",
+                "a.png"
+            ])
+            .is_ok()
+        );
+        assert!(
             Args::try_parse_from(["app", "--systemone", "a.json", "--num-layers", "4"]).is_err()
         );
         for mode in ["--bench", "--generate-entrypoint", "--serve"] {
@@ -611,6 +659,7 @@ mod cli_tests {
             vec!["--prompt", "hi"],
             vec!["--bench"],
             vec!["--generate-entrypoint"],
+            vec!["--image", "a.png"],
             vec!["--max-new-tokens", "5"],
             vec!["--ignore-eos"],
         ] {

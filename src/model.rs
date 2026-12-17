@@ -1,23 +1,26 @@
 use std::{collections::HashSet, env, path::Path, sync::Arc};
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use catena_lang::codegen::GpuDialect;
 
 use crate::{
     catena::InferenceOptions,
     checkpoint::read_gguf_model_config,
     harness::{
-        Executor,
+        Error, Executor,
         local::{self, Loaded, Local},
     },
     hfhub::HubCheckpoint,
     spec::{ModelArchitecture, ModelConfig, WeightDtype, weight_specs},
     text::{self, Text},
+    vision::{Image, ImagePrompt, Vision, VisionKind, image::ImagePatches},
 };
 
 /// A loaded text model: plain GGUF Qwen3, Qwen3.5 and LFM3 checkpoints, and
 /// Qwen3, Qwen3.5 and LFM3 safetensors, run as [`harness`](crate::harness)
-/// plans on a local executor.
+/// plans on a local executor. GGUF Qwen3.5 and LFM3 models loaded with a
+/// projector also take image prompts, encoded by the vision program into
+/// the session's state.
 pub struct Model {
     text: Text,
     local: Local,
@@ -25,7 +28,12 @@ pub struct Model {
     parameter_count: usize,
     weight_byte_len: usize,
     identity: Arc<()>,
+    /// The vision program and its loaded form, for image prompts.
+    vision: Option<(Vision, Loaded)>,
 }
+
+/// The mount of a projector from another directory than the text model.
+const MMPROJ: &str = "mmproj";
 
 impl Model {
     pub fn load(model: &str) -> Result<Self> {
@@ -99,6 +107,75 @@ impl Model {
         Self::with_text(text, Local::new(local::Checkpoint::new(dir), dialect)?)
     }
 
+    /// Read the images at `paths` as patches, with the images they make for
+    /// a prompt once a session encodes them.
+    pub fn open_images(&self, paths: &[impl AsRef<Path>]) -> Result<Vec<(ImagePatches, Image)>> {
+        let (vision, _) = self.vision()?;
+        paths
+            .iter()
+            .enumerate()
+            .map(|(i, path)| {
+                let patches = ImagePatches::open(path.as_ref(), vision.config())?;
+                let image = vision.image(&patches, &format!("image-{i}"));
+                Ok((patches, image))
+            })
+            .collect()
+    }
+
+    fn vision(&self) -> Result<&(Vision, Loaded)> {
+        self.vision
+            .as_ref()
+            .context("load the model with a projector for image prompts")
+    }
+
+    /// Load the GGUF `checkpoint` and the projector GGUF `mmproj` for image
+    /// prompts, resizing images to at most `max_pixels` where given.
+    pub fn load_checkpoint_for_images(
+        checkpoint: &HubCheckpoint,
+        mmproj: &Path,
+        options: InferenceOptions,
+        max_pixels: Option<usize>,
+    ) -> Result<Self> {
+        let HubCheckpoint::Gguf(gguf) = checkpoint else {
+            return Err(Error::Unsupported("image prompts without a whole GGUF text model").into());
+        };
+        let path = &gguf.primary;
+        let config = read_gguf_model_config(path)?;
+        ensure!(
+            config.is_qwen35() || config.architecture == ModelArchitecture::Lfm3,
+            "image prompts require a Qwen3.5 or LFM3 model"
+        );
+        let file = mmproj
+            .file_name()
+            .and_then(|name| name.to_str())
+            .context("projector path has no file name")?;
+        let mounts = [
+            ("", path.parent().unwrap_or(Path::new(""))),
+            (MMPROJ, mmproj.parent().unwrap_or(Path::new(""))),
+        ];
+        let local = Local::new(
+            local::Checkpoint::mounted(mounts),
+            configured_gpu_dialect()?,
+        )?;
+        let vision = Vision::open(mmproj, &format!("{MMPROJ}/{file}"), &local, max_pixels)?;
+        let vision_config = vision.config();
+        ensure!(
+            (vision_config.kind == VisionKind::Lfm3)
+                == (config.architecture == ModelArchitecture::Lfm3),
+            "projector family does not match language model"
+        );
+        ensure!(
+            vision_config.output_size == config.hidden_size,
+            "projector output width does not match language model"
+        );
+        let text = Text::open_gguf_for_images(path, config, options)?;
+        let program = local.load(vision.program())?;
+        local.prepare(vision.weights())?;
+        let mut model = Self::with_text(text, local)?;
+        model.vision = Some((vision, program));
+        Ok(model)
+    }
+
     fn with_text(text: Text, local: Local) -> Result<Self> {
         let program = local.load(text.program())?;
         local.prepare(text.weights())?;
@@ -118,6 +195,7 @@ impl Model {
             parameter_count,
             weight_byte_len,
             identity: Arc::new(()),
+            vision: None,
         })
     }
 
@@ -218,6 +296,26 @@ impl Session<'_> {
         })
     }
 
+    /// Encode `images`, which [`Model::open_images`] made, into this session's state.
+    pub fn encode_images(&mut self, images: &[(ImagePatches, Image)]) -> Result<()> {
+        let (vision, program) = self.model.vision()?;
+        for (patches, image) in images {
+            let plan = vision.encode(patches, &image.slot)?;
+            self.session.run_plan(program, &plan)?;
+        }
+        Ok(())
+    }
+
+    /// Prefill `prompt`, whose images this session encoded, and return the next token.
+    pub fn prefill_image_prompt(&mut self, prompt: &ImagePrompt) -> Result<u64> {
+        Ok(self.session.prefill_image_prompt(prompt)?)
+    }
+
+    /// Prefill `prompt` and read its final-position logits.
+    pub fn prefill_image_logits(&mut self, prompt: &ImagePrompt) -> Result<Vec<f32>> {
+        Ok(self.session.prefill_image_logits(prompt)?)
+    }
+
     /// Append a nonempty prefill batch at the current position, including position zero.
     pub fn append_next_token(&mut self, tokens: &[u64]) -> Result<u64> {
         Ok(self.session.append_next_token(tokens)?)
@@ -291,4 +389,39 @@ pub(crate) fn check_logits(logits: &[f32], vocabulary_size: usize) -> Result<()>
         "qwen3 returned non-finite logits"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires a GPU and the Qwen3.5-0.8B GGUF with its projector"]
+    fn image_prompt_names_a_red_image() -> anyhow::Result<()> {
+        let repo = "unsloth/Qwen3.5-0.8B-GGUF";
+        let checkpoint = crate::hfhub::download_model(repo)?;
+        let projector = crate::hfhub::download_mmproj(repo)?;
+        let tokenizer = checkpoint.tokenizer()?;
+        let model =
+            Model::load_checkpoint_for_images(&checkpoint, &projector, Default::default(), None)?;
+        let (vision, _) = model.vision()?;
+        let (w, h) = (64, 64);
+        let rgb = [255, 0, 0].repeat(w * h);
+        let patches = ImagePatches::from_rgb(&rgb, w, h, vision.config())?;
+        let image = vision.image(&patches, "image-0");
+        let prompt = ImagePrompt::new(
+            &tokenizer,
+            "What colour is this image? Answer in one word.",
+            vec![image.clone()],
+        )?;
+        let mut session = model.session(prompt.tokens().len() + 16)?;
+        session.encode_images(&[(patches, image)])?;
+        let mut tokens = vec![session.prefill_image_prompt(&prompt)?];
+        while tokens.len() < 8 {
+            tokens.push(session.decode_next_token(*tokens.last().unwrap())?);
+        }
+        let answer = tokenizer.decode(&tokens, true)?;
+        assert!(answer.to_lowercase().contains("red"), "answered {answer:?}");
+        Ok(())
+    }
 }

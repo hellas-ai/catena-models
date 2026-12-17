@@ -212,6 +212,16 @@ pub(crate) fn validate(config: &ModelConfig, options: InferenceOptions) -> Resul
     Ok(())
 }
 
+/// The text program with `qwen3.multimodal`, which takes embeddings with
+/// image rows and their MRoPE positions.
+pub(crate) fn multimodal_source(config: &ModelConfig, options: InferenceOptions) -> Result<String> {
+    validate(config, options)?;
+    ensure!(config.is_qwen35(), "image inputs require Qwen3.5");
+    let mut s = qwen35::multimodal_source(config, options)?;
+    crate::session_graph::append(&mut s, config, options);
+    Ok(s)
+}
+
 pub(crate) fn c(n: usize) -> String {
     format!("(const.u64.0x{n:016X})")
 }
