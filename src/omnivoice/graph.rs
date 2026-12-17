@@ -1,5 +1,4 @@
 use crate::{catena, qwen, spec::ModelConfig};
-use catena_lang::runtime::GpuDialect;
 use qwen::{c, call, header};
 use std::{collections::BTreeMap, fmt::Write};
 
@@ -684,7 +683,7 @@ fn pack_layers(source: &mut String, layer_names: &[String]) {
 pub(super) fn build(
     config: &ModelConfig,
     diagnostics: bool,
-    dialect: GpuDialect,
+    tile: super::Tile,
 ) -> (String, Vec<Tensor>) {
     let mut source = include_str!("../catena/memory.hex").to_owned();
     for fragment in [
@@ -725,10 +724,9 @@ pub(super) fn build(
     );
     let group = qwen::nested_product(&vec![REF.to_owned(); 11]);
     let weights = qwen::nested_product(&vec![group; config.num_layers]);
-    // K64 won the HIP benchmark. On sm_80, K32 avoids the K64 spills.
-    let wide_tile = match dialect {
-        GpuDialect::Hip => "m128n64k64",
-        GpuDialect::Cuda => "m128n64k32",
+    let wide_tile = match tile {
+        super::Tile::K64 => "m128n64k64",
+        super::Tile::K32 => "m128n64k32",
     };
     source.push_str(&catena::definitions(
         include_str!("../catena/lfm3_wmma.hex"),

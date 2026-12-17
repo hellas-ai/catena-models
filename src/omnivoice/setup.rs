@@ -12,7 +12,6 @@ use crate::{
     },
 };
 use anyhow::{Result, ensure};
-use catena_lang::runtime::GpuDialect;
 use safetensors::Dtype;
 use std::fmt::Write;
 
@@ -180,10 +179,10 @@ impl<T> Setup<T> {
 pub fn program<T>(
     config: &ModelConfig,
     diagnostics: bool,
-    dialect: GpuDialect,
+    tile: super::Tile,
     mut resolve: impl FnMut(&str, &str, &[usize]) -> Result<(T, Dtype)>,
 ) -> Result<Program<T>> {
-    let (mut source, codec) = graph::build(config, diagnostics, dialect);
+    let (mut source, codec) = graph::build(config, diagnostics, tile);
     let mut setup = Setup {
         inputs: Vec::new(),
         outputs: Vec::new(),
