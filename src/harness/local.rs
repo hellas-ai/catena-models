@@ -5,7 +5,7 @@ use crate::{
     weights::{GgufBinding, Weights},
 };
 use anyhow::{Context, bail, ensure};
-use catena_lang::runtime::{Artifact, GpuDialect, MemOwn, Runtime, Value, ValueKind};
+use catena_lang::runtime::{Artifact, GpuDialect, MemOwn, MemRef, Runtime, Value, ValueKind};
 use safetensors::Dtype;
 use std::{
     cell::RefCell,
@@ -300,7 +300,16 @@ impl Executor for Local {
         for (i, c) in plan.calls.iter().enumerate() {
             self.map_args(&c.args)?;
             let args = c.args.iter().collect::<Vec<_>>();
-            call.run(&c.entry, &args, &c.bind, 0, state)?;
+            let mapped = self.checkpoint.files.borrow();
+            call.run(
+                &c.entry,
+                &args,
+                &resolve(&mapped, &args)?,
+                &c.bind,
+                0,
+                state,
+            )?;
+            drop(mapped);
             for (file, _) in files.iter().filter(|(_, last)| **last == i) {
                 self.release(file);
             }
@@ -320,17 +329,27 @@ impl Executor for Local {
                     })
                     .flatten(),
             )?;
-            for i in 0..step.max_steps {
-                let args = step
-                    .args
+            // The first step's arguments, then every later step's; their
+            // tensors are resolved once for the whole loop.
+            let [first, then] = [true, false].map(|first| {
+                step.args
                     .iter()
                     .map(|arg| match arg {
                         StepArg::Arg(arg) => arg,
-                        StepArg::FirstThen { first, .. } if i == 0 => first,
+                        StepArg::FirstThen { first: arg, .. } if first => arg,
                         StepArg::FirstThen { then, .. } => then,
                     })
-                    .collect::<Vec<_>>();
-                call.run(&step.entry, &args, &step.bind, i, state)?;
+                    .collect::<Vec<_>>()
+            });
+            let mapped = self.checkpoint.files.borrow();
+            let tensors = [resolve(&mapped, &first)?, resolve(&mapped, &then)?];
+            for i in 0..step.max_steps {
+                let (args, tensors) = if i == 0 {
+                    (&first, &tensors[0])
+                } else {
+                    (&then, &tensors[1])
+                };
+                call.run(&step.entry, args, tensors, &step.bind, i, state)?;
                 let value = match state.0.get(&step.emit) {
                     Some(Value::U64(n)) => *n,
                     Some(Value::MemOwn(m)) if m.byte_len() == 8 => {
@@ -389,10 +408,12 @@ struct Call<'a> {
     shared: Option<&'a State>,
 }
 impl Call<'_> {
+    /// `tensors` holds the device memory of each tensor argument.
     fn run(
         &self,
         entry: &str,
         args: &[&Arg],
+        tensors: &[Option<MemRef<'_>>],
         bind: &[Option<String>],
         step: u64,
         state: &mut State,
@@ -444,12 +465,12 @@ impl Call<'_> {
                 _ => Ok(None),
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
-        let files = self.local.checkpoint.files.borrow();
         let values = args
             .iter()
             .zip(&mut owned)
             .zip(&scratch)
-            .map(|((arg, owned), scratch)| {
+            .zip(tensors)
+            .map(|(((arg, owned), scratch), tensor)| {
                 if let Some(value) = owned.take() {
                     return Ok(value);
                 }
@@ -462,12 +483,7 @@ impl Call<'_> {
                     }
                     Arg::Input(name) => Value::MemRef(input(name)?.1.as_ref()),
                     Arg::Zeroed(_) => Value::MemRef(scratch.as_ref().expect("made above").as_ref()),
-                    Arg::Tensor(Tensor { file, name }) => Value::MemRef(
-                        files
-                            .get(file)
-                            .context("checkpoint file not opened")?
-                            .gpu_ref(name)?,
-                    ),
+                    Arg::Tensor(_) => Value::MemRef(tensor.expect("resolved by the caller")),
                     Arg::Slot(name) => borrow(
                         state
                             .0
@@ -486,6 +502,23 @@ impl Call<'_> {
             .with_context(|| format!("running {entry}"))?;
         store(state, entry, bind, outputs)
     }
+}
+
+/// The device memory of each tensor in `args`, which must be mapped.
+fn resolve<'a>(
+    files: &'a BTreeMap<String, Weights>,
+    args: &[&Arg],
+) -> anyhow::Result<Vec<Option<MemRef<'a>>>> {
+    args.iter()
+        .map(|arg| match arg {
+            Arg::Tensor(Tensor { file, name }) => files
+                .get(file)
+                .context("checkpoint file not opened")?
+                .gpu_ref(name)
+                .map(Some),
+            _ => Ok(None),
+        })
+        .collect()
 }
 
 fn store(

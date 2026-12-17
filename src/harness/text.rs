@@ -482,6 +482,74 @@ impl<E: Executor> Session<'_, E> {
         self.append_next_token(&[token])
     }
 
+    /// Append `token`, then each token the model returns, emitting each
+    /// returned token until `emit` declines one or `max_new` are returned.
+    /// It is one plan, so the program's arguments are resolved once rather
+    /// than for every token.
+    pub fn generate(
+        &mut self,
+        token: u64,
+        max_new: u64,
+        emit: &mut dyn FnMut(u64) -> bool,
+    ) -> Result<()> {
+        let text = self.text;
+        if text.is_decision() {
+            return Err(Error::NotGenerative);
+        }
+        usage(self.position > 0, "decode requires a completed prefill")?;
+        usage(
+            (self.position as u64).saturating_add(max_new) <= self.capacity as u64,
+            "token range exceeds cache capacity",
+        )?;
+        text.check_tokens([&token])?;
+        let mut args = vec![StepArg::FirstThen {
+            first: Arg::Input(PROMPT.into()),
+            then: Arg::Slot(NEXT.into()),
+        }];
+        args.extend(text.slots().map(StepArg::Arg));
+        args.extend(
+            [
+                Arg::U64(self.capacity as u64),
+                Arg::Counter(self.position as u64),
+            ]
+            .map(StepArg::Arg),
+        );
+        args.extend(text.tensors().map(StepArg::Arg));
+        let plan = Plan {
+            inputs: vec![self::tokens(PROMPT, &[token])],
+            step: Some(Step {
+                entry: APPEND.into(),
+                args,
+                bind: text.binds(None, Some(NEXT)),
+                emit: NEXT.into(),
+                stop: Vec::new(),
+                max_steps: max_new,
+            }),
+            keep: text.states.clone(),
+            ..Plan::default()
+        };
+        // Each emitted token is one appended token, even the one declined.
+        let (mut appended, mut unknown) = (0, None);
+        let mut state = self.take()?;
+        let run = self
+            .executor
+            .run(self.program, &plan, &mut state, None, &mut |next| {
+                appended += 1;
+                if text.check_tokens([&next]).is_err() {
+                    unknown = Some(next);
+                    return false;
+                }
+                emit(next)
+            });
+        run?;
+        self.state = Some(state);
+        self.position += appended;
+        match unknown {
+            Some(token) => Err(Error::UnknownToken(token)),
+            None => Ok(()),
+        }
+    }
+
     fn take(&mut self) -> Result<E::State> {
         Ok(self
             .state
@@ -541,8 +609,8 @@ mod tests {
     use super::*;
     use std::{cell::RefCell, collections::BTreeMap};
 
-    /// Records plans. State slots are 16-byte buffers; `next` is token 7 and
-    /// `logits` are all 1.0.
+    /// Records plans. State slots are 16-byte buffers; `next` is token 7,
+    /// which a step emits each time, and `logits` are all 1.0.
     struct Fake {
         plans: RefCell<Vec<(Plan, bool)>>,
         vocab: usize,
@@ -559,11 +627,18 @@ mod tests {
             plan: &Plan,
             state: &mut Self::State,
             shared: Option<&Self::State>,
-            _: &mut dyn FnMut(u64) -> bool,
+            emit: &mut dyn FnMut(u64) -> bool,
         ) -> Result<Vec<(String, Vec<u8>)>> {
             self.plans
                 .borrow_mut()
                 .push((plan.clone(), shared.is_some()));
+            if let Some(step) = &plan.step {
+                for _ in 0..step.max_steps {
+                    if !emit(7) {
+                        break;
+                    }
+                }
+            }
             for name in plan.calls.iter().flat_map(|c| &c.bind).flatten() {
                 state.insert(name.clone(), 16);
             }
@@ -690,6 +765,41 @@ mod tests {
                 && call.args == [Arg::Slot(slot.clone()), Arg::U64(2)]
                 && call.bind == [Some(slot.clone())]
         }));
+        Ok(())
+    }
+
+    #[test]
+    fn sessions_decode_in_one_plan() -> anyhow::Result<()> {
+        let text = text()?;
+        let fake = Fake {
+            plans: RefCell::default(),
+            vocab: 16,
+        };
+        let mut session = text.session(&fake, &(), 8)?;
+        assert!(matches!(
+            session.generate(1, 2, &mut |_| true),
+            Err(Error::Usage("decode requires a completed prefill"))
+        ));
+        session.prefill_next_token(&[1, 2])?;
+        let mut emitted = Vec::new();
+        session.generate(7, 4, &mut |token| {
+            emitted.push(token);
+            emitted.len() < 3
+        })?;
+        // Three tokens came back; the first two of them were appended after 7.
+        assert_eq!((emitted, session.position()), (vec![7; 3], 5));
+        assert!(matches!(
+            session.generate(7, 4, &mut |_| true),
+            Err(Error::Usage("token range exceeds cache capacity"))
+        ));
+        let plans = fake.plans.borrow();
+        let step = plans[2].0.step.as_ref().context("decode is a step")?;
+        assert_eq!((step.max_steps, step.stop.len()), (4, 0));
+        assert_eq!(
+            step.args[text.states.len() + 2],
+            StepArg::Arg(Arg::Counter(2))
+        );
+        assert_eq!(plans[2].0.keep, text.states);
         Ok(())
     }
 
