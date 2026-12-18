@@ -771,6 +771,8 @@ impl<E: Executor> Session<'_, E> {
     /// user messages, whose `{"type":"audio"}` part is `waveform`, and
     /// tool results. A leading assistant message, the last reply with its
     /// parsed tool calls, is already in the cache and is skipped.
+    /// A fresh session can also take a leading system message and prior
+    /// text history. Only the current user message may carry audio.
     pub fn turn(
         &mut self,
         messages: &[Json],
@@ -820,14 +822,25 @@ impl<E: Executor> Session<'_, E> {
             new = rest;
         }
         ensure!(!new.is_empty(), "a turn needs a user or tool message");
+        let first = self.position == 0;
+        let mut system = json!({"role":"system","content":CHAT_SYSTEM});
+        if first && new[0]["role"] == "system" {
+            let instruction = new[0]["content"].as_str().context("expected system text")?;
+            system["content"] = Json::String(format!("{CHAT_SYSTEM}\n{instruction}"));
+            new = &new[1..];
+        }
+        ensure!(
+            new.last().is_some_and(|m| matches!(m["role"].as_str(), Some("user" | "tool"))),
+            "a turn must end with a user or tool message"
+        );
         for message in new {
             ensure!(
-                matches!(message["role"].as_str(), Some("user" | "tool")),
-                "turn messages after the last reply must be user or tool messages"
+                matches!(message["role"].as_str(), Some("user" | "tool"))
+                    || (first && message["role"] == "assistant"),
+                "unexpected role in voice turn"
             );
         }
-        let system = json!({"role":"system","content":CHAT_SYSTEM});
-        let rendered = if self.position == 0 {
+        let rendered = if first {
             let mut all = vec![system];
             all.extend_from_slice(new);
             render_prompt(&voice.tokenizer, &all, &self.tools)?
