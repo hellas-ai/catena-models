@@ -216,7 +216,6 @@ fn stateless_chat_matches_fresh_session() -> Result<()> {
         None,
         &mut |_, _| true,
     )?;
-    voice.inspected(&check)?;
     let path = env("LFM3_AUDIO_WAVS")?;
     let samples = audio::read_wav(std::path::Path::new(path.split(':').next().unwrap()))?;
     let messages = [serde_json::json!({"role":"user","content":[{"type":"audio"}]})];
@@ -228,6 +227,8 @@ fn stateless_chat_matches_fresh_session() -> Result<()> {
         max_positions,
         decode_every,
     };
+    assert!(voice.plan_chat(request(REPLY_BUDGET, 2)).is_err());
+    voice.inspected(&check)?;
     for (budget, every) in [
         (0, 2),
         (REPLY_BUDGET + 1, 1),

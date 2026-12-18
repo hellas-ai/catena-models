@@ -1,6 +1,23 @@
 //! Plan construction shared by stateful local sessions and one-shot Compute jobs.
 use super::*;
 
+const PROGRESS_BYTES: u64 = 1024;
+// Every step declares text, PCM and a single u64 control value.
+const STEP_BYTES: u64 = stream::MAX_TEXT_BYTES + stream::MAX_PCM_BYTES + 8;
+
+/// Largest mixed reply the worker can admit at this cadence. The caller
+/// decides whether a shorter reply is acceptable before submitting the job.
+pub fn reply_limit(max_steps: u64, max_output_bytes: u64, decode_every: u64) -> Option<u64> {
+    if !(1..=stream::MAX_EVERY).contains(&decode_every) {
+        return None;
+    }
+    let steps = max_steps.min(max_output_bytes.checked_sub(PROGRESS_BYTES)? / STEP_BYTES);
+    // Invert stream_plan's flush steps and reserve the closing position.
+    let available = steps.checked_sub(decode_every - 1)?;
+    let positions = available.saturating_mul(SLOTS_PER_STEP).checked_sub(1)?;
+    Some(positions.min(REPLY_BUDGET))
+}
+
 /// A fresh conversation, including all the text and tool history to retain.
 /// The reply budget counts mixed generation positions (text and speech).
 #[derive(Clone, Copy)]
@@ -160,7 +177,7 @@ impl TurnPlan<'_> {
         let prompt_len =
             prompt.prefix.len() as u64 + frames.div_ceil(8) + prompt.suffix.len() as u64;
         ensure!(
-            self.position + prompt_len + self.budget + 1 <= CAPACITY,
+            self.position + prompt_len + self.budget < CAPACITY,
             "prompt and reply budget exceed the context limit"
         );
         let mel_started = Instant::now();
@@ -350,9 +367,25 @@ impl TurnPlan<'_> {
         });
         plan.outputs = vec![Output {
             slot: PROGRESS.into(),
-            max_bytes: 1024,
+            max_bytes: PROGRESS_BYTES,
         }];
         plan.keep = vec![CACHE.into(), HISTORY.into()];
         plan
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_reply_limit_accounts_for_flush_and_close() {
+        assert_eq!(reply_limit(4096, 4 << 20, 2), Some(247));
+        assert_eq!(reply_limit(4096, 17 << 20, 2), Some(REPLY_BUDGET));
+        assert_eq!(reply_limit(1, u64::MAX, 1), Some(SLOTS_PER_STEP - 1));
+        assert_eq!(reply_limit(1, u64::MAX, 2), None);
+        assert_eq!(reply_limit(4096, PROGRESS_BYTES + STEP_BYTES - 1, 1), None);
+        assert_eq!(reply_limit(4096, u64::MAX, 0), None);
+        assert_eq!(reply_limit(4096, u64::MAX, stream::MAX_EVERY + 1), None);
     }
 }

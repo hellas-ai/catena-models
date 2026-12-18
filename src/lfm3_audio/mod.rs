@@ -8,10 +8,10 @@
 //! runs a voice on this process's GPU.
 pub mod audio;
 mod gguf;
-mod setup;
 mod plan;
+mod setup;
 use plan::{Prefill, TurnPlan};
-pub use plan::ChatRequest;
+pub use plan::{ChatRequest, reply_limit};
 pub mod stream;
 
 #[cfg(test)]
@@ -425,7 +425,7 @@ impl Voice {
         let bindings: Bindings = serde_json::from_str(include_str!("weights.json"))?;
         let mut binder = Binder::new(tensors);
         let mut inspect = Vec::new();
-        let (config, tokenizer, rope, window, projector, weights) = match layout {
+        let (config, tokenizer, rope, projector, weights) = match layout {
             Layout::Hf { root } => {
                 let config = config(root)?;
                 let backbone = backbone_bindings(&config)?;
@@ -472,7 +472,7 @@ impl Voice {
                     })
                     .collect();
                 let tokenizer = QwenTokenizer::from_hf_files(root)?;
-                (config, tokenizer, Some(rope), Vec::new(), None, weights)
+                (config, tokenizer, Some(rope), None, weights)
             }
             Layout::Gguf {
                 dir,
@@ -503,10 +503,8 @@ impl Voice {
                 inspect.push(Inspect::Codebook(codebook.tensor, storage));
                 let tokenizer = QwenTokenizer::from_gguf(dir.join(main))?
                     .context("GGUF has no embedded tokenizer")?;
-                // The converter omits the periodic Hann window and stores the codec's learned weights.
-                let window = (0..1280).map(|i| audio::hann(i, 1280)).collect();
                 let projector = omni.then(|| (dir.join(media), media.clone()));
-                (config, tokenizer, None, window, projector, weights)
+                (config, tokenizer, None, projector, weights)
             }
         };
         for (token, expected) in [
@@ -544,7 +542,7 @@ impl Voice {
             },
             weights,
             rope,
-            window,
+            window: Vec::new(),
             inspect,
             projector,
         })
@@ -627,9 +625,10 @@ impl Voice {
                 .map(|&b| f32::from_le_bytes(b))
                 .collect()
         };
+        let mut window = Vec::new();
         for item in &self.inspect {
             match item {
-                Inspect::Window(..) => self.window = floats(next()?),
+                Inspect::Window(..) => window = floats(next()?),
                 Inspect::Codebook(..) => {
                     let codebook = floats(next()?);
                     ensure!(codebook.len() == 2016 * 4, "invalid GGUF FSQ table");
@@ -645,6 +644,8 @@ impl Voice {
                             );
                         }
                     }
+                    // GGUF omits the Hann window. Publish it only after validating the FSQ table.
+                    window = (0..1280).map(|i| audio::hann(i, 1280)).collect();
                 }
                 Inspect::Tied([(embedded, _), _]) => {
                     ensure!(
@@ -655,7 +656,8 @@ impl Voice {
                 }
             }
         }
-        ensure!(self.window.len() == 1280, "missing LiquidCodec window");
+        ensure!(window.len() == 1280, "missing LiquidCodec window");
+        self.window = window;
         Ok(())
     }
 
@@ -1409,7 +1411,7 @@ impl VoiceModel {
             "video tokens do not match the sampled frame pairs"
         );
         ensure!(
-            tokens.len() as u64 + REPLY_BUDGET + 1 <= CAPACITY,
+            (tokens.len() as u64) + REPLY_BUDGET < CAPACITY,
             "video prompt and reply budget exceed the context limit"
         );
         let mut session = self.session(0);
