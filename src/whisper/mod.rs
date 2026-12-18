@@ -76,6 +76,15 @@ impl Config {
     }
 }
 use crate::hfhub::read_json;
+
+/// `whisper.transcribe` as a job step. `START` runs the encoder and the
+/// forced prefix. Each `CHUNK` call runs `CHUNK_STEPS` decode iterations
+/// and returns the updated result buffer and a one-word status: 0 while
+/// decoding, 1 at end of text, 2 for nonfinite logits. Iterations past the
+/// limit change nothing, so chunks reproduce `whisper.transcribe` exactly.
+pub const START: &str = "whisper.transcribe-start";
+pub const CHUNK: &str = "whisper.transcribe-chunk";
+pub const CHUNK_STEPS: u64 = 8;
 /// The token metadata of `generation_config.json`.
 #[derive(Deserialize)]
 pub struct Generation {
@@ -619,6 +628,21 @@ mod tests {
         for dialect in [GpuDialect::Cuda, GpuDialect::Hip] {
             crate::catena::compile_sources(crate::catena::runtime_sources(&p.source), dialect)?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn step_entries_render_without_the_debug_trace() -> Result<()> {
+        let config = tiny()?;
+        let source = graph::bundle(&config, false)?;
+        for entry in [START, CHUNK, "whisper.transcribe"] {
+            assert!(
+                source.contains(&format!("(def program {entry} :")),
+                "{entry}"
+            );
+        }
+        let debug = graph::bundle(&config, true)?;
+        assert!(!debug.contains(START) && !debug.contains(CHUNK));
         Ok(())
     }
 

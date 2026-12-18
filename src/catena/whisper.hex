@@ -1677,8 +1677,8 @@
  ({[.token] [.pos] [.one] [.control]} stdlib.whisper.force.into)
  ))
 
-(def program stdlib.whisper.advance.element : {((cap.own mem) val) ((cap.own mem) val) ((cap.own mem) val) ((cap.own mem) val) (u64 val) ((cap.own mem) val) (u64 val)} -> 1 =
- ([control scores indices tokens eos out element.]
+(def program stdlib.whisper.advance.element : {((cap.own mem) val) ((cap.own mem) val) ((cap.own mem) val) ((cap.own mem) val) (u64 val) (u64 val) ((cap.own mem) val) (u64 val)} -> 1 =
+ ([control scores indices tokens eos limit out element.]
  ({[.control] (const.u64.0x0000000000000000)} stdlib.models.memory.own-read-u64 [old-token.])
  ({[.control] (const.u64.0x0000000000000001)} stdlib.models.memory.own-read-u64 [pos.])
  ({[.control] (const.u64.0x0000000000000002)} stdlib.models.memory.own-read-u64 [count.])
@@ -1689,7 +1689,9 @@
  ({(const.u32.0xFF800000 u32.bitcast-f32) [.score]} stdlib.models.memory.f32.less [above.])
  ({[.score] (const.u32.0x7F800000 u32.bitcast-f32)} stdlib.models.memory.f32.less [below.])
  ({[.above] [.below]} bool.and [finite.])
- ({[.status] (const.u64.0x0000000000000001)} stdlib.models.memory.u64.less [active.])
+ ({[.status] (const.u64.0x0000000000000001)} stdlib.models.memory.u64.less [open.])
+ ({[.count] [.limit]} stdlib.models.memory.u64.less [room.])
+ ({[.open] [.room]} bool.and [active.])
  ({[.selected] [.eos]} stdlib.models.memory.u64.less [text.])
  ({[.active] [.finite]} bool.and [allowed.])
  ({[.allowed] [.text]} bool.and [emit.])
@@ -1706,67 +1708,70 @@
  ({[.out] (const.u64.0x0000000000000002) [.next-count]} stdlib.models.memory.write-u64) (unit.elim)
  ({[.out] (const.u64.0x0000000000000003) [.next-status]} stdlib.models.memory.write-u64) (unit.elim)
  ({[.count] (const.u64.0x0000000000000003)} stdlib.models.memory.u64.add [offset.])
- ({[.emit] [.selected] (const.u64.0x0000000000000000)} stdlib.models.memory.select-u64 [written.])
- ({[.tokens] [.offset] [.written]} stdlib.models.memory.write-u64)
+ ({[.room] [.offset] (const.u64.0x0000000000000002)} stdlib.models.memory.select-u64 [target.])
+ ({[.tokens] [.target]} stdlib.models.memory.own-read-u64 [current.])
+ ({[.emit] [.selected] (const.u64.0x0000000000000000)} stdlib.models.memory.select-u64 [fresh.])
+ ({[.room] [.fresh] [.current]} stdlib.models.memory.select-u64 [written.])
+ ({[.tokens] [.target] [.written]} stdlib.models.memory.write-u64)
  (unit.elim)
  (unit.intro)
  ))
 
-(def program stdlib.whisper.advance.yes : {((cap.own mem) val) ((cap.own mem) val) ((cap.own mem) val) ((cap.own mem) val) (u64 val) ((cap.own mem) val) ({(u64 val) ({((master.predicate prop.IsTrue) |-) 1} *)} *)} -> 1 =
- ([control scores indices tokens eos out pair.]
+(def program stdlib.whisper.advance.yes : {((cap.own mem) val) ((cap.own mem) val) ((cap.own mem) val) ((cap.own mem) val) (u64 val) (u64 val) ((cap.own mem) val) ({(u64 val) ({((master.predicate prop.IsTrue) |-) 1} *)} *)} -> 1 =
+ ([control scores indices tokens eos limit out pair.]
  ([.pair] *.elim [element proofs.])
  ([.proofs] *.elim [proof unit.])
  ([.proof] unsafe.discard unit.elim)
  ([.unit] unit.elim)
- ({[.control] [.scores] [.indices] [.tokens] [.eos] [.out] [.element]} stdlib.whisper.advance.element)
+ ({[.control] [.scores] [.indices] [.tokens] [.eos] [.limit] [.out] [.element]} stdlib.whisper.advance.element)
  ))
 
-(def program stdlib.whisper.advance.no : {((cap.own mem) val) ((cap.own mem) val) ((cap.own mem) val) ((cap.own mem) val) (u64 val) ((cap.own mem) val) ({(u64 val) ({(({(master.predicate prop.IsTrue)} stdlib.prelude.prop.Not) |-) 1} *)} *)} -> 1 =
- ([control scores indices tokens eos out pair.]
+(def program stdlib.whisper.advance.no : {((cap.own mem) val) ((cap.own mem) val) ((cap.own mem) val) ((cap.own mem) val) (u64 val) (u64 val) ((cap.own mem) val) ({(u64 val) ({(({(master.predicate prop.IsTrue)} stdlib.prelude.prop.Not) |-) 1} *)} *)} -> 1 =
+ ([control scores indices tokens eos limit out pair.]
  ([.pair] *.elim [element proofs.])
  ([.proofs] *.elim [proof unit.])
  ([.proof] unsafe.discard unit.elim)
  [.unit]
  ))
 
-(def program stdlib.whisper.advance.launch : {((cap.own mem) val) ((cap.own mem) val) ((cap.own mem) val) ((cap.own mem) val) (u64 val) ((cap.own mem) val) (u64 val) ({({master.block ({({master.blocks master.one} stdlib.gpu.geometry.sort.D2) ({master.threads master.one} stdlib.gpu.geometry.sort.D2) master.grid} stdlib.gpu.geometry.type.Block)} :) (({({master.blocks master.one} stdlib.gpu.geometry.sort.D2) ({master.threads master.one} stdlib.gpu.geometry.sort.D2) master.grid master.block} stdlib.gpu.geometry.type.Thread) val)} *)} -> 1 =
- ([control scores indices tokens eos out count thread.]
+(def program stdlib.whisper.advance.launch : {((cap.own mem) val) ((cap.own mem) val) ((cap.own mem) val) ((cap.own mem) val) (u64 val) (u64 val) ((cap.own mem) val) (u64 val) ({({master.block ({({master.blocks master.one} stdlib.gpu.geometry.sort.D2) ({master.threads master.one} stdlib.gpu.geometry.sort.D2) master.grid} stdlib.gpu.geometry.type.Block)} :) (({({master.blocks master.one} stdlib.gpu.geometry.sort.D2) ({master.threads master.one} stdlib.gpu.geometry.sort.D2) master.grid master.block} stdlib.gpu.geometry.type.Thread) val)} *)} -> 1 =
+ ([control scores indices tokens eos limit out count thread.]
  ([.thread] stdlib.models.memory.thread-index [element.])
  ({[.element] [.count]} stdlib.models.memory.u64.less [in-bounds.])
  ({[.in-bounds] (unit.intro meta.master.predicate)} smolcat.value.named_at :.forget [condition.])
- ({[.control] [.scores] [.indices] [.tokens] [.eos] [.out]} partial.stdlib.whisper.advance.yes.6 [yes.])
- ({[.control] [.scores] [.indices] [.tokens] [.eos] [.out]} partial.stdlib.whisper.advance.no.6 [no.])
+ ({[.control] [.scores] [.indices] [.tokens] [.eos] [.limit] [.out]} partial.stdlib.whisper.advance.yes.7 [yes.])
+ ({[.control] [.scores] [.indices] [.tokens] [.eos] [.limit] [.out]} partial.stdlib.whisper.advance.no.7 [no.])
  ({[.condition] [.element] [.yes] [.no] unit.intro} core.if)
  ))
 
-(def program stdlib.whisper.advance.host : {((cap.own mem) val) ((cap.own mem) val) ((cap.own mem) val) ((cap.own mem) val) (u64 val) ((cap.own mem) val) (u64 val) ({master.grid ({({master.blocks master.one} stdlib.gpu.geometry.sort.D2) ({master.threads master.one} stdlib.gpu.geometry.sort.D2)} stdlib.gpu.geometry.type.Grid)} :) ({({master.index u64} :) ({((cap.own mem) val) ({(({master.index master.end} prop.Less) |-) (prop.Truth |-)} *)} *)} *)} -> ({((cap.own mem) val) (prop.Truth |-)} *) =
- ([control scores indices tokens eos out count grid pair.]
+(def program stdlib.whisper.advance.host : {((cap.own mem) val) ((cap.own mem) val) ((cap.own mem) val) ((cap.own mem) val) (u64 val) (u64 val) ((cap.own mem) val) (u64 val) ({master.grid ({({master.blocks master.one} stdlib.gpu.geometry.sort.D2) ({master.threads master.one} stdlib.gpu.geometry.sort.D2)} stdlib.gpu.geometry.type.Grid)} :) ({({master.index u64} :) ({((cap.own mem) val) ({(({master.index master.end} prop.Less) |-) (prop.Truth |-)} *)} *)} *)} -> ({((cap.own mem) val) (prop.Truth |-)} *) =
+ ([control scores indices tokens eos limit out count grid pair.]
  ([.pair] *.elim [step rest.])
  ([.rest] *.elim [value proofs.])
  ([.proofs] *.elim [less truth.])
  ([.less] unsafe.discard unit.elim)
- ({[.control] [.scores] [.indices] [.tokens] [.eos] [.out] [.count]} partial.stdlib.whisper.advance.launch.7 [kernel.])
+ ({[.control] [.scores] [.indices] [.tokens] [.eos] [.limit] [.out] [.count]} partial.stdlib.whisper.advance.launch.8 [kernel.])
  ({[.grid] [.kernel]} unsafe.launch)
  (unit.elim)
  ({[.value] [.truth]} *.intro)
  ))
 
-(def program stdlib.whisper.advance.into : {((cap.own mem) val) ((cap.own mem) val) ((cap.own mem) val) ((cap.own mem) val) (u64 val) (u64 val) ((cap.own mem) val)} -> ((cap.own mem) val) =
- ([control scores indices tokens eos count out.]
+(def program stdlib.whisper.advance.into : {((cap.own mem) val) ((cap.own mem) val) ((cap.own mem) val) ((cap.own mem) val) (u64 val) (u64 val) (u64 val) ((cap.own mem) val)} -> ((cap.own mem) val) =
+ ([control scores indices tokens eos limit count out.]
  ({[.count] (const.u64.0x00000000000000FF)} stdlib.models.memory.u64.add [padded.])
  ({[.padded] (const.u64.0x0000000000000100)} stdlib.models.memory.u64.div [blocks.])
  ({[.blocks]} stdlib.models.memory.grid [grid.])
- ({[.control] [.scores] [.indices] [.tokens] [.eos] [.out] [.count] [.grid]} partial.stdlib.whisper.advance.host.8 [host.])
+ ({[.control] [.scores] [.indices] [.tokens] [.eos] [.limit] [.out] [.count] [.grid]} partial.stdlib.whisper.advance.host.9 [host.])
  ({(const.u64.0x0000000000000001) (unit.intro meta.master.end)} smolcat.value.named_at [end.])
  ({[.end] [.out] [.host] core.truth} core.fold.bounded_u64 [result proof.])
  ([.proof] unsafe.discard unit.elim)
  [.result]
  ))
 
-(def program stdlib.whisper.advance : {((cap.own mem) val) ((cap.own mem) val) ((cap.own mem) val) ((cap.own mem) val) (u64 val)} -> ((cap.own mem) val) =
- ([control scores indices tokens eos.]
+(def program stdlib.whisper.advance : {((cap.own mem) val) ((cap.own mem) val) ((cap.own mem) val) ((cap.own mem) val) (u64 val) (u64 val)} -> ((cap.own mem) val) =
+ ([control scores indices tokens eos limit.]
  ((const.u64.0x0000000000000001) [one.])
- ({[.control] [.scores] [.indices] [.tokens] [.eos] [.one] [.control]} stdlib.whisper.advance.into)
+ ({[.control] [.scores] [.indices] [.tokens] [.eos] [.limit] [.one] [.control]} stdlib.whisper.advance.into)
  ))
 
 (def program stdlib.whisper.result-header.element : {((cap.own mem) val) ((cap.own mem) val) (u64 val)} -> 1 =
@@ -1836,6 +1841,72 @@
  ([tokens control.]
  ((const.u64.0x0000000000000003) [three.])
  ({[.control] [.three] [.tokens]} stdlib.whisper.result-header.into)
+ ))
+
+(def program stdlib.whisper.status.element : {((cap.own mem) val) ((cap.own mem) val) (u64 val)} -> 1 =
+ ([control out element.]
+ ({[.control] (const.u64.0x0000000000000003)} stdlib.models.memory.own-read-u64 [value.])
+ ({[.out] [.element] [.value]} stdlib.models.memory.write-u64)
+ (unit.elim)
+ (unit.intro)
+ ))
+
+(def program stdlib.whisper.status.yes : {((cap.own mem) val) ((cap.own mem) val) ({(u64 val) ({((master.predicate prop.IsTrue) |-) 1} *)} *)} -> 1 =
+ ([control out pair.]
+ ([.pair] *.elim [element proofs.])
+ ([.proofs] *.elim [proof unit.])
+ ([.proof] unsafe.discard unit.elim)
+ ([.unit] unit.elim)
+ ({[.control] [.out] [.element]} stdlib.whisper.status.element)
+ ))
+
+(def program stdlib.whisper.status.no : {((cap.own mem) val) ((cap.own mem) val) ({(u64 val) ({(({(master.predicate prop.IsTrue)} stdlib.prelude.prop.Not) |-) 1} *)} *)} -> 1 =
+ ([control out pair.]
+ ([.pair] *.elim [element proofs.])
+ ([.proofs] *.elim [proof unit.])
+ ([.proof] unsafe.discard unit.elim)
+ [.unit]
+ ))
+
+(def program stdlib.whisper.status.launch : {((cap.own mem) val) ((cap.own mem) val) (u64 val) ({({master.block ({({master.blocks master.one} stdlib.gpu.geometry.sort.D2) ({master.threads master.one} stdlib.gpu.geometry.sort.D2) master.grid} stdlib.gpu.geometry.type.Block)} :) (({({master.blocks master.one} stdlib.gpu.geometry.sort.D2) ({master.threads master.one} stdlib.gpu.geometry.sort.D2) master.grid master.block} stdlib.gpu.geometry.type.Thread) val)} *)} -> 1 =
+ ([control out count thread.]
+ ([.thread] stdlib.models.memory.thread-index [element.])
+ ({[.element] [.count]} stdlib.models.memory.u64.less [in-bounds.])
+ ({[.in-bounds] (unit.intro meta.master.predicate)} smolcat.value.named_at :.forget [condition.])
+ ({[.control] [.out]} partial.stdlib.whisper.status.yes.2 [yes.])
+ ({[.control] [.out]} partial.stdlib.whisper.status.no.2 [no.])
+ ({[.condition] [.element] [.yes] [.no] unit.intro} core.if)
+ ))
+
+(def program stdlib.whisper.status.host : {((cap.own mem) val) ((cap.own mem) val) (u64 val) ({master.grid ({({master.blocks master.one} stdlib.gpu.geometry.sort.D2) ({master.threads master.one} stdlib.gpu.geometry.sort.D2)} stdlib.gpu.geometry.type.Grid)} :) ({({master.index u64} :) ({((cap.own mem) val) ({(({master.index master.end} prop.Less) |-) (prop.Truth |-)} *)} *)} *)} -> ({((cap.own mem) val) (prop.Truth |-)} *) =
+ ([control out count grid pair.]
+ ([.pair] *.elim [step rest.])
+ ([.rest] *.elim [value proofs.])
+ ([.proofs] *.elim [less truth.])
+ ([.less] unsafe.discard unit.elim)
+ ({[.control] [.out] [.count]} partial.stdlib.whisper.status.launch.3 [kernel.])
+ ({[.grid] [.kernel]} unsafe.launch)
+ (unit.elim)
+ ({[.value] [.truth]} *.intro)
+ ))
+
+(def program stdlib.whisper.status.into : {((cap.own mem) val) (u64 val) ((cap.own mem) val)} -> ((cap.own mem) val) =
+ ([control count out.]
+ ({[.count] (const.u64.0x00000000000000FF)} stdlib.models.memory.u64.add [padded.])
+ ({[.padded] (const.u64.0x0000000000000100)} stdlib.models.memory.u64.div [blocks.])
+ ({[.blocks]} stdlib.models.memory.grid [grid.])
+ ({[.control] [.out] [.count] [.grid]} partial.stdlib.whisper.status.host.4 [host.])
+ ({(const.u64.0x0000000000000001) (unit.intro meta.master.end)} smolcat.value.named_at [end.])
+ ({[.end] [.out] [.host] core.truth} core.fold.bounded_u64 [result proof.])
+ ([.proof] unsafe.discard unit.elim)
+ [.result]
+ ))
+
+(def program stdlib.whisper.status : {((cap.own mem) val)} -> ((cap.own mem) val) =
+ ([control.]
+ ((const.u64.0x0000000000000001) [one.])
+ ([.one] stdlib.models.memory.alloc-u64 [out.])
+ ({[.control] [.one] [.out]} stdlib.whisper.status.into)
  ))
 
 (def program stdlib.whisper.trace.element : {((cap.own mem) val) ((cap.own mem) val) (u64 val) ((cap.own mem) val) (u64 val)} -> 1 =
