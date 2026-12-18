@@ -338,6 +338,12 @@ impl Checkpoint {
         }
     }
 
+    /// Open a provisioned model and projector from the same directory.
+    /// No Hub listing or mutable network revision is needed at startup.
+    pub fn from_gguf(main: &Path, projector: &Path) -> Result<Self> {
+        Ok(Self(gguf::pair(main, projector)?))
+    }
+
     pub fn directory(&self) -> &Path {
         match &self.0 {
             Layout::Hf { root } => root,

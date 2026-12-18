@@ -22,9 +22,11 @@ pub(super) fn resolve(model: &str) -> Result<Layout> {
         "LFM3 audio inference requires a single model GGUF"
     );
     let media = download_mmproj(repo)?;
-    let dir = checkpoint
-        .primary
-        .parent()
+    pair(&checkpoint.primary, &media)
+}
+
+pub(super) fn pair(main: &Path, media: &Path) -> Result<Layout> {
+    let dir = main.parent()
         .context("missing model directory")?;
     ensure!(
         Some(dir) == media.parent(),
@@ -36,11 +38,11 @@ pub(super) fn resolve(model: &str) -> Result<Layout> {
             .map(str::to_owned)
             .with_context(|| format!("{} has no file name", path.display()))
     };
-    let omni = serde_json::to_value(read_metadata(&media)?)?["clip.has_vision_encoder"] == true;
+    let omni = serde_json::to_value(read_metadata(media)?)?["clip.has_vision_encoder"] == true;
     Ok(Layout::Gguf {
         dir: dir.to_owned(),
-        main: name(&checkpoint.primary)?,
-        media: name(&media)?,
+        main: name(main)?,
+        media: name(media)?,
         omni,
     })
 }
