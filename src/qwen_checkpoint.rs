@@ -2,10 +2,7 @@
 use std::{collections::HashSet, path::Path};
 
 use anyhow::{Context, Result, ensure};
-use catena_lang::{
-    codegen::GpuDialect,
-    runtime::{MemOwn, MemRef, Runtime},
-};
+use catena_lang::runtime::{MemOwn, MemRef, Runtime};
 use memmap2::MmapMut;
 use safetensors::Dtype;
 use serde::Deserialize;
@@ -14,7 +11,8 @@ use serde_json::Value;
 use crate::{
     hfhub::read_json,
     spec::{ModelArchitecture, ModelConfig, TensorSpec, WeightDtype},
-    weights::{MappedWeight, Weights, f32_to_bf16, startup_timing},
+    weight_storage::MappedWeight,
+    weights::{Weights, f32_to_bf16, startup_timing},
 };
 
 #[derive(Deserialize)]
@@ -362,6 +360,19 @@ impl ExpertMatrix {
 enum ExpertMemory {
     Device(MemOwn),
     Mapped(MappedWeight),
+}
+
+impl ExpertMemory {
+    fn prepare_mapping(runtime: &Runtime, weights: &mut Weights, bytes: MmapMut) -> Result<Self> {
+        let bytes = bytes.make_read_only()?;
+        let len = bytes.len();
+        Ok(
+            match MappedWeight::new(bytes, 0, len, weights.placement(runtime.dialect())?) {
+                Ok(mapped) => Self::Mapped(mapped),
+                Err(bytes) => Self::Device(runtime.mem_u8(&bytes)?),
+            },
+        )
+    }
 }
 
 enum QuantizedWeight {
@@ -1065,7 +1076,6 @@ impl QwenWeights {
         let start = std::time::Instant::now();
         let mut prepared = HashSet::new();
         let mut bytes = 0;
-        let map_tensors = self.moe && runtime.dialect() == GpuDialect::Hip;
         for binding in &mut self.bindings {
             if binding.experts.is_none() && !prepared.insert(binding.name.clone()) {
                 continue;
@@ -1078,6 +1088,7 @@ impl QwenWeights {
             }
             let f32_storage = binding.dtype == WeightDtype::F32;
             bytes += binding.elements * if f32_storage { 4 } else { 2 };
+            let map_tensors = self.moe && self.weights.placement(runtime.dialect())?.maps_host();
             binding
                 .prepare(runtime, &mut self.weights, map_tensors)
                 .with_context(|| format!("preparing {}", binding.name))?;
@@ -1243,11 +1254,8 @@ impl Binding {
                         dst.copy_from_slice(&value.to_le_bytes());
                     }
                 }
-                self.prepared_expert = Some(ExpertMemory::Mapped(MappedWeight::new(
-                    bytes.make_read_only()?,
-                    0,
-                    len,
-                )?));
+                self.prepared_expert =
+                    Some(ExpertMemory::prepare_mapping(runtime, weights, bytes)?);
             } else {
                 let mut values = Vec::with_capacity(self.elements);
                 for matrix in matrices {
@@ -1285,11 +1293,8 @@ impl Binding {
                         dst.copy_from_slice(&value.to_le_bytes());
                     }
                 }
-                self.prepared_expert = Some(ExpertMemory::Mapped(MappedWeight::new(
-                    bytes.make_read_only()?,
-                    0,
-                    len,
-                )?));
+                self.prepared_expert =
+                    Some(ExpertMemory::prepare_mapping(runtime, weights, bytes)?);
                 return Ok(());
             }
             let values = if bf16 {
@@ -1320,7 +1325,7 @@ impl Binding {
         let f32_storage = self.dtype == WeightDtype::F32;
         if transform.permutation.is_none() && !transform.add_one && !transform.negative_exp {
             if map_tensors && !f32_storage && weights.tensors[name].dtype == Dtype::BF16 {
-                return weights.prepare_bf16_mapping(name);
+                return weights.prepare_aligned_bf16(runtime, name, false);
             }
             return weights.prepare_tensor(runtime, name, f32_storage);
         }

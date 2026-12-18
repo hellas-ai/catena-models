@@ -1,39 +1,25 @@
 use std::{
+    cmp::Reverse,
     collections::{BTreeSet, HashMap, HashSet},
-    env,
-    ffi::{CStr, c_char, c_int, c_uint, c_void},
     fs::{self, File},
     path::{Path, PathBuf},
-    ptr::NonNull,
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use catena_lang::{codegen::GpuDialect, runtime::MemRef};
-use libloading::{Library, Symbol};
+use catena_lang::{
+    codegen::GpuDialect,
+    runtime::{MemOwn, MemRef},
+};
 use memmap2::{Mmap, MmapOptions};
 
 use crate::{
     spec::{ModelArchitecture, ModelConfig, TensorSpec, WeightDtype, weight_specs},
-    weights::MappedWeight,
+    weight_storage::{GpuRegistration, MappedWeight, WeightPlacement},
 };
 
 const GGUF_MAGIC: u32 = 0x4655_4747;
 const GGUF_VERSION: u32 = 3;
 const DEFAULT_ALIGNMENT: usize = 32;
-const HOST_REGISTER_MAPPED: c_uint = 0x2;
-// AMD-specific: immutable weights need only kernel-boundary coherence and can
-// use the cache-friendly coarse-grained mapping.
-const HIP_EXT_HOST_REGISTER_COARSE_GRAINED: c_uint = 0x8;
-
-type HostRegister = unsafe extern "C" fn(*mut c_void, usize, c_uint) -> c_int;
-type HostGetDevicePointer = unsafe extern "C" fn(*mut *mut c_void, *mut c_void, c_uint) -> c_int;
-type HostUnregister = unsafe extern "C" fn(*mut c_void) -> c_int;
-type DeviceMalloc = unsafe extern "C" fn(*mut *mut c_void, usize) -> c_int;
-type DeviceMemcpy = unsafe extern "C" fn(*mut c_void, *const c_void, usize, c_int) -> c_int;
-type DeviceFree = unsafe extern "C" fn(*mut c_void) -> c_int;
-type GetErrorString = unsafe extern "C" fn(c_int) -> *const c_char;
-
-const CUDA_MEMCPY_HOST_TO_DEVICE: c_int = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GgufDtype {
@@ -110,14 +96,13 @@ struct GpuGgufFile {
 }
 
 enum GpuStorage {
-    HostMapped(GpuRegistration),
-    CudaDevice(CudaDeviceCopy),
+    Mapped(GpuRegistration),
     Selected(HashMap<usize, ResidentTensor>),
 }
 
 enum ResidentTensor {
-    Hip(MappedWeight),
-    Cuda(CudaDeviceCopy),
+    Mapped(MappedWeight),
+    Device(MemOwn),
 }
 
 impl Checkpoint {
@@ -166,13 +151,15 @@ impl Checkpoint {
         views: Vec<Vec<TensorView>>,
         dialect: GpuDialect,
     ) -> Result<Self> {
+        let mut placement = WeightPlacement::new(dialect)?;
         let files = files
             .into_iter()
             .zip(views)
             .map(|(file, views)| {
-                let resident = prepare_selected(&file, views, dialect).with_context(|| {
-                    format!("preparing retained tensors from {}", file.path.display())
-                })?;
+                let resident = prepare_selected(&file, views, dialect, &mut placement)
+                    .with_context(|| {
+                        format!("preparing retained tensors from {}", file.path.display())
+                    })?;
                 Ok(GpuGgufFile {
                     storage: GpuStorage::Selected(resident),
                     file,
@@ -194,26 +181,25 @@ impl Checkpoint {
     ) -> Result<Self> {
         let files = open_gguf_files(path.as_ref())?;
         let tensor_files = validate_files(&files, specs, config, auxiliary_prefixes)?;
+        let mut placement = WeightPlacement::new(dialect)?;
         let gpu_files = files
             .into_iter()
-            .map(|file| {
-                let storage = match dialect {
-                    GpuDialect::Hip => GpuRegistration::new(&file.bytes, dialect)
-                        .map(GpuStorage::HostMapped)
+            .enumerate()
+            .map(|(file_index, file)| {
+                // SAFETY: GpuGgufFile drops the registration before the mapping.
+                let registration = unsafe { placement.register(&file.bytes) };
+                let storage = if let Some(registration) = registration {
+                    GpuStorage::Mapped(registration)
+                } else {
+                    let views = file.device_views(file_index)?;
+                    let tensors = prepare_selected(&file, views, dialect, &mut placement)
                         .with_context(|| {
                             format!(
-                                "failed to register GGUF {} with {dialect:?}",
+                                "uploading tensors from {} to {dialect:?}",
                                 file.path.display()
                             )
-                        })?,
-                    GpuDialect::Cuda => CudaDeviceCopy::new(&file.bytes)
-                        .map(GpuStorage::CudaDevice)
-                        .with_context(|| {
-                            format!(
-                                "failed to copy GGUF {} to CUDA device memory",
-                                file.path.display()
-                            )
-                        })?,
+                        })?;
+                    GpuStorage::Selected(tensors)
                 };
                 Ok(GpuGgufFile { storage, file })
             })
@@ -247,14 +233,13 @@ impl Checkpoint {
             "GGUF device view is out of bounds"
         );
         match &gpu_file.storage {
-            GpuStorage::HostMapped(mapping) => mapping.reference(view.file_offset, view.byte_len),
-            GpuStorage::CudaDevice(copy) => copy.reference(view.file_offset, view.byte_len),
+            GpuStorage::Mapped(mapping) => mapping.reference(view.file_offset, view.byte_len),
             GpuStorage::Selected(tensors) => match tensors
                 .get(&view.file_offset)
                 .context("GGUF tensor was not retained")?
             {
-                ResidentTensor::Hip(mapping) => mapping.gpu_ref(),
-                ResidentTensor::Cuda(copy) => copy.reference(0, view.byte_len),
+                ResidentTensor::Mapped(mapping) => mapping.gpu_ref(),
+                ResidentTensor::Device(copy) => device_view(copy, view.byte_len),
             },
         }
     }
@@ -286,6 +271,29 @@ impl Checkpoint {
 
     pub fn storage_byte_len(&self) -> usize {
         self.files.iter().map(|file| file.file.bytes.len()).sum()
+    }
+
+    pub(crate) fn weight_location(&self) -> &'static str {
+        let mut mapped = false;
+        let mut device = false;
+        for file in &self.files {
+            match &file.storage {
+                GpuStorage::Mapped(_) => mapped = true,
+                GpuStorage::Selected(tensors) => {
+                    for tensor in tensors.values() {
+                        match tensor {
+                            ResidentTensor::Mapped(_) => mapped = true,
+                            ResidentTensor::Device(_) => device = true,
+                        }
+                    }
+                }
+            }
+        }
+        match (mapped, device) {
+            (true, true) => "mapped and uploaded",
+            (true, false) => "mapped zero-copy",
+            _ => "copied to device memory",
+        }
     }
 
     pub fn file_count(&self) -> usize {
@@ -330,12 +338,22 @@ fn group_views(
     Ok(views)
 }
 
+fn device_view(copy: &MemOwn, len: usize) -> Result<MemRef<'_>> {
+    ensure!(
+        len as u64 <= copy.byte_len(),
+        "GGUF device view is out of bounds"
+    );
+    // SAFETY: the range lies in the live device allocation owned by copy.
+    Ok(unsafe { MemRef::from_raw_parts(copy.as_ptr(), len as u64, copy.dialect(), copy) })
+}
+
 fn prepare_selected(
     file: &GgufFile,
     views: Vec<TensorView>,
     dialect: GpuDialect,
+    placement: &mut WeightPlacement,
 ) -> Result<HashMap<usize, ResidentTensor>> {
-    let host_file = (dialect == GpuDialect::Hip && !views.is_empty())
+    let host_file = (placement.maps_host() && !views.is_empty())
         .then(|| File::open(&file.path))
         .transpose()?;
     views
@@ -343,11 +361,17 @@ fn prepare_selected(
         .map(|view| {
             let start = view.file_offset;
             let len = view.byte_len;
-            let tensor = if let Some(host_file) = &host_file {
-                ResidentTensor::Hip(MappedWeight::from_file(host_file, start, len)?)
-            } else {
-                ResidentTensor::Cuda(CudaDeviceCopy::new(&file.bytes[start..start + len])?)
-            };
+            if len != 0
+                && placement.maps_host()
+                && let Some(host_file) = &host_file
+                && let Some(mapping) = MappedWeight::from_file(host_file, start, len, placement)?
+            {
+                return Ok((start, ResidentTensor::Mapped(mapping)));
+            }
+            let tensor = ResidentTensor::Device(MemOwn::from_u8_slice(
+                &file.bytes[start..start + len],
+                dialect,
+            )?);
             Ok((start, tensor))
         })
         .collect()
@@ -994,25 +1018,40 @@ impl GgufFile {
             expected_dtype,
             spec.name
         );
-        let element_count = spec
+        self.payload_view(&spec.gguf_name, info, file_index)
+    }
+
+    fn device_views(&self, file_index: usize) -> Result<Vec<TensorView>> {
+        let mut views = self
+            .tensors
+            .iter()
+            .map(|(name, info)| self.payload_view(name, info, file_index))
+            .collect::<Result<Vec<_>>>()?;
+        // Upload sequentially. Views sharing an offset borrow the largest allocation there.
+        views.sort_unstable_by_key(|view| (view.file_offset, Reverse(view.byte_len)));
+        views.dedup_by_key(|view| view.file_offset);
+        Ok(views)
+    }
+
+    fn payload_view(&self, name: &str, info: &TensorInfo, file_index: usize) -> Result<TensorView> {
+        let element_count = info
             .shape
             .iter()
             .try_fold(1_usize, |count, &dimension| count.checked_mul(dimension))
-            .with_context(|| format!("tensor {} element count overflowed", spec.gguf_name))?;
+            .with_context(|| format!("tensor {name} element count overflowed"))?;
         let byte_len = element_count
             .checked_mul(info.dtype.element_size())
-            .with_context(|| format!("tensor {} byte count overflowed", spec.gguf_name))?;
+            .with_context(|| format!("tensor {name} byte count overflowed"))?;
         let file_offset = self
             .data_start
             .checked_add(info.relative_offset)
-            .with_context(|| format!("tensor {} file offset overflowed", spec.gguf_name))?;
+            .with_context(|| format!("tensor {name} file offset overflowed"))?;
         let end = file_offset
             .checked_add(byte_len)
-            .with_context(|| format!("tensor {} range overflowed", spec.gguf_name))?;
+            .with_context(|| format!("tensor {name} range overflowed"))?;
         ensure!(
             end <= self.bytes.len(),
-            "GGUF tensor {} range {file_offset}..{end} exceeds file length {}",
-            spec.gguf_name,
+            "GGUF tensor {name} range {file_offset}..{end} exceeds file length {}",
             self.bytes.len()
         );
         Ok(TensorView {
@@ -1021,275 +1060,6 @@ impl GgufFile {
             file_offset,
             byte_len,
         })
-    }
-}
-
-struct CudaDeviceCopy {
-    device_base: NonNull<c_void>,
-    byte_len: usize,
-    free: DeviceFree,
-    error_string: GetErrorString,
-    _library: Library,
-}
-
-impl CudaDeviceCopy {
-    fn new(bytes: &[u8]) -> Result<Self> {
-        ensure!(!bytes.is_empty(), "cannot copy an empty GGUF mapping");
-        let library = load_gpu_library(GpuDialect::Cuda)?;
-        let malloc: DeviceMalloc = load_symbol(&library, b"cudaMalloc\0")?;
-        let memcpy: DeviceMemcpy = load_symbol(&library, b"cudaMemcpy\0")?;
-        let free: DeviceFree = load_symbol(&library, b"cudaFree\0")?;
-        let error_string: GetErrorString = load_symbol(&library, b"cudaGetErrorString\0")?;
-
-        let mut device_base = std::ptr::null_mut();
-        // SAFETY: `device_base` is a valid output pointer and `bytes.len()` is
-        // the allocation size subsequently used for the copy.
-        let status = unsafe { malloc(&mut device_base, bytes.len()) };
-        if status != 0 {
-            bail!("cudaMalloc failed: {}", gpu_error(error_string, status));
-        }
-        let device_base =
-            NonNull::new(device_base).context("cudaMalloc returned a null pointer")?;
-
-        // SAFETY: the destination is the allocation above, and the source is a
-        // live host slice of exactly the copied length.
-        let status = unsafe {
-            memcpy(
-                device_base.as_ptr(),
-                bytes.as_ptr().cast(),
-                bytes.len(),
-                CUDA_MEMCPY_HOST_TO_DEVICE,
-            )
-        };
-        if status != 0 {
-            // SAFETY: this allocation was returned by cudaMalloc above.
-            unsafe { free(device_base.as_ptr()) };
-            bail!("cudaMemcpy failed: {}", gpu_error(error_string, status));
-        }
-
-        Ok(Self {
-            device_base,
-            byte_len: bytes.len(),
-            free,
-            error_string,
-            _library: library,
-        })
-    }
-
-    fn reference(&self, offset: usize, len: usize) -> Result<MemRef<'_>> {
-        ensure!(
-            offset
-                .checked_add(len)
-                .is_some_and(|end| end <= self.byte_len),
-            "CUDA GGUF tensor view out of bounds"
-        );
-        // SAFETY: the range lies in the live device allocation owned by self.
-        Ok(unsafe {
-            MemRef::from_raw_parts(
-                self.device_base.as_ptr().cast::<u8>().add(offset).cast(),
-                len as u64,
-                GpuDialect::Cuda,
-                self,
-            )
-        })
-    }
-}
-
-impl Drop for CudaDeviceCopy {
-    fn drop(&mut self) {
-        // Runtime calls synchronize before returning, so the allocation is no
-        // longer in use when the model is dropped.
-        let status = unsafe { (self.free)(self.device_base.as_ptr()) };
-        if status != 0 {
-            eprintln!(
-                "warning: cudaFree failed while dropping GGUF device memory: {}",
-                gpu_error(self.error_string, status)
-            );
-        }
-    }
-}
-
-pub(crate) struct GpuRegistration {
-    dialect: GpuDialect,
-    host_base: NonNull<c_void>,
-    byte_len: usize,
-    device_base: NonNull<c_void>,
-    unregister: HostUnregister,
-    error_string: GetErrorString,
-    _library: Library,
-}
-
-impl GpuRegistration {
-    pub(crate) fn reference<'a>(&'a self, offset: usize, len: usize) -> Result<MemRef<'a>> {
-        ensure!(
-            offset
-                .checked_add(len)
-                .is_some_and(|end| end <= self.byte_len),
-            "GPU mapping view out of bounds"
-        );
-        // SAFETY: callers validate ranges against the live backing mapping.
-        unsafe {
-            Ok(MemRef::from_raw_parts(
-                self.device_base.as_ptr().cast::<u8>().add(offset).cast(),
-                len as u64,
-                self.dialect,
-                self,
-            ))
-        }
-    }
-
-    pub(crate) fn new(bytes: &[u8], dialect: GpuDialect) -> Result<Self> {
-        ensure!(!bytes.is_empty(), "cannot register an empty GGUF mapping");
-        let library = load_gpu_library(dialect)?;
-        let (register_symbol, get_pointer_symbol, unregister_symbol, error_symbol) = match dialect {
-            GpuDialect::Hip => (
-                b"hipHostRegister\0".as_slice(),
-                b"hipHostGetDevicePointer\0".as_slice(),
-                b"hipHostUnregister\0".as_slice(),
-                b"hipGetErrorString\0".as_slice(),
-            ),
-            GpuDialect::Cuda => (
-                b"cudaHostRegister\0".as_slice(),
-                b"cudaHostGetDevicePointer\0".as_slice(),
-                b"cudaHostUnregister\0".as_slice(),
-                b"cudaGetErrorString\0".as_slice(),
-            ),
-        };
-        let register: HostRegister = load_symbol(&library, register_symbol)?;
-        let get_device_pointer: HostGetDevicePointer = load_symbol(&library, get_pointer_symbol)?;
-        let unregister: HostUnregister = load_symbol(&library, unregister_symbol)?;
-        let error_string: GetErrorString = load_symbol(&library, error_symbol)?;
-        let host_base = NonNull::new(bytes.as_ptr().cast_mut().cast::<c_void>())
-            .context("GGUF mmap returned a null pointer")?;
-        let flags = HOST_REGISTER_MAPPED
-            | match dialect {
-                GpuDialect::Hip => HIP_EXT_HOST_REGISTER_COARSE_GRAINED,
-                GpuDialect::Cuda => 0,
-            };
-        // SAFETY: the private mapping remains live in `Checkpoint` until it
-        // is unregistered, and the GPU runtime permits registering host memory.
-        let status = unsafe { register(host_base.as_ptr(), bytes.len(), flags) };
-        if status != 0 {
-            bail!(
-                "{}HostRegister failed: {}",
-                gpu_runtime_prefix(dialect),
-                gpu_error(error_string, status)
-            );
-        }
-
-        let mut device_base = std::ptr::null_mut();
-        // SAFETY: `host_base` was successfully registered immediately above.
-        let status = unsafe { get_device_pointer(&mut device_base, host_base.as_ptr(), 0) };
-        if status != 0 {
-            // SAFETY: registration succeeded and must be undone on this error path.
-            unsafe { unregister(host_base.as_ptr()) };
-            bail!(
-                "{}HostGetDevicePointer failed: {}",
-                gpu_runtime_prefix(dialect),
-                gpu_error(error_string, status)
-            );
-        }
-        let Some(device_base) = NonNull::new(device_base) else {
-            // SAFETY: registration succeeded and must be undone on this error path.
-            unsafe { unregister(host_base.as_ptr()) };
-            bail!(
-                "{}HostGetDevicePointer returned a null pointer",
-                gpu_runtime_prefix(dialect)
-            );
-        };
-
-        Ok(Self {
-            dialect,
-            host_base,
-            byte_len: bytes.len(),
-            device_base,
-            unregister,
-            error_string,
-            _library: library,
-        })
-    }
-}
-
-impl Drop for GpuRegistration {
-    fn drop(&mut self) {
-        // All current Runtime calls synchronize before returning, so no kernel
-        // may still be reading the mapping when the model is dropped.
-        let status = unsafe { (self.unregister)(self.host_base.as_ptr()) };
-        if status != 0 {
-            eprintln!(
-                "warning: {}HostUnregister failed while dropping GGUF mapping: {}",
-                gpu_runtime_prefix(self.dialect),
-                gpu_error(self.error_string, status)
-            );
-        }
-    }
-}
-
-fn load_gpu_library(dialect: GpuDialect) -> Result<Library> {
-    let (library_name, variables, library_dirs): (&str, &[&str], &[&str]) = match dialect {
-        GpuDialect::Hip => ("libamdhip64.so", &["ROCM_PATH", "HIP_PATH"], &["lib"]),
-        GpuDialect::Cuda => (
-            "libcudart.so",
-            &["CUDA_PATH", "CUDA_HOME"],
-            &["lib64", "lib"],
-        ),
-    };
-    let mut paths = vec![PathBuf::from(library_name)];
-    for variable in variables {
-        if let Some(root) = env::var_os(variable) {
-            for directory in library_dirs {
-                let path = PathBuf::from(&root).join(directory).join(library_name);
-                if !paths.contains(&path) {
-                    paths.push(path);
-                }
-            }
-        }
-    }
-
-    let mut errors = Vec::new();
-    for path in &paths {
-        // SAFETY: this is the official GPU runtime library, and every resolved
-        // symbol is invoked with its documented ABI below.
-        match unsafe { Library::new(path) } {
-            Ok(library) => return Ok(library),
-            Err(error) => errors.push(format!("{}: {error}", path.display())),
-        }
-    }
-    bail!(
-        "failed to load {dialect:?} runtime library ({})",
-        errors.join(", ")
-    )
-}
-
-fn gpu_runtime_prefix(dialect: GpuDialect) -> &'static str {
-    match dialect {
-        GpuDialect::Hip => "hip",
-        GpuDialect::Cuda => "cuda",
-    }
-}
-
-fn load_symbol<T: Copy>(library: &Library, symbol: &'static [u8]) -> Result<T> {
-    // SAFETY: callers request the exact documented GPU function signature.
-    let loaded: Symbol<'_, T> = unsafe { library.get(symbol) }.with_context(|| {
-        format!(
-            "failed to resolve GPU runtime symbol {}",
-            String::from_utf8_lossy(symbol).trim_end_matches('\0')
-        )
-    })?;
-    Ok(*loaded)
-}
-
-fn gpu_error(error_string: GetErrorString, status: c_int) -> String {
-    // SAFETY: GPU runtimes return a static NUL-terminated string for an error code.
-    let pointer = unsafe { error_string(status) };
-    if pointer.is_null() {
-        format!("status {status}")
-    } else {
-        // SAFETY: checked non-null and guaranteed NUL-terminated by the runtime.
-        format!(
-            "{} (status {status})",
-            unsafe { CStr::from_ptr(pointer) }.to_string_lossy()
-        )
     }
 }
 
@@ -1791,7 +1561,7 @@ mod tests {
     }
 
     #[test]
-    fn gguf_prefix_selects_globals_and_retained_tensors_across_shards() -> Result<()> {
+    fn gguf_full_and_prefix_tensor_ranges_across_shards() -> Result<()> {
         let mut full = ModelConfig::qwen3_0_6b();
         full.num_layers = 2;
         full.num_nextn_layers = 1;
@@ -1820,7 +1590,7 @@ mod tests {
             push_u32(&mut bytes, GGUF_VERSION);
             push_u64(&mut bytes, specs.len() as u64);
             push_u64(&mut bytes, 0);
-            let mut offset = 0;
+            let mut payload = Vec::new();
             for spec in specs {
                 push_string(&mut bytes, &spec.gguf_name);
                 push_u32(&mut bytes, spec.shape.len() as u32);
@@ -1833,10 +1603,12 @@ mod tests {
                     (30, 2)
                 };
                 push_u32(&mut bytes, dtype);
-                push_u64(&mut bytes, offset as u64);
-                offset += (spec.element_count() * size).next_multiple_of(DEFAULT_ALIGNMENT);
+                push_u64(&mut bytes, payload.len() as u64);
+                payload.resize(payload.len() + spec.element_count() * size, 0x7f);
+                payload.resize(payload.len().next_multiple_of(DEFAULT_ALIGNMENT), 0);
             }
-            bytes.resize(bytes.len().next_multiple_of(DEFAULT_ALIGNMENT) + offset, 0);
+            bytes.resize(bytes.len().next_multiple_of(DEFAULT_ALIGNMENT), 0);
+            bytes.extend(payload);
             fs::write(path, bytes)?;
             Ok(())
         };
@@ -1850,12 +1622,12 @@ mod tests {
             .partition::<Vec<_>, _>(|spec| spec.gguf_name.starts_with("blk.0."));
         write_shard(&paths[0], &first)?;
         write_shard(&paths[1], &second)?;
-        let result = open_gguf_files(&paths[0])
-            .and_then(|files| select_prefix_views(&files, &full, &weight_specs(&prefix)?));
+        let files = open_gguf_files(&paths[0]);
         for path in paths {
             fs::remove_file(path)?;
         }
-        let (selected, views) = result?;
+        let files = files?;
+        let (selected, views) = select_prefix_views(&files, &full, &weight_specs(&prefix)?)?;
         assert_eq!(selected["token_embd.weight"], 1);
         assert_eq!(selected["output_norm.weight"], 1);
         assert_eq!(selected["blk.0.attn_q.weight"], 0);
@@ -1865,6 +1637,20 @@ mod tests {
                 .all(|name| !name.starts_with("blk.1.") && !name.starts_with("blk.2."))
         );
         assert_eq!(views.iter().map(Vec::len).sum::<usize>(), selected.len());
+
+        for (file_index, (file, specs)) in files.iter().zip([first, second]).enumerate() {
+            let views = file.device_views(file_index)?;
+            assert_eq!(views.len(), specs.len());
+            for (view, spec) in views.iter().zip(specs) {
+                let expected = file.tensor_view(spec, file_index)?;
+                assert_eq!(
+                    (view.file_index, view.file_offset, view.byte_len),
+                    (expected.file_index, expected.file_offset, expected.byte_len)
+                );
+                let payload = &file.bytes[view.file_offset..view.file_offset + view.byte_len];
+                assert!(payload.iter().all(|&byte| byte == 0x7f));
+            }
+        }
         Ok(())
     }
 

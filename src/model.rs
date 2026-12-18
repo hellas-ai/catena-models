@@ -16,6 +16,7 @@ use crate::{
     lfm3_checkpoint::Lfm3Weights,
     qwen_checkpoint::QwenWeights,
     spec::{ModelArchitecture, ModelConfig, TensorSpec, weight_specs},
+    weights::startup_timing,
 };
 
 /// Loaded text-model runtime and GPU-visible checkpoint weights.
@@ -67,10 +68,12 @@ impl ModelWeights {
         specs: &[TensorSpec],
         dialect: GpuDialect,
     ) -> Result<(Self, usize)> {
+        let start = std::time::Instant::now();
         let checkpoint = match full {
             Some(full) => Checkpoint::open_prefix(path, full, specs, dialect)?,
             None => Checkpoint::open_with_dialect(path, config, dialect)?,
         };
+        startup_timing("GGUF checkpoint preparation", start);
         let mut views = Vec::with_capacity(specs.len());
         let mut mapped_bf16_bytes = 0_usize;
         let mut mapped_f32_bytes = 0_usize;
@@ -88,10 +91,7 @@ impl ModelWeights {
             }
             views.push(view);
         }
-        let weight_location = match dialect {
-            GpuDialect::Hip => "mapped zero-copy",
-            GpuDialect::Cuda => "copied to device memory",
-        };
+        let weight_location = checkpoint.weight_location();
         eprintln!(
             "loaded {} GGUF file(s), {:.2} GiB total; {:.2} GiB BF16 and {:.2} MiB F32 {weight_location} in native storage",
             checkpoint.file_count(),
