@@ -148,20 +148,20 @@ fn checkpoint_stages_match_reference() -> Result<()> {
             &format!("(def program stdlib.lfm3-audio.{entry} :"),
         );
     }
-    // The step wrapper is not a stage; unexported, it is not compiled.
-    let source = source
-        .replace(
-            &format!("(def program {} :", setup::STEP),
-            "(def program stdlib.lfm3-audio.unused-step :",
-        )
-        .replace(
-            "(def program stdlib.lfm3-audio.encode :",
-            "(def program lfm3-audio.encode :",
-        )
-        .replace(
-            "(def program stdlib.lfm3-audio.depth-logits :",
-            "(def program lfm3-audio.depth-logits :",
+    // These entry points are also called internally. Rename their callers
+    // with the definitions so the complete graph still resolves.
+    for name in ["encode", "depth-logits"] {
+        source = source.replace(
+            &format!("stdlib.lfm3-audio.{name} "),
+            &format!("lfm3-audio.{name} "),
         );
+    }
+    for entry in [setup::STEP, stream::STREAM] {
+        source = source.replace(
+            &format!("(def program {entry} :"),
+            &format!("(def program stdlib.unused-{entry} :"),
+        );
+    }
     let program = local.load(&Program {
         source,
         setup: voice.program.setup.clone(),
