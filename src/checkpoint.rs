@@ -13,7 +13,7 @@ use memmap2::{Mmap, MmapOptions};
 
 use crate::{
     spec::{ModelArchitecture, ModelConfig, TensorSpec, WeightDtype, weight_specs},
-    weight_storage::{GpuRegistration, MappedWeight, prefer_mapped_weights},
+    weight_storage::{GpuRegistration, MappedWeight, WeightPlacement},
 };
 
 const GGUF_MAGIC: u32 = 0x4655_4747;
@@ -151,13 +151,15 @@ impl Checkpoint {
         views: Vec<Vec<TensorView>>,
         dialect: GpuDialect,
     ) -> Result<Self> {
+        let mut placement = WeightPlacement::new(dialect)?;
         let files = files
             .into_iter()
             .zip(views)
             .map(|(file, views)| {
-                let resident = prepare_selected(&file, views, dialect).with_context(|| {
-                    format!("preparing retained tensors from {}", file.path.display())
-                })?;
+                let resident = prepare_selected(&file, views, dialect, &mut placement)
+                    .with_context(|| {
+                        format!("preparing retained tensors from {}", file.path.display())
+                    })?;
                 Ok(GpuGgufFile {
                     storage: GpuStorage::Selected(resident),
                     file,
@@ -179,20 +181,14 @@ impl Checkpoint {
     ) -> Result<Self> {
         let files = open_gguf_files(path.as_ref())?;
         let tensor_files = validate_files(&files, specs, config, auxiliary_prefixes)?;
-        let mapped = prefer_mapped_weights(dialect)?;
+        let mut placement = WeightPlacement::new(dialect)?;
         let gpu_files = files
             .into_iter()
             .map(|file| {
-                let storage = if mapped {
-                    // SAFETY: GpuGgufFile drops the registration before the mapping.
-                    unsafe { GpuRegistration::new(&file.bytes, dialect) }
-                        .map(GpuStorage::Mapped)
-                        .with_context(|| {
-                            format!(
-                                "failed to register GGUF {} with {dialect:?}",
-                                file.path.display()
-                            )
-                        })?
+                // SAFETY: GpuGgufFile drops the registration before the mapping.
+                let registration = unsafe { placement.register(&file.bytes) };
+                let storage = if let Some(registration) = registration {
+                    GpuStorage::Mapped(registration)
                 } else {
                     MemOwn::from_u8_slice(&file.bytes, dialect)
                         .map(GpuStorage::Device)
@@ -276,6 +272,30 @@ impl Checkpoint {
         self.files.iter().map(|file| file.file.bytes.len()).sum()
     }
 
+    pub(crate) fn weight_location(&self) -> &'static str {
+        let mut mapped = false;
+        let mut device = false;
+        for file in &self.files {
+            match &file.storage {
+                GpuStorage::Mapped(_) => mapped = true,
+                GpuStorage::Device(_) => device = true,
+                GpuStorage::Selected(tensors) => {
+                    for tensor in tensors.values() {
+                        match tensor {
+                            ResidentTensor::Mapped(_) => mapped = true,
+                            ResidentTensor::Device(_) => device = true,
+                        }
+                    }
+                }
+            }
+        }
+        match (mapped, device) {
+            (true, true) => "mapped and uploaded",
+            (true, false) => "mapped zero-copy",
+            _ => "copied to device memory",
+        }
+    }
+
     pub fn file_count(&self) -> usize {
         self.files.len()
     }
@@ -340,8 +360,9 @@ fn prepare_selected(
     file: &GgufFile,
     views: Vec<TensorView>,
     dialect: GpuDialect,
+    placement: &mut WeightPlacement,
 ) -> Result<HashMap<usize, ResidentTensor>> {
-    let host_file = (prefer_mapped_weights(dialect)? && !views.is_empty())
+    let host_file = (placement.maps_host() && !views.is_empty())
         .then(|| File::open(&file.path))
         .transpose()?;
     views
@@ -349,15 +370,17 @@ fn prepare_selected(
         .map(|view| {
             let start = view.file_offset;
             let len = view.byte_len;
-            let tensor = if let Some(host_file) = &host_file {
-                ResidentTensor::Mapped(MappedWeight::from_file(host_file, start, len, dialect)?)
-            } else {
-                ensure!(len != 0, "cannot copy an empty GGUF mapping");
-                ResidentTensor::Device(MemOwn::from_u8_slice(
-                    &file.bytes[start..start + len],
-                    dialect,
-                )?)
-            };
+            if placement.maps_host()
+                && let Some(host_file) = &host_file
+                && let Some(mapping) = MappedWeight::from_file(host_file, start, len, placement)?
+            {
+                return Ok((start, ResidentTensor::Mapped(mapping)));
+            }
+            ensure!(len != 0, "cannot copy an empty GGUF mapping");
+            let tensor = ResidentTensor::Device(MemOwn::from_u8_slice(
+                &file.bytes[start..start + len],
+                dialect,
+            )?);
             Ok((start, tensor))
         })
         .collect()

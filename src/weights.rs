@@ -1,7 +1,7 @@
 //! Validated, mmap-backed weights with GPU borrows tied to their storage.
 use crate::{
     checkpoint::{GgufDtype, parse_gguf},
-    weight_storage::{GpuRegistration, MappedWeight, prefer_mapped_weights},
+    weight_storage::{GpuRegistration, MappedWeight, WeightPlacement},
 };
 use anyhow::{Context, Result, bail, ensure};
 use catena_lang::{
@@ -69,6 +69,7 @@ pub struct Weights {
     converted: BTreeMap<String, MemOwn>,
     mapped: BTreeMap<String, MappedWeight>,
     map_whole_shards: bool,
+    placement: Option<WeightPlacement>,
 }
 
 pub(crate) struct GgufBinding {
@@ -170,6 +171,7 @@ impl Weights {
             converted: BTreeMap::new(),
             mapped: BTreeMap::new(),
             map_whole_shards: true,
+            placement: None,
         })
     }
 
@@ -263,6 +265,7 @@ impl Weights {
             converted: BTreeMap::new(),
             mapped: BTreeMap::new(),
             map_whole_shards: false,
+            placement: None,
         })
     }
     pub fn validate(&self, name: &str, shape: &[usize]) -> Result<()> {
@@ -366,19 +369,11 @@ impl Weights {
         if f32_storage {
             self.converted
                 .insert(name.to_owned(), runtime.mem_f32(&self.host_f32(name)?)?);
-        } else if t.dtype != Dtype::BF16
-            || !prefer_mapped_weights(runtime.dialect())?
-            || t.offset % 2 != 0
-        {
+        } else if t.dtype == Dtype::BF16 && t.offset % 2 == 0 {
+            self.prepare_aligned_bf16(runtime, name, self.map_whole_shards)?;
+        } else {
             self.converted
                 .insert(name.to_owned(), runtime.mem_u16(&self.host_bf16(name)?)?);
-        } else if !self.map_whole_shards {
-            self.prepare_bf16_mapping(name, runtime.dialect())?;
-        } else if self.shards[t.file].registration.is_none() {
-            let shard = &mut self.shards[t.file];
-            // SAFETY: the shard drops its registration before the mapping.
-            shard.registration =
-                Some(unsafe { GpuRegistration::new(&shard.bytes, runtime.dialect())? });
         }
         Ok(())
     }
@@ -394,16 +389,46 @@ impl Weights {
         for shard in &mut self.shards {
             shard.registration = None;
         }
+        self.placement = None;
     }
-    /// Map only the tensor's pages so unused or repacked tensors stay pageable.
-    pub(crate) fn prepare_bf16_mapping(&mut self, name: &str, dialect: GpuDialect) -> Result<()> {
+    pub(crate) fn placement(&mut self, dialect: GpuDialect) -> Result<&mut WeightPlacement> {
+        if self.placement.is_none() {
+            self.placement = Some(WeightPlacement::new(dialect)?);
+        }
+        Ok(self.placement.as_mut().unwrap())
+    }
+
+    pub(crate) fn prepare_aligned_bf16(
+        &mut self,
+        runtime: &Runtime,
+        name: &str,
+        whole_shard: bool,
+    ) -> Result<()> {
         let t = &self.tensors[name];
         ensure!(
             t.dtype == Dtype::BF16 && t.offset % 2 == 0,
             "{name}: expected aligned BF16"
         );
-        let mapping = MappedWeight::from_file(&self.shards[t.file].file, t.offset, t.len, dialect)?;
-        self.mapped.insert(name.to_owned(), mapping);
+        let (file, offset, len) = (t.file, t.offset, t.len);
+        self.placement(runtime.dialect())?;
+        let placement = self.placement.as_mut().unwrap();
+        let shard = &mut self.shards[file];
+        if whole_shard {
+            if shard.registration.is_none() {
+                // SAFETY: the shard drops its registration before the backing mapping.
+                shard.registration = unsafe { placement.register(&shard.bytes) };
+            }
+            if shard.registration.is_some() {
+                return Ok(());
+            }
+        } else if placement.maps_host()
+            && let Some(mapping) = MappedWeight::from_file(&shard.file, offset, len, placement)?
+        {
+            self.mapped.insert(name.to_owned(), mapping);
+            return Ok(());
+        }
+        self.converted
+            .insert(name.to_owned(), runtime.mem_u16(&self.host_bf16(name)?)?);
         Ok(())
     }
     pub fn gpu_ref(&self, name: &str) -> Result<MemRef<'_>> {

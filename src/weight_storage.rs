@@ -16,22 +16,115 @@ const HOST_REGISTER_MAPPED: c_uint = 0x2;
 // AMD-specific: immutable weights need only kernel-boundary coherence and can
 // use the cache-friendly coarse-grained mapping.
 const HIP_EXT_HOST_REGISTER_COARSE_GRAINED: c_uint = 0x8;
+const CUDA_HOST_REGISTER_READ_ONLY: c_uint = 0x8;
 
+// Device attribute values from the HIP and CUDA runtime headers.
+const HIP_INTEGRATED: c_int = 16;
+const HIP_CAN_MAP_HOST_MEMORY: c_int = 3;
+const HIP_HOST_REGISTER_SUPPORTED: c_int = 90;
+const CUDA_INTEGRATED: c_int = 18;
+const CUDA_CAN_MAP_HOST_MEMORY: c_int = 19;
+const CUDA_HOST_REGISTER_SUPPORTED: c_int = 99;
+const CUDA_HOST_PAGE_TABLES: c_int = 100;
+const CUDA_READ_ONLY_REGISTRATION: c_int = 113;
+
+type GetDevice = unsafe extern "C" fn(*mut c_int) -> c_int;
+type GetDeviceAttribute = unsafe extern "C" fn(*mut c_int, c_int, c_int) -> c_int;
 type HostRegister = unsafe extern "C" fn(*mut c_void, usize, c_uint) -> c_int;
 type HostGetDevicePointer = unsafe extern "C" fn(*mut *mut c_void, *mut c_void, c_uint) -> c_int;
 type HostUnregister = unsafe extern "C" fn(*mut c_void) -> c_int;
 type GetErrorString = unsafe extern "C" fn(c_int) -> *const c_char;
 
-/// Default placement for weights eligible for direct mapping.
-pub(crate) fn prefer_mapped_weights(dialect: GpuDialect) -> Result<bool> {
-    static PLACEMENT: OnceLock<Option<OsString>> = OnceLock::new();
-    const VARIABLE: &str = "CATENA_WEIGHT_PLACEMENT";
+pub(crate) struct WeightPlacement {
+    dialect: GpuDialect,
+    mapping_flags: Option<c_uint>,
+}
 
-    match PLACEMENT.get_or_init(|| env::var_os(VARIABLE)).as_deref() {
-        None => Ok(dialect == GpuDialect::Hip),
-        Some(value) if value == "auto" => Ok(dialect == GpuDialect::Hip),
-        Some(value) if value == "device" => Ok(false),
-        Some(value) => bail!("invalid {VARIABLE} value {value:?}, expected auto or device"),
+impl WeightPlacement {
+    pub(crate) fn new(dialect: GpuDialect) -> Result<Self> {
+        static PLACEMENT: OnceLock<Option<OsString>> = OnceLock::new();
+        const VARIABLE: &str = "CATENA_WEIGHT_PLACEMENT";
+
+        let mapping_flags = match PLACEMENT.get_or_init(|| env::var_os(VARIABLE)).as_deref() {
+            Some(value) if value == "device" => None,
+            Some(value) if value != "auto" => {
+                bail!("invalid {VARIABLE} value {value:?}, expected auto or device")
+            }
+            _ => detected_mapping_flags(dialect),
+        };
+        Ok(Self {
+            dialect,
+            mapping_flags,
+        })
+    }
+
+    pub(crate) fn maps_host(&self) -> bool {
+        self.mapping_flags.is_some()
+    }
+
+    /// # Safety
+    ///
+    /// Keep the mapping live and immutable until the registration is dropped.
+    pub(crate) unsafe fn register(&mut self, bytes: &Mmap) -> Option<GpuRegistration> {
+        let flags = self.mapping_flags?;
+        // SAFETY: the caller keeps the backing mapping alive.
+        match unsafe { GpuRegistration::new(bytes, self.dialect, flags) } {
+            Ok(registration) => Some(registration),
+            Err(error) => {
+                eprintln!("weight mapping failed, uploading remaining weights: {error:#}");
+                self.mapping_flags = None;
+                None
+            }
+        }
+    }
+}
+
+fn detected_mapping_flags(dialect: GpuDialect) -> Option<c_uint> {
+    let library = load_gpu_library(dialect).ok()?;
+    let (get_device, get_attribute): (GetDevice, GetDeviceAttribute) = match dialect {
+        GpuDialect::Hip => (
+            load_symbol(&library, b"hipGetDevice\0").ok()?,
+            load_symbol(&library, b"hipDeviceGetAttribute\0").ok()?,
+        ),
+        GpuDialect::Cuda => (
+            load_symbol(&library, b"cudaGetDevice\0").ok()?,
+            load_symbol(&library, b"cudaDeviceGetAttribute\0").ok()?,
+        ),
+    };
+    let mut device = 0;
+    // SAFETY: the runtime writes a device ordinal to device.
+    if unsafe { get_device(&mut device) } != 0 {
+        return None;
+    }
+    mapping_flags(dialect, |attribute| {
+        let mut value = 0;
+        // SAFETY: attribute comes from the matching runtime enum and value is writable.
+        unsafe { get_attribute(&mut value, attribute, device) == 0 && value == 1 }
+    })
+}
+
+fn mapping_flags(dialect: GpuDialect, has_attribute: impl Fn(c_int) -> bool) -> Option<c_uint> {
+    let (integrated, can_map, can_register) = match dialect {
+        GpuDialect::Hip => (
+            HIP_INTEGRATED,
+            HIP_CAN_MAP_HOST_MEMORY,
+            HIP_HOST_REGISTER_SUPPORTED,
+        ),
+        GpuDialect::Cuda => (
+            CUDA_INTEGRATED,
+            CUDA_CAN_MAP_HOST_MEMORY,
+            CUDA_HOST_REGISTER_SUPPORTED,
+        ),
+    };
+    if !(has_attribute(integrated) && has_attribute(can_map) && has_attribute(can_register)) {
+        return None;
+    }
+    match dialect {
+        GpuDialect::Hip => Some(HOST_REGISTER_MAPPED | HIP_EXT_HOST_REGISTER_COARSE_GRAINED),
+        GpuDialect::Cuda if has_attribute(CUDA_READ_ONLY_REGISTRATION) => {
+            Some(HOST_REGISTER_MAPPED | CUDA_HOST_REGISTER_READ_ONLY)
+        }
+        GpuDialect::Cuda => has_attribute(CUDA_HOST_PAGE_TABLES).then_some(HOST_REGISTER_MAPPED),
     }
 }
 
@@ -48,8 +141,8 @@ impl MappedWeight {
         file: &File,
         offset: usize,
         len: usize,
-        dialect: GpuDialect,
-    ) -> Result<Self> {
+        placement: &mut WeightPlacement,
+    ) -> Result<Option<Self>> {
         // SAFETY: sysconf with _SC_PAGESIZE has no pointer arguments.
         let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
         ensure!(page_size > 0, "could not determine the host page size");
@@ -61,12 +154,19 @@ impl MappedWeight {
                 .len(within_page + len)
                 .map(file)?
         };
-        Self::new(bytes, within_page, len, dialect)
+        Ok(Self::new(bytes, within_page, len, placement).ok())
     }
 
-    pub(crate) fn new(bytes: Mmap, offset: usize, len: usize, dialect: GpuDialect) -> Result<Self> {
+    pub(crate) fn new(
+        bytes: Mmap,
+        offset: usize,
+        len: usize,
+        placement: &mut WeightPlacement,
+    ) -> std::result::Result<Self, Mmap> {
         // SAFETY: the owner keeps bytes alive until after registration is dropped.
-        let registration = unsafe { GpuRegistration::new(&bytes, dialect)? };
+        let Some(registration) = (unsafe { placement.register(&bytes) }) else {
+            return Err(bytes);
+        };
         Ok(Self {
             registration,
             _bytes: bytes,
@@ -112,7 +212,7 @@ impl GpuRegistration {
     /// # Safety
     ///
     /// The mapping must remain live and immutable until the registration is dropped.
-    pub(crate) unsafe fn new(bytes: &Mmap, dialect: GpuDialect) -> Result<Self> {
+    unsafe fn new(bytes: &Mmap, dialect: GpuDialect, flags: c_uint) -> Result<Self> {
         ensure!(!bytes.is_empty(), "cannot register an empty weight mapping");
         let library = load_gpu_library(dialect)?;
         let (register_symbol, get_pointer_symbol, unregister_symbol, error_symbol) = match dialect {
@@ -135,11 +235,6 @@ impl GpuRegistration {
         let error_string: GetErrorString = load_symbol(&library, error_symbol)?;
         let host_base = NonNull::new(bytes.as_ptr().cast_mut().cast::<c_void>())
             .context("weight mmap returned a null pointer")?;
-        let flags = HOST_REGISTER_MAPPED
-            | match dialect {
-                GpuDialect::Hip => HIP_EXT_HOST_REGISTER_COARSE_GRAINED,
-                GpuDialect::Cuda => 0,
-            };
         // SAFETY: the caller keeps the mapping alive until it is unregistered.
         let status = unsafe { register(host_base.as_ptr(), bytes.len(), flags) };
         if status != 0 {
@@ -263,5 +358,67 @@ fn gpu_error(error_string: GetErrorString, status: c_int) -> String {
             "{} (status {status})",
             unsafe { CStr::from_ptr(pointer) }.to_string_lossy()
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_registration_disables_mapping_for_the_rest_of_the_load() -> Result<()> {
+        let mut placement = WeightPlacement {
+            dialect: GpuDialect::Hip,
+            mapping_flags: Some(HOST_REGISTER_MAPPED),
+        };
+        let empty = memmap2::MmapMut::map_anon(0)?.make_read_only()?;
+        // The empty range fails validation before any GPU call.
+        // SAFETY: the mapping stays live through the registration attempt.
+        assert!(unsafe { placement.register(&empty) }.is_none());
+        assert!(!placement.maps_host());
+        Ok(())
+    }
+
+    #[test]
+    fn mapping_requires_integrated_memory_and_read_only_registration_support() {
+        let flags = |dialect, supported: &[c_int]| {
+            mapping_flags(dialect, |attribute| supported.contains(&attribute))
+        };
+        assert_eq!(
+            flags(
+                GpuDialect::Hip,
+                &[HIP_CAN_MAP_HOST_MEMORY, HIP_HOST_REGISTER_SUPPORTED]
+            ),
+            None
+        );
+        assert_eq!(
+            flags(GpuDialect::Hip, &[HIP_INTEGRATED, HIP_CAN_MAP_HOST_MEMORY]),
+            None
+        );
+        assert_eq!(
+            flags(
+                GpuDialect::Hip,
+                &[
+                    HIP_INTEGRATED,
+                    HIP_CAN_MAP_HOST_MEMORY,
+                    HIP_HOST_REGISTER_SUPPORTED
+                ]
+            ),
+            Some(HOST_REGISTER_MAPPED | HIP_EXT_HOST_REGISTER_COARSE_GRAINED)
+        );
+
+        let mut cuda = vec![
+            CUDA_INTEGRATED,
+            CUDA_CAN_MAP_HOST_MEMORY,
+            CUDA_HOST_REGISTER_SUPPORTED,
+        ];
+        assert_eq!(flags(GpuDialect::Cuda, &cuda), None);
+        cuda.push(CUDA_HOST_PAGE_TABLES);
+        assert_eq!(flags(GpuDialect::Cuda, &cuda), Some(HOST_REGISTER_MAPPED));
+        cuda.push(CUDA_READ_ONLY_REGISTRATION);
+        assert_eq!(
+            flags(GpuDialect::Cuda, &cuda),
+            Some(HOST_REGISTER_MAPPED | CUDA_HOST_REGISTER_READ_ONLY)
+        );
     }
 }

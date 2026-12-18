@@ -16,7 +16,6 @@ use crate::{
     lfm3_checkpoint::Lfm3Weights,
     qwen_checkpoint::QwenWeights,
     spec::{ModelArchitecture, ModelConfig, TensorSpec, weight_specs},
-    weight_storage::prefer_mapped_weights,
     weights::startup_timing,
 };
 
@@ -92,11 +91,7 @@ impl ModelWeights {
             }
             views.push(view);
         }
-        let weight_location = if prefer_mapped_weights(dialect)? {
-            "mapped zero-copy"
-        } else {
-            "copied to device memory"
-        };
+        let weight_location = checkpoint.weight_location();
         eprintln!(
             "loaded {} GGUF file(s), {:.2} GiB total; {:.2} GiB BF16 and {:.2} MiB F32 {weight_location} in native storage",
             checkpoint.file_count(),

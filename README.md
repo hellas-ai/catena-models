@@ -32,8 +32,9 @@ CATENA_GPU_DIALECT=cuda cargo run -r --bin whisper-asr -- speech.wav
 ```
 
 Set `CATENA_WEIGHT_PLACEMENT=device` to upload weights to GPU memory, including
-on discrete HIP GPUs. The default `auto` keeps host mappings for eligible HIP
-weights and uploads weights on CUDA.
+on integrated GPUs. The default `auto` maps eligible weights when the active
+HIP or CUDA device reports integrated memory and supports host registration.
+Discrete GPUs, unknown devices, and unsupported mappings use device uploads.
 
 ## Qwen text and images
 
@@ -58,7 +59,8 @@ cargo run -r -- --model Qwen/Qwen4-35B-A3B --num-layers 10 \
 ```
 
 Qwen4-35B-A3B uses the Hub BF16 safetensors checkpoint for text and still images.
-On HIP, the loader maps the model weights into GPU-accessible host memory.
+On integrated GPUs that support host registration, the default loader maps
+eligible weights into GPU-accessible host memory.
 The 38.15 GiB n-gram table stays in pageable host mappings and each batch
 uploads only the rows it uses. The 10-layer prefix exercises DeltaNet,
 per-layer n-gram embeddings, sparse-attention layers, and MoE. Omit
