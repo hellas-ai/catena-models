@@ -21,5 +21,6 @@ pub mod tokenizer;
 pub mod tts;
 pub mod vision;
 mod wav;
+mod weight_storage;
 pub mod weights;
 pub mod whisper;

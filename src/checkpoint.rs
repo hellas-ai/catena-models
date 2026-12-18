@@ -1,39 +1,24 @@
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
-    env,
-    ffi::{CStr, c_char, c_int, c_uint, c_void},
     fs::{self, File},
     path::{Path, PathBuf},
-    ptr::NonNull,
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use catena_lang::{codegen::GpuDialect, runtime::MemRef};
-use libloading::{Library, Symbol};
+use catena_lang::{
+    codegen::GpuDialect,
+    runtime::{MemOwn, MemRef},
+};
 use memmap2::{Mmap, MmapOptions};
 
 use crate::{
     spec::{ModelArchitecture, ModelConfig, TensorSpec, WeightDtype, weight_specs},
-    weights::MappedWeight,
+    weight_storage::{GpuRegistration, MappedWeight, prefer_mapped_weights},
 };
 
 const GGUF_MAGIC: u32 = 0x4655_4747;
 const GGUF_VERSION: u32 = 3;
 const DEFAULT_ALIGNMENT: usize = 32;
-const HOST_REGISTER_MAPPED: c_uint = 0x2;
-// AMD-specific: immutable weights need only kernel-boundary coherence and can
-// use the cache-friendly coarse-grained mapping.
-const HIP_EXT_HOST_REGISTER_COARSE_GRAINED: c_uint = 0x8;
-
-type HostRegister = unsafe extern "C" fn(*mut c_void, usize, c_uint) -> c_int;
-type HostGetDevicePointer = unsafe extern "C" fn(*mut *mut c_void, *mut c_void, c_uint) -> c_int;
-type HostUnregister = unsafe extern "C" fn(*mut c_void) -> c_int;
-type DeviceMalloc = unsafe extern "C" fn(*mut *mut c_void, usize) -> c_int;
-type DeviceMemcpy = unsafe extern "C" fn(*mut c_void, *const c_void, usize, c_int) -> c_int;
-type DeviceFree = unsafe extern "C" fn(*mut c_void) -> c_int;
-type GetErrorString = unsafe extern "C" fn(c_int) -> *const c_char;
-
-const CUDA_MEMCPY_HOST_TO_DEVICE: c_int = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GgufDtype {
@@ -110,14 +95,14 @@ struct GpuGgufFile {
 }
 
 enum GpuStorage {
-    HostMapped(GpuRegistration),
-    CudaDevice(CudaDeviceCopy),
+    Mapped(GpuRegistration),
+    Device(MemOwn),
     Selected(HashMap<usize, ResidentTensor>),
 }
 
 enum ResidentTensor {
-    Hip(MappedWeight),
-    Cuda(CudaDeviceCopy),
+    Mapped(MappedWeight),
+    Device(MemOwn),
 }
 
 impl Checkpoint {
@@ -194,26 +179,29 @@ impl Checkpoint {
     ) -> Result<Self> {
         let files = open_gguf_files(path.as_ref())?;
         let tensor_files = validate_files(&files, specs, config, auxiliary_prefixes)?;
+        let mapped = prefer_mapped_weights(dialect)?;
         let gpu_files = files
             .into_iter()
             .map(|file| {
-                let storage = match dialect {
-                    GpuDialect::Hip => GpuRegistration::new(&file.bytes, dialect)
-                        .map(GpuStorage::HostMapped)
+                let storage = if mapped {
+                    // SAFETY: GpuGgufFile drops the registration before the mapping.
+                    unsafe { GpuRegistration::new(&file.bytes, dialect) }
+                        .map(GpuStorage::Mapped)
                         .with_context(|| {
                             format!(
                                 "failed to register GGUF {} with {dialect:?}",
                                 file.path.display()
                             )
-                        })?,
-                    GpuDialect::Cuda => CudaDeviceCopy::new(&file.bytes)
-                        .map(GpuStorage::CudaDevice)
+                        })?
+                } else {
+                    MemOwn::from_u8_slice(&file.bytes, dialect)
+                        .map(GpuStorage::Device)
                         .with_context(|| {
                             format!(
-                                "failed to copy GGUF {} to CUDA device memory",
+                                "failed to copy GGUF {} to {dialect:?} device memory",
                                 file.path.display()
                             )
-                        })?,
+                        })?
                 };
                 Ok(GpuGgufFile { storage, file })
             })
@@ -247,14 +235,14 @@ impl Checkpoint {
             "GGUF device view is out of bounds"
         );
         match &gpu_file.storage {
-            GpuStorage::HostMapped(mapping) => mapping.reference(view.file_offset, view.byte_len),
-            GpuStorage::CudaDevice(copy) => copy.reference(view.file_offset, view.byte_len),
+            GpuStorage::Mapped(mapping) => mapping.reference(view.file_offset, view.byte_len),
+            GpuStorage::Device(copy) => device_view(copy, view.file_offset, view.byte_len),
             GpuStorage::Selected(tensors) => match tensors
                 .get(&view.file_offset)
                 .context("GGUF tensor was not retained")?
             {
-                ResidentTensor::Hip(mapping) => mapping.gpu_ref(),
-                ResidentTensor::Cuda(copy) => copy.reference(0, view.byte_len),
+                ResidentTensor::Mapped(mapping) => mapping.gpu_ref(),
+                ResidentTensor::Device(copy) => device_view(copy, 0, view.byte_len),
             },
         }
     }
@@ -330,12 +318,30 @@ fn group_views(
     Ok(views)
 }
 
+fn device_view(copy: &MemOwn, offset: usize, len: usize) -> Result<MemRef<'_>> {
+    ensure!(
+        offset
+            .checked_add(len)
+            .is_some_and(|end| end as u64 <= copy.byte_len()),
+        "GGUF device view is out of bounds"
+    );
+    // SAFETY: the range lies in the live device allocation owned by copy.
+    Ok(unsafe {
+        MemRef::from_raw_parts(
+            copy.as_ptr().cast::<u8>().wrapping_add(offset).cast(),
+            len as u64,
+            copy.dialect(),
+            copy,
+        )
+    })
+}
+
 fn prepare_selected(
     file: &GgufFile,
     views: Vec<TensorView>,
     dialect: GpuDialect,
 ) -> Result<HashMap<usize, ResidentTensor>> {
-    let host_file = (dialect == GpuDialect::Hip && !views.is_empty())
+    let host_file = (prefer_mapped_weights(dialect)? && !views.is_empty())
         .then(|| File::open(&file.path))
         .transpose()?;
     views
@@ -344,9 +350,13 @@ fn prepare_selected(
             let start = view.file_offset;
             let len = view.byte_len;
             let tensor = if let Some(host_file) = &host_file {
-                ResidentTensor::Hip(MappedWeight::from_file(host_file, start, len)?)
+                ResidentTensor::Mapped(MappedWeight::from_file(host_file, start, len, dialect)?)
             } else {
-                ResidentTensor::Cuda(CudaDeviceCopy::new(&file.bytes[start..start + len])?)
+                ensure!(len != 0, "cannot copy an empty GGUF mapping");
+                ResidentTensor::Device(MemOwn::from_u8_slice(
+                    &file.bytes[start..start + len],
+                    dialect,
+                )?)
             };
             Ok((start, tensor))
         })
@@ -1021,275 +1031,6 @@ impl GgufFile {
             file_offset,
             byte_len,
         })
-    }
-}
-
-struct CudaDeviceCopy {
-    device_base: NonNull<c_void>,
-    byte_len: usize,
-    free: DeviceFree,
-    error_string: GetErrorString,
-    _library: Library,
-}
-
-impl CudaDeviceCopy {
-    fn new(bytes: &[u8]) -> Result<Self> {
-        ensure!(!bytes.is_empty(), "cannot copy an empty GGUF mapping");
-        let library = load_gpu_library(GpuDialect::Cuda)?;
-        let malloc: DeviceMalloc = load_symbol(&library, b"cudaMalloc\0")?;
-        let memcpy: DeviceMemcpy = load_symbol(&library, b"cudaMemcpy\0")?;
-        let free: DeviceFree = load_symbol(&library, b"cudaFree\0")?;
-        let error_string: GetErrorString = load_symbol(&library, b"cudaGetErrorString\0")?;
-
-        let mut device_base = std::ptr::null_mut();
-        // SAFETY: `device_base` is a valid output pointer and `bytes.len()` is
-        // the allocation size subsequently used for the copy.
-        let status = unsafe { malloc(&mut device_base, bytes.len()) };
-        if status != 0 {
-            bail!("cudaMalloc failed: {}", gpu_error(error_string, status));
-        }
-        let device_base =
-            NonNull::new(device_base).context("cudaMalloc returned a null pointer")?;
-
-        // SAFETY: the destination is the allocation above, and the source is a
-        // live host slice of exactly the copied length.
-        let status = unsafe {
-            memcpy(
-                device_base.as_ptr(),
-                bytes.as_ptr().cast(),
-                bytes.len(),
-                CUDA_MEMCPY_HOST_TO_DEVICE,
-            )
-        };
-        if status != 0 {
-            // SAFETY: this allocation was returned by cudaMalloc above.
-            unsafe { free(device_base.as_ptr()) };
-            bail!("cudaMemcpy failed: {}", gpu_error(error_string, status));
-        }
-
-        Ok(Self {
-            device_base,
-            byte_len: bytes.len(),
-            free,
-            error_string,
-            _library: library,
-        })
-    }
-
-    fn reference(&self, offset: usize, len: usize) -> Result<MemRef<'_>> {
-        ensure!(
-            offset
-                .checked_add(len)
-                .is_some_and(|end| end <= self.byte_len),
-            "CUDA GGUF tensor view out of bounds"
-        );
-        // SAFETY: the range lies in the live device allocation owned by self.
-        Ok(unsafe {
-            MemRef::from_raw_parts(
-                self.device_base.as_ptr().cast::<u8>().add(offset).cast(),
-                len as u64,
-                GpuDialect::Cuda,
-                self,
-            )
-        })
-    }
-}
-
-impl Drop for CudaDeviceCopy {
-    fn drop(&mut self) {
-        // Runtime calls synchronize before returning, so the allocation is no
-        // longer in use when the model is dropped.
-        let status = unsafe { (self.free)(self.device_base.as_ptr()) };
-        if status != 0 {
-            eprintln!(
-                "warning: cudaFree failed while dropping GGUF device memory: {}",
-                gpu_error(self.error_string, status)
-            );
-        }
-    }
-}
-
-pub(crate) struct GpuRegistration {
-    dialect: GpuDialect,
-    host_base: NonNull<c_void>,
-    byte_len: usize,
-    device_base: NonNull<c_void>,
-    unregister: HostUnregister,
-    error_string: GetErrorString,
-    _library: Library,
-}
-
-impl GpuRegistration {
-    pub(crate) fn reference<'a>(&'a self, offset: usize, len: usize) -> Result<MemRef<'a>> {
-        ensure!(
-            offset
-                .checked_add(len)
-                .is_some_and(|end| end <= self.byte_len),
-            "GPU mapping view out of bounds"
-        );
-        // SAFETY: callers validate ranges against the live backing mapping.
-        unsafe {
-            Ok(MemRef::from_raw_parts(
-                self.device_base.as_ptr().cast::<u8>().add(offset).cast(),
-                len as u64,
-                self.dialect,
-                self,
-            ))
-        }
-    }
-
-    pub(crate) fn new(bytes: &[u8], dialect: GpuDialect) -> Result<Self> {
-        ensure!(!bytes.is_empty(), "cannot register an empty GGUF mapping");
-        let library = load_gpu_library(dialect)?;
-        let (register_symbol, get_pointer_symbol, unregister_symbol, error_symbol) = match dialect {
-            GpuDialect::Hip => (
-                b"hipHostRegister\0".as_slice(),
-                b"hipHostGetDevicePointer\0".as_slice(),
-                b"hipHostUnregister\0".as_slice(),
-                b"hipGetErrorString\0".as_slice(),
-            ),
-            GpuDialect::Cuda => (
-                b"cudaHostRegister\0".as_slice(),
-                b"cudaHostGetDevicePointer\0".as_slice(),
-                b"cudaHostUnregister\0".as_slice(),
-                b"cudaGetErrorString\0".as_slice(),
-            ),
-        };
-        let register: HostRegister = load_symbol(&library, register_symbol)?;
-        let get_device_pointer: HostGetDevicePointer = load_symbol(&library, get_pointer_symbol)?;
-        let unregister: HostUnregister = load_symbol(&library, unregister_symbol)?;
-        let error_string: GetErrorString = load_symbol(&library, error_symbol)?;
-        let host_base = NonNull::new(bytes.as_ptr().cast_mut().cast::<c_void>())
-            .context("GGUF mmap returned a null pointer")?;
-        let flags = HOST_REGISTER_MAPPED
-            | match dialect {
-                GpuDialect::Hip => HIP_EXT_HOST_REGISTER_COARSE_GRAINED,
-                GpuDialect::Cuda => 0,
-            };
-        // SAFETY: the private mapping remains live in `Checkpoint` until it
-        // is unregistered, and the GPU runtime permits registering host memory.
-        let status = unsafe { register(host_base.as_ptr(), bytes.len(), flags) };
-        if status != 0 {
-            bail!(
-                "{}HostRegister failed: {}",
-                gpu_runtime_prefix(dialect),
-                gpu_error(error_string, status)
-            );
-        }
-
-        let mut device_base = std::ptr::null_mut();
-        // SAFETY: `host_base` was successfully registered immediately above.
-        let status = unsafe { get_device_pointer(&mut device_base, host_base.as_ptr(), 0) };
-        if status != 0 {
-            // SAFETY: registration succeeded and must be undone on this error path.
-            unsafe { unregister(host_base.as_ptr()) };
-            bail!(
-                "{}HostGetDevicePointer failed: {}",
-                gpu_runtime_prefix(dialect),
-                gpu_error(error_string, status)
-            );
-        }
-        let Some(device_base) = NonNull::new(device_base) else {
-            // SAFETY: registration succeeded and must be undone on this error path.
-            unsafe { unregister(host_base.as_ptr()) };
-            bail!(
-                "{}HostGetDevicePointer returned a null pointer",
-                gpu_runtime_prefix(dialect)
-            );
-        };
-
-        Ok(Self {
-            dialect,
-            host_base,
-            byte_len: bytes.len(),
-            device_base,
-            unregister,
-            error_string,
-            _library: library,
-        })
-    }
-}
-
-impl Drop for GpuRegistration {
-    fn drop(&mut self) {
-        // All current Runtime calls synchronize before returning, so no kernel
-        // may still be reading the mapping when the model is dropped.
-        let status = unsafe { (self.unregister)(self.host_base.as_ptr()) };
-        if status != 0 {
-            eprintln!(
-                "warning: {}HostUnregister failed while dropping GGUF mapping: {}",
-                gpu_runtime_prefix(self.dialect),
-                gpu_error(self.error_string, status)
-            );
-        }
-    }
-}
-
-fn load_gpu_library(dialect: GpuDialect) -> Result<Library> {
-    let (library_name, variables, library_dirs): (&str, &[&str], &[&str]) = match dialect {
-        GpuDialect::Hip => ("libamdhip64.so", &["ROCM_PATH", "HIP_PATH"], &["lib"]),
-        GpuDialect::Cuda => (
-            "libcudart.so",
-            &["CUDA_PATH", "CUDA_HOME"],
-            &["lib64", "lib"],
-        ),
-    };
-    let mut paths = vec![PathBuf::from(library_name)];
-    for variable in variables {
-        if let Some(root) = env::var_os(variable) {
-            for directory in library_dirs {
-                let path = PathBuf::from(&root).join(directory).join(library_name);
-                if !paths.contains(&path) {
-                    paths.push(path);
-                }
-            }
-        }
-    }
-
-    let mut errors = Vec::new();
-    for path in &paths {
-        // SAFETY: this is the official GPU runtime library, and every resolved
-        // symbol is invoked with its documented ABI below.
-        match unsafe { Library::new(path) } {
-            Ok(library) => return Ok(library),
-            Err(error) => errors.push(format!("{}: {error}", path.display())),
-        }
-    }
-    bail!(
-        "failed to load {dialect:?} runtime library ({})",
-        errors.join(", ")
-    )
-}
-
-fn gpu_runtime_prefix(dialect: GpuDialect) -> &'static str {
-    match dialect {
-        GpuDialect::Hip => "hip",
-        GpuDialect::Cuda => "cuda",
-    }
-}
-
-fn load_symbol<T: Copy>(library: &Library, symbol: &'static [u8]) -> Result<T> {
-    // SAFETY: callers request the exact documented GPU function signature.
-    let loaded: Symbol<'_, T> = unsafe { library.get(symbol) }.with_context(|| {
-        format!(
-            "failed to resolve GPU runtime symbol {}",
-            String::from_utf8_lossy(symbol).trim_end_matches('\0')
-        )
-    })?;
-    Ok(*loaded)
-}
-
-fn gpu_error(error_string: GetErrorString, status: c_int) -> String {
-    // SAFETY: GPU runtimes return a static NUL-terminated string for an error code.
-    let pointer = unsafe { error_string(status) };
-    if pointer.is_null() {
-        format!("status {status}")
-    } else {
-        // SAFETY: checked non-null and guaranteed NUL-terminated by the runtime.
-        format!(
-            "{} (status {status})",
-            unsafe { CStr::from_ptr(pointer) }.to_string_lossy()
-        )
     }
 }
 

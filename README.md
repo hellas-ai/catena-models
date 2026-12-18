@@ -31,6 +31,10 @@ CATENA_GPU_DIALECT=cuda cargo run -r -- \
 CATENA_GPU_DIALECT=cuda cargo run -r --bin whisper-asr -- speech.wav
 ```
 
+Set `CATENA_WEIGHT_PLACEMENT=device` to upload weights to GPU memory, including
+on discrete HIP GPUs. The default `auto` keeps host mappings for eligible HIP
+weights and uploads weights on CUDA.
+
 ## Qwen text and images
 
 If `--model` is omitted, CLI and server modes use

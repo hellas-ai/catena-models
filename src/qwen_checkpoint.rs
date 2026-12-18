@@ -2,10 +2,7 @@
 use std::{collections::HashSet, path::Path};
 
 use anyhow::{Context, Result, ensure};
-use catena_lang::{
-    codegen::GpuDialect,
-    runtime::{MemOwn, MemRef, Runtime},
-};
+use catena_lang::runtime::{MemOwn, MemRef, Runtime};
 use memmap2::MmapMut;
 use safetensors::Dtype;
 use serde::Deserialize;
@@ -14,7 +11,8 @@ use serde_json::Value;
 use crate::{
     hfhub::read_json,
     spec::{ModelArchitecture, ModelConfig, TensorSpec, WeightDtype},
-    weights::{MappedWeight, Weights, f32_to_bf16, startup_timing},
+    weight_storage::{MappedWeight, prefer_mapped_weights},
+    weights::{Weights, f32_to_bf16, startup_timing},
 };
 
 #[derive(Deserialize)]
@@ -1065,7 +1063,7 @@ impl QwenWeights {
         let start = std::time::Instant::now();
         let mut prepared = HashSet::new();
         let mut bytes = 0;
-        let map_tensors = self.moe && runtime.dialect() == GpuDialect::Hip;
+        let map_tensors = self.moe && prefer_mapped_weights(runtime.dialect())?;
         for binding in &mut self.bindings {
             if binding.experts.is_none() && !prepared.insert(binding.name.clone()) {
                 continue;
@@ -1247,6 +1245,7 @@ impl Binding {
                     bytes.make_read_only()?,
                     0,
                     len,
+                    runtime.dialect(),
                 )?));
             } else {
                 let mut values = Vec::with_capacity(self.elements);
@@ -1289,6 +1288,7 @@ impl Binding {
                     bytes.make_read_only()?,
                     0,
                     len,
+                    runtime.dialect(),
                 )?));
                 return Ok(());
             }
@@ -1320,7 +1320,7 @@ impl Binding {
         let f32_storage = self.dtype == WeightDtype::F32;
         if transform.permutation.is_none() && !transform.add_one && !transform.negative_exp {
             if map_tensors && !f32_storage && weights.tensors[name].dtype == Dtype::BF16 {
-                return weights.prepare_bf16_mapping(name);
+                return weights.prepare_bf16_mapping(name, runtime.dialect());
             }
             return weights.prepare_tensor(runtime, name, f32_storage);
         }

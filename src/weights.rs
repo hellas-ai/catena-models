@@ -1,5 +1,8 @@
 //! Validated, mmap-backed weights with GPU borrows tied to their storage.
-use crate::checkpoint::{GgufDtype, GpuRegistration, parse_gguf};
+use crate::{
+    checkpoint::{GgufDtype, parse_gguf},
+    weight_storage::{GpuRegistration, MappedWeight, prefer_mapped_weights},
+};
 use anyhow::{Context, Result, bail, ensure};
 use catena_lang::{
     codegen::GpuDialect,
@@ -60,43 +63,6 @@ struct Shard {
     file: File,
 }
 
-pub(crate) struct MappedWeight {
-    registration: GpuRegistration,
-    _bytes: Mmap,
-    offset: usize,
-    len: usize,
-}
-
-impl MappedWeight {
-    pub(crate) fn from_file(file: &File, offset: usize, len: usize) -> Result<Self> {
-        // SAFETY: sysconf with _SC_PAGESIZE has no pointer arguments.
-        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        ensure!(page_size > 0, "could not determine the host page size");
-        let within_page = offset % page_size as usize;
-        // SAFETY: callers supply a validated tensor range in an immutable file.
-        let bytes = unsafe {
-            MmapOptions::new()
-                .offset((offset - within_page) as u64)
-                .len(within_page + len)
-                .map(file)?
-        };
-        Self::new(bytes, within_page, len)
-    }
-
-    pub(crate) fn new(bytes: Mmap, offset: usize, len: usize) -> Result<Self> {
-        let registration = GpuRegistration::new(&bytes, GpuDialect::Hip)?;
-        Ok(Self {
-            registration,
-            _bytes: bytes,
-            offset,
-            len,
-        })
-    }
-
-    pub(crate) fn gpu_ref(&self) -> Result<MemRef<'_>> {
-        self.registration.reference(self.offset, self.len)
-    }
-}
 pub struct Weights {
     shards: Vec<Shard>,
     pub tensors: BTreeMap<String, TensorInfo>,
@@ -400,20 +366,19 @@ impl Weights {
         if f32_storage {
             self.converted
                 .insert(name.to_owned(), runtime.mem_f32(&self.host_f32(name)?)?);
-        // CUDA weights live in device memory. HIP can map aligned BF16 tensors.
         } else if t.dtype != Dtype::BF16
-            || runtime.dialect() == GpuDialect::Cuda
+            || !prefer_mapped_weights(runtime.dialect())?
             || t.offset % 2 != 0
         {
             self.converted
                 .insert(name.to_owned(), runtime.mem_u16(&self.host_bf16(name)?)?);
         } else if !self.map_whole_shards {
-            self.prepare_bf16_mapping(name)?;
+            self.prepare_bf16_mapping(name, runtime.dialect())?;
         } else if self.shards[t.file].registration.is_none() {
-            self.shards[t.file].registration = Some(GpuRegistration::new(
-                &self.shards[t.file].bytes,
-                runtime.dialect(),
-            )?);
+            let shard = &mut self.shards[t.file];
+            // SAFETY: the shard drops its registration before the mapping.
+            shard.registration =
+                Some(unsafe { GpuRegistration::new(&shard.bytes, runtime.dialect())? });
         }
         Ok(())
     }
@@ -431,13 +396,13 @@ impl Weights {
         }
     }
     /// Map only the tensor's pages so unused or repacked tensors stay pageable.
-    pub(crate) fn prepare_bf16_mapping(&mut self, name: &str) -> Result<()> {
+    pub(crate) fn prepare_bf16_mapping(&mut self, name: &str, dialect: GpuDialect) -> Result<()> {
         let t = &self.tensors[name];
         ensure!(
             t.dtype == Dtype::BF16 && t.offset % 2 == 0,
             "{name}: expected aligned BF16"
         );
-        let mapping = MappedWeight::from_file(&self.shards[t.file].file, t.offset, t.len)?;
+        let mapping = MappedWeight::from_file(&self.shards[t.file].file, t.offset, t.len, dialect)?;
         self.mapped.insert(name.to_owned(), mapping);
         Ok(())
     }
