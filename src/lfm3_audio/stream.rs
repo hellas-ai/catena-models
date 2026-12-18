@@ -466,9 +466,20 @@ fn sum_kernels() -> String {
         "theta",
     );
     call(&mut s, &["angle", "theta"], &op("f32.add"), "rotated");
+    // rope-sincos reduces a nonnegative angle via an unsigned quadrant
+    // count. Codec phases can be negative even after rotation. Cosine is
+    // even, so reduce the absolute value to keep the polynomial in range.
+    call(&mut s, &["rotated", &f(0.0)], &op("f32.less"), "negative");
+    call(&mut s, &[&f(0.0), "rotated"], &op("f32.sub"), "negated");
     call(
         &mut s,
-        &["rotated"],
+        &["negative", "negated", "rotated"],
+        &op("select-f32"),
+        "absolute",
+    );
+    call(
+        &mut s,
+        &["absolute"],
         "stdlib.models.math.rope-sincos",
         "sine cosine",
     );
