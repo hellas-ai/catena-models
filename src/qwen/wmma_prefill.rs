@@ -3,11 +3,40 @@ use super::*;
 use crate::catena::definitions;
 
 pub(super) fn append(source: &mut String, config: &ModelConfig, options: InferenceOptions) {
+    append_graph(source, config, options, false);
+}
+
+/// Reuse dense Qwen3 prefill with a single layer's weights and scratch space.
+pub(crate) fn encoder_source(config: &ModelConfig) -> String {
+    let mut config = config.clone();
+    config.num_layers = 1;
+    let mut source = [
+        include_str!("../catena/memory.hex"),
+        include_str!("../catena/numeric.hex"),
+        include_str!("../catena/resources.hex"),
+    ]
+    .join("\n");
+    fused::append_hex(&mut source, include_str!("../catena/cooperative.hex"));
+    source.push_str(&crate::catena::rope_frequency_program(&config));
+    let layer = nested_product(&vec![REF.to_owned(); 11]);
+    emit_layer_selector(&mut source, 1, &layer, &layer);
+    append_graph(&mut source, &config, InferenceOptions::default(), true);
+    source
+        .replace("qwen35.normalize", "stdlib.qwen35.normalize")
+        .replace("qwen3.rope-frequency", "stdlib.qwen3.rope-frequency")
+}
+
+fn append_graph(
+    source: &mut String,
+    config: &ModelConfig,
+    options: InferenceOptions,
+    encoder: bool,
+) {
     let mut kernels = definitions(
         include_str!("../catena/qwen35.hex"),
         &["stdlib.qwen35.norm.", "qwen35.normalize:"],
     );
-    if options.kernels == KernelKind::Reference {
+    if options.kernels == KernelKind::Reference || encoder {
         kernels.push_str(&definitions(
             include_str!("../catena/fused_normalization.hex"),
             &["stdlib.qwen3.fused.norm.write"],
@@ -47,10 +76,18 @@ pub(super) fn append(source: &mut String, config: &ModelConfig, options: Inferen
     let fp8 = options.prefill_dtype == crate::catena::PrefillDtype::Fp8;
     let prefill = if fp8 {
         super::fp8_prefill::graph(config, options)
+    } else if encoder {
+        definitions(
+            include_str!("../catena/qwen3_prefill.hex"),
+            &["stdlib.qwen3.prefill.layer:"],
+        )
     } else {
         include_str!("../catena/qwen3_prefill.hex").to_owned()
     };
     kernels.push_str(&prefill);
+    if encoder {
+        kernels.push_str(include_str!("../catena/qwen3_encoder.hex"));
+    }
 
     let width = config.hidden_size;
     let head = config.head_dim;

@@ -1,0 +1,25 @@
+# Text-only Qwen3 encoder entry points. The graph requests one layer at a time.
+# All text positions share the same temporal, height and width RoPE coordinates.
+
+(def program qwen3.encoder-embed : {((cap.ref mem) val) ((cap.ref mem) val)} -> {(u64 val) (u64 val) ((cap.own mem) val) ((cap.own mem) val)} =
+ ([tokens embedding.]
+  ({[.tokens] [.embedding] (const.u64.0x0000000000000000)} stdlib.qwen35.prefill.embed [hidden.])
+  ([.tokens] stdlib.models.memory.ref-count-u64 [rows.])
+  ({[.rows] (const.u64.0x{{KV_LAYER_SIZE}})} stdlib.models.memory.u64.mul [elements.])
+  ([.elements] stdlib.models.memory.alloc-bf16 [scratch.])
+  {(const.u64.0x0000000000000002) (const.u64.0x0000000000000000) [.scratch] [.hidden]}
+ ))
+
+(def program qwen3.encoder-layer : {((cap.own mem) val) ((cap.own mem) val) (u64 val) (u64 val) {{WEIGHTS}}} -> {(u64 val) (u64 val) ((cap.own mem) val) ((cap.own mem) val)} =
+ ([scratch hidden rows index weights.]
+  ({[.scratch] [.hidden]} *.intro [state.])
+  ({[.weights] [.rows] (const.u64.0x0000000000000000) [.rows]} partial.stdlib.qwen3.prefill.layer.4 [layer.])
+  ({(const.u32.0x00000001) (unit.intro meta.master.end32)} smolcat.value.named_at [end.])
+  ({[.end] [.state] [.layer] core.truth} core.fold.bounded [result proof.])
+  ([.proof] unsafe.discard unit.elim)
+  ([.result] *.elim [next-scratch next-hidden.])
+  ({[.index] (const.u64.0x0000000000000001)} stdlib.models.memory.u64.add [next.])
+  ({[.next] (const.u64.0x0000000000000032)} stdlib.models.memory.u64.less [more.])
+  ({[.more] (const.u64.0x0000000000000002) (const.u64.0x0000000000000000)} stdlib.models.memory.select-u64 [entry.])
+  {[.entry] [.next] [.next-scratch] [.next-hidden]}
+ ))

@@ -3,6 +3,7 @@ pub mod catena;
 pub mod checkpoint;
 pub mod flux;
 pub mod hfhub;
+pub mod minimax_h3;
 mod lfm3;
 pub mod lfm3_audio;
 mod lfm3_checkpoint;

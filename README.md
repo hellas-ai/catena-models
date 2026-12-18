@@ -386,6 +386,40 @@ with `python3 tools/generate-flux-wmma-linear.py` and
 the VAE's F32-interface projections. Timings separate VAE decode, RGB
 readback, and PNG conversion/write.
 
+## MiniMax H3
+
+```bash
+cargo run -r --bin minimax-h3 -- \
+  --prompt "A cat watches snow fall outside a window." --output output.mp4
+```
+
+The example resolves the official `MiniMaxAI/MiniMax-H3` components through
+Hugging Face Hub. The Qwen3-VL text encoder uses the prompt verbatim and
+returns the BF16 hidden state after layer 50, before the final normalization.
+It streams one layer at a time and releases its GPU resources before FL2VA
+denoising begins.
+
+Use `--conditioning conditioning.safetensors` to skip the text encoder.
+The file contains BF16 `prompt_embeds` shaped `[1, T, 5120]` and I64
+`text_token_tags` shaped `[T]`, with tag `1` for each text token.
+
+Hex runs joint video and audio denoising followed by both VAE decoders. On HIP,
+the denoiser maps its BF16 checkpoint shards once per request. The video VAE
+prepares its weights once for all spatial tiles and temporal windows in the
+video. Each window also shares its input projections across spatial tiles.
+If preparing either component fails, it streams weights by block.
+The denoiser batches its timestep and AdaLN projections in groups of up to
+64 evaluations. Its D128 joint attention uses 64-query, 32-key matrix-core
+tiles. The video VAE uses 64-wide BF16 matrix-core attention.
+FFmpeg with `libx264` and AAC support writes 24 fps video and 32 kHz stereo
+audio. Select CUDA with `CATENA_GPU_DIALECT=cuda`. The first run compiles and
+caches the Hex GPU modules it uses.
+
+Defaults are 512×288, 124 frames, 50 schedule points, and seed 42. The CLI
+rounds `--frames` up to the next supported duration. For reproducible comparisons
+with another implementation, `--noise` accepts its initial F32 `latents` and
+`audio_latents` tensors in the reference layouts.
+
 ## ACE-Step 1.5 Turbo
 
 ```bash
