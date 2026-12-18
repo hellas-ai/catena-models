@@ -1065,6 +1065,40 @@ mod tests {
     }
 
     #[test]
+    fn idft_reduces_negative_phases_before_unsigned_quadrant_selection() {
+        // Evaluate the emitted scalar operations up to rope-sincos. A
+        // negative angle beyond a quadrant used to reach it unchanged.
+        let source = sum_kernels().replace(&f(0.0), "[.zero]");
+        let (_, phase) = source.split_once("[rotated.])").unwrap();
+        for rotated in [-9.25_f32, -2.0, -0.0, 0.5, 7.75] {
+            let mut values = std::collections::HashMap::from([("rotated", rotated), ("zero", 0.)]);
+            let mut lines = phase.trim().lines();
+            let angle = loop {
+                let line = lines.next().unwrap();
+                let fields: Vec<_> = line
+                    .split([' ', '(', ')', '{', '}', '[', ']'])
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.trim_matches('.'))
+                    .collect();
+                match fields.as_slice() {
+                    [a, b, name, out] if *name == op("f32.less") => {
+                        values.insert(out, u8::from(values[a] < values[b]) as f32);
+                    }
+                    [a, b, name, out] if *name == op("f32.sub") => {
+                        values.insert(out, values[a] - values[b]);
+                    }
+                    [test, yes, no, name, out] if *name == op("select-f32") => {
+                        values.insert(out, values[if values[test] != 0. { yes } else { no }]);
+                    }
+                    [angle, "stdlib.models.math.rope-sincos", ..] => break values[angle],
+                    _ => panic!("unexpected phase instruction: {line}"),
+                }
+            };
+            assert_eq!(angle, rotated.abs());
+        }
+    }
+
+    #[test]
     fn stream_entry_takes_advance_inputs_then_its_own() -> Result<()> {
         let stubs = stubs()?;
         let source = stream_source(&stubs, "stdlib.lfm3-audio.advance")?;
