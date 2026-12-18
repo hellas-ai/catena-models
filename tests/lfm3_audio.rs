@@ -272,3 +272,61 @@ fn stateless_chat_matches_fresh_session() -> Result<()> {
     }
     Ok(())
 }
+
+/// The stateless transcription job against the local runner's `transcribe`,
+/// for each WAV of `LFM3_AUDIO_ASR_WAVS` (`:`-separated, default
+/// `LFM3_AUDIO_WAVS`): identical text with and without a language hint,
+/// streamed deltas that join to it, and the time to the first text.
+#[test]
+#[ignore = "requires a GPU, LFM3_MODEL_DIR and LFM3_AUDIO_WAVS"]
+fn transcription_job_matches_transcribe() -> Result<()> {
+    use catena_models::{harness::Transcribe, lfm3_audio::REPLY_BUDGET};
+    use std::time::Instant;
+    let path = std::path::PathBuf::from(env("LFM3_MODEL_DIR")?);
+    let model = Checkpoint::from_gguf(
+        &path.join("LFM3-Audio-2B-BF16.gguf"),
+        &path.join("mmproj-LFM3-Audio-2B-BF16.gguf"),
+    )?
+    .load(configured_gpu_dialect()?)?;
+    let wavs = env("LFM3_AUDIO_ASR_WAVS").or_else(|_| env("LFM3_AUDIO_WAVS"))?;
+    // Warm both paths' kernels before timing.
+    let warm = audio::read_wav(std::path::Path::new(wavs.split(':').next().unwrap()))?;
+    model.transcribe(&warm, None)?;
+    for wav in wavs.split(':') {
+        let samples = audio::read_wav(std::path::Path::new(wav))?;
+        let seconds = samples.len() as f64 / 16_000.0;
+        for language in [None, Some("English")] {
+            let started = Instant::now();
+            let buffered = model.transcribe(&samples, language)?;
+            let buffered_ms = started.elapsed().as_secs_f64() * 1e3;
+            let started = Instant::now();
+            let (mut first, mut deltas) = (None, Vec::new());
+            let streamed = model.transcribe_streaming(
+                Transcribe {
+                    samples: &samples,
+                    language,
+                    max_tokens: REPLY_BUDGET as usize,
+                },
+                &mut |delta| {
+                    first.get_or_insert_with(|| started.elapsed());
+                    deltas.push(delta.to_owned());
+                    true
+                },
+            )?;
+            let streamed_ms = started.elapsed().as_secs_f64() * 1e3;
+            let first_ms = first.context("no text")?.as_secs_f64() * 1e3;
+            eprintln!(
+                "asr wav={wav} language={language:?} audio_s={seconds:.2} buffered_ms={buffered_ms:.0} \
+                 streamed_ms={streamed_ms:.0} first_text_ms={first_ms:.0} rtf={:.3} deltas={} text={streamed:?}",
+                streamed_ms / 1e3 / seconds,
+                deltas.len(),
+            );
+            ensure!(
+                streamed == buffered,
+                "{wav}: job {streamed:?}, local {buffered:?}"
+            );
+            ensure!(deltas.concat() == buffered, "{wav}: deltas {deltas:?}");
+        }
+    }
+    Ok(())
+}

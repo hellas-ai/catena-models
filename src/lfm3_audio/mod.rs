@@ -11,7 +11,7 @@ mod gguf;
 mod plan;
 mod setup;
 use plan::{Prefill, TurnPlan};
-pub use plan::{ChatRequest, reply_limit};
+pub use plan::{ChatRequest, MAX_LANGUAGE_BYTES, reply_limit};
 pub mod stream;
 
 #[cfg(test)]
@@ -32,7 +32,7 @@ use self::setup::{Binder, Source, Storage, Weights};
 use crate::{
     harness::{
         Arg, Buffer, Call, Chunk, Data, Executor, Output, Plan, Program, Step, StepArg, Stop,
-        Tensor, Tensors, U64LE,
+        Tensor, Tensors, Transcribe, U64LE,
         local::{self, Loaded, Local},
     },
     hfhub::{read_json, resolve_model_files},
@@ -749,6 +749,42 @@ pub struct VoiceReply {
     pub samples: Vec<f32>,
 }
 
+/// The text of a reply whose tokens arrive a few at a time. Each delta is
+/// decoded text no later token can change; an incomplete character waits
+/// for the rest of its bytes. The deltas join to the buffered decoding.
+#[derive(Debug, Default)]
+pub struct TextStream {
+    tokens: Vec<u64>,
+    text: String,
+}
+impl TextStream {
+    /// Add `tokens` and return the newly settled text.
+    pub fn push(&mut self, voice: &Voice, tokens: &[u64]) -> Result<String> {
+        self.tokens.extend_from_slice(tokens);
+        let text = voice.tokenizer.decode(&self.tokens, true)?;
+        if text.ends_with('\u{fffd}') || !text.starts_with(&self.text) {
+            return Ok(String::new());
+        }
+        let delta = text[self.text.len()..].to_owned();
+        self.text = text;
+        Ok(delta)
+    }
+
+    pub fn tokens(&self) -> &[u64] {
+        &self.tokens
+    }
+
+    /// The text not yet returned, and the whole text.
+    pub fn finish(&self, voice: &Voice) -> Result<(String, String)> {
+        let text = voice.tokenizer.decode(&self.tokens, true)?;
+        let rest = text
+            .strip_prefix(&self.text)
+            .context("streamed text diverged from its decoding")?
+            .to_owned();
+        Ok((rest, text))
+    }
+}
+
 /// How often a streamed turn decodes, and where its chunks go.
 type Streaming<'e> = (u64, &'e mut dyn FnMut(&Chunk, &[u8]) -> bool);
 
@@ -1258,15 +1294,12 @@ impl VoiceModel {
 
     pub fn transcribe(&self, waveform: &[f32], language: Option<&str>) -> Result<String> {
         let started = Instant::now();
-        let instruction = match language {
-            Some(language) if !language.eq_ignore_ascii_case("auto") => {
-                format!("Perform ASR in {language}.")
-            }
-            _ => "Perform ASR.".to_owned(),
-        };
         let rendered = render_prompt(
             &self.voice.tokenizer,
-            &[json!({"role":"system","content":instruction}), user_audio()],
+            &[
+                json!({"role":"system","content":plan::asr_instruction(language)}),
+                user_audio(),
+            ],
             &[],
         )?;
         let (prefix, suffix) = rendered
@@ -1282,6 +1315,58 @@ impl VoiceModel {
             .session(0)
             .generate(prompt, Task::Text, None, started, None)?
             .text)
+    }
+
+    /// Run the stateless job [`Voice::plan_transcription`] renders, as a
+    /// Compute provider would, passing `emit` each delta of the text as its
+    /// tokens arrive. `emit` may decline more. Returns the whole text.
+    pub fn transcribe_streaming(
+        &self,
+        request: Transcribe<'_>,
+        emit: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<String> {
+        let (plan, _) = self.voice.plan_transcription(request)?;
+        let mut text = TextStream::default();
+        let (mut closed, mut failed) = (false, None);
+        let outputs = self
+            .local
+            .run(
+                &self.program,
+                &plan,
+                &mut Default::default(),
+                None,
+                &mut |chunk, bytes| match chunk.name.as_str() {
+                    "emitted" => match text.push(&self.voice, &words(bytes)) {
+                        Ok(delta) => delta.is_empty() || emit(&delta),
+                        Err(error) => {
+                            failed = Some(error);
+                            false
+                        }
+                    },
+                    _ => {
+                        closed = bytes == 1_u64.to_le_bytes();
+                        true
+                    }
+                },
+            )
+            .context("streaming LFM3-Audio transcription")?;
+        if let Some(error) = failed {
+            return Err(error);
+        }
+        ensure!(closed, "LFM3-Audio transcription failed to close");
+        let progress = words(&outputs.first().context("missing progress")?.1);
+        let [texts, frames, ..] = progress.as_slice() else {
+            bail!("invalid LFM3-Audio generation descriptor");
+        };
+        ensure!(
+            *texts == text.tokens().len() as u64 && *frames == 0,
+            "invalid LFM3-Audio transcription"
+        );
+        let (rest, text) = text.finish(&self.voice)?;
+        if !rest.is_empty() {
+            emit(&rest);
+        }
+        Ok(text)
     }
 
     pub fn synthesize(
