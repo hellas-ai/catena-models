@@ -524,6 +524,35 @@ mod tests {
     }
 
     #[test]
+    fn reply_limit_is_maximal_for_the_stream_plan() -> Result<()> {
+        let voice = voice()?;
+        for every in 1..=stream::MAX_EVERY {
+            for (steps, bytes) in [(4096, 4 << 20), (12, u64::MAX), (4096, 17 << 20)] {
+                let fits = |max_positions| -> Result<bool> {
+                    let (plan, _) = voice.plan_chat(ChatRequest {
+                        messages: &[json!({"role":"user","content":"hello"})],
+                        waveform: None,
+                        tools: &[],
+                        seed: 42,
+                        max_positions,
+                        decode_every: every,
+                    })?;
+                    let step = plan.step.unwrap();
+                    let chunks: u64 = step.chunks.iter().map(|c| c.max_bytes).sum();
+                    let outputs: u64 = plan.outputs.iter().map(|o| o.max_bytes).sum();
+                    Ok(step.max_steps <= steps && step.max_steps * chunks + outputs <= bytes)
+                };
+                let limit = reply_limit(steps, bytes, every).unwrap();
+                assert!(fits(limit)?);
+                if limit < REPLY_BUDGET {
+                    assert!(!fits(limit + 1)?);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn worker_reply_limit_accounts_for_flush_and_close() {
         assert_eq!(reply_limit(4096, 4 << 20, 2), Some(247));
         assert_eq!(reply_limit(4096, 17 << 20, 2), Some(REPLY_BUDGET));
