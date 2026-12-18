@@ -5,8 +5,9 @@ const PROGRESS_BYTES: u64 = 1024;
 // Every step declares text, PCM and a single u64 control value.
 const STEP_BYTES: u64 = stream::MAX_TEXT_BYTES + stream::MAX_PCM_BYTES + 8;
 
-/// Largest mixed reply the worker can admit at this cadence. The caller
-/// decides whether a shorter reply is acceptable before submitting the job.
+/// Largest mixed reply within the step and output byte limits at this cadence.
+/// The caller must also check the upload size. [`Voice::plan_chat`] checks
+/// that the prompt, reply and closing position fit the context.
 pub fn reply_limit(max_steps: u64, max_output_bytes: u64, decode_every: u64) -> Option<u64> {
     if !(1..=stream::MAX_EVERY).contains(&decode_every) {
         return None;
@@ -549,6 +550,25 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn output_budget_does_not_guarantee_room_for_the_prompt() -> Result<()> {
+        let voice = voice()?;
+        let budget = reply_limit(4096, 4 << 20, 2).unwrap();
+        let text = "x".repeat((CAPACITY - budget) as usize);
+        let err = voice
+            .plan_chat(ChatRequest {
+                messages: &[json!({"role":"user","content":text})],
+                waveform: None,
+                tools: &[],
+                seed: 42,
+                max_positions: budget,
+                decode_every: 2,
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("context limit"));
         Ok(())
     }
 
