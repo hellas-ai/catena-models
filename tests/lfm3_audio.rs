@@ -190,3 +190,84 @@ fn streamed_replies_match_buffered_replies() -> Result<()> {
     }
     Ok(())
 }
+
+/// One stateless Compute job and a fresh session must publish identical chunks.
+#[test]
+#[ignore = "requires a GPU, LFM3_MODEL_DIR and LFM3_AUDIO_WAVS"]
+fn stateless_chat_matches_fresh_session() -> Result<()> {
+    use catena_models::{
+        harness::{Executor, local::Local},
+        lfm3_audio::{ChatRequest, REPLY_BUDGET},
+    };
+    let path = std::path::PathBuf::from(env("LFM3_MODEL_DIR")?);
+    let checkpoint = Checkpoint::from_gguf(
+        &path.join("LFM3-Audio-2B-BF16.gguf"),
+        &path.join("mmproj-LFM3-Audio-2B-BF16.gguf"),
+    )?;
+    let dialect = configured_gpu_dialect()?;
+    let exec = Local::new(checkpoint.tensors(), dialect)?;
+    let mut voice = checkpoint.voice(&exec, dialect)?;
+    let program = exec.load(voice.program())?;
+    exec.prepare(voice.weights())?;
+    let check = exec.run(
+        &program,
+        &voice.inspect(),
+        &mut Default::default(),
+        None,
+        &mut |_, _| true,
+    )?;
+    voice.inspected(&check)?;
+    let path = env("LFM3_AUDIO_WAVS")?;
+    let samples = audio::read_wav(std::path::Path::new(path.split(':').next().unwrap()))?;
+    let messages = [serde_json::json!({"role":"user","content":[{"type":"audio"}]})];
+    let request = |max_positions, decode_every| ChatRequest {
+        messages: &messages,
+        waveform: Some(&samples),
+        tools: &[],
+        seed: 42,
+        max_positions,
+        decode_every,
+    };
+    for (budget, every) in [
+        (0, 2),
+        (REPLY_BUDGET + 1, 1),
+        (1, 0),
+        (1, stream::MAX_EVERY + 1),
+    ] {
+        assert!(voice.plan_chat(request(budget, every)).is_err());
+    }
+    let remote = checkpoint.checked_gguf_voice(dialect)?;
+    let (plan, len) = remote.plan_chat(request(REPLY_BUDGET, 2))?;
+    assert!(plan.keep.is_empty() && len > 0);
+    let mut chunks = Vec::new();
+    let output = exec.run(
+        &program,
+        &plan,
+        &mut Default::default(),
+        None,
+        &mut |chunk, bytes| {
+            chunks.push((chunk.name.clone(), bytes.to_vec()));
+            true
+        },
+    )?;
+    assert_eq!(output.len(), 1);
+    let mut seen = Vec::new();
+    let mut t = ReplyTimings::default();
+    voice.session(&exec, &program, 42).turn_streaming(
+        &messages,
+        Some(&samples),
+        2,
+        Some(&mut t),
+        &mut |chunk, bytes| {
+            seen.push((chunk.name.clone(), bytes.to_vec()));
+            true
+        },
+    )?;
+    assert_eq!(t.prefill_rows, len);
+    assert!(!chunks.is_empty());
+    assert_eq!(chunks.len(), seen.len());
+    for (a, b) in chunks.iter().zip(&seen) {
+        ensure!(a == b, "chunk mismatch in {}", a.0);
+    }
+    Ok(())
+}

@@ -47,6 +47,11 @@ impl Checkpoint {
             })
             .with_context(|| format!("no checkpoint directory holds {file}"))
     }
+    pub(crate) fn host_f32(&self, tensor: &Tensor) -> anyhow::Result<Vec<f32>> {
+        self.open(&tensor.file)?;
+        self.files.borrow()[&tensor.file].host_f32(&tensor.name)
+    }
+
     fn open(&self, file: &str) -> anyhow::Result<()> {
         if self.files.borrow().contains_key(file) {
             return Ok(());

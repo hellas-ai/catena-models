@@ -9,6 +9,9 @@
 pub mod audio;
 mod gguf;
 mod setup;
+mod plan;
+use plan::{Prefill, TurnPlan};
+pub use plan::ChatRequest;
 pub mod stream;
 
 #[cfg(test)]
@@ -363,6 +366,20 @@ impl Checkpoint {
     /// The voice program for `dialect`, built from checkpoint metadata.
     pub fn voice(&self, tensors: &impl Tensors, dialect: GpuDialect) -> Result<Voice> {
         Voice::open(&self.0, tensors, dialect)
+    }
+
+    /// Validate a local GGUF pair for remote execution without loading a GPU.
+    /// GGUF supplies a generated window and needs only the FSQ table inspected.
+    pub fn checked_gguf_voice(&self, dialect: GpuDialect) -> Result<Voice> {
+        ensure!(matches!(self.0, Layout::Gguf { .. }), "expected a GGUF checkpoint");
+        let tensors = self.tensors();
+        let mut voice = self.voice(&tensors, dialect)?;
+        let [Inspect::Codebook(table, _)] = voice.inspect.as_slice() else {
+            bail!("unsupported GGUF inspection plan");
+        };
+        let bytes = tensors.host_f32(table)?.into_iter().flat_map(f32::to_le_bytes).collect();
+        voice.inspected(&[("inspect-0".into(), bytes)])?;
+        Ok(voice)
     }
 
     pub fn compile(&self, dialect: GpuDialect) -> Result<catena_lang::runtime::RuntimeModule> {
@@ -819,71 +836,7 @@ impl<E: Executor> Session<'_, E> {
         stream: Option<Streaming<'_>>,
     ) -> Result<VoiceReply> {
         let started = Instant::now();
-        let voice = self.voice;
-        let mut new = messages;
-        if self.position > 0
-            && let Some((first, rest)) = new.split_first()
-            && first["role"] == "assistant"
-        {
-            new = rest;
-        }
-        ensure!(!new.is_empty(), "a turn needs a user or tool message");
-        let first = self.position == 0;
-        let mut system = json!({"role":"system","content":CHAT_SYSTEM});
-        if first && new[0]["role"] == "system" {
-            let instruction = new[0]["content"].as_str().context("expected system text")?;
-            system["content"] = Json::String(format!("{CHAT_SYSTEM}\n{instruction}"));
-            new = &new[1..];
-        }
-        ensure!(
-            new.last().is_some_and(|m| matches!(m["role"].as_str(), Some("user" | "tool"))),
-            "a turn must end with a user or tool message"
-        );
-        for message in new {
-            ensure!(
-                matches!(message["role"].as_str(), Some("user" | "tool"))
-                    || (first && message["role"] == "assistant"),
-                "unexpected role in voice turn"
-            );
-        }
-        let rendered = if first {
-            let mut all = vec![system];
-            all.extend_from_slice(new);
-            render_prompt(&voice.tokenizer, &all, &self.tools)?
-        } else {
-            let mut all = vec![
-                system,
-                user_audio(),
-                json!({"role":"assistant","content":BOUNDARY}),
-            ];
-            all.extend_from_slice(new);
-            let rendered = render_prompt(&voice.tokenizer, &all, &self.tools)?;
-            rendered
-                .split_once(&format!("{BOUNDARY}<|im_end|>"))
-                .context("chat template did not close the assistant turn")?
-                .1
-                .to_owned()
-        };
-        ensure!(
-            rendered.matches("<|audio|>").count() == usize::from(waveform.is_some()),
-            "a turn takes one audio part exactly when it has a waveform"
-        );
-        let (prefix, suffix) = match rendered.split_once("<|audio|>") {
-            Some((front, end)) => (
-                voice.encode(front)?,
-                voice.encode(&format!("{end}<|mixed_start|>"))?,
-            ),
-            None => (
-                voice.encode(&format!("{rendered}<|mixed_start|>"))?,
-                Vec::new(),
-            ),
-        };
-        let prompt = Prompt {
-            prefix,
-            suffix,
-            waveform,
-            images: Vec::new(),
-        };
+        let prompt = self.turn_plan().chat_prompt(messages, waveform, &self.tools)?;
         self.generate(prompt, Task::Chat, timings, started, stream)
     }
 
@@ -891,7 +844,7 @@ impl<E: Executor> Session<'_, E> {
     /// session's state, keeping the session's slots and the plan's own.
     pub fn run_plan(&mut self, program: &E::Program, plan: &Plan) -> Result<()> {
         let mut plan = plan.clone();
-        plan.keep.extend(self.held());
+        plan.keep.extend(self.turn_plan().held());
         let mut state = self.take()?;
         self.executor
             .run(program, &plan, &mut state, None, &mut |_, _| true)?;
@@ -905,12 +858,10 @@ impl<E: Executor> Session<'_, E> {
             .context("voice session state unavailable after failed execution")
     }
 
-    /// The slots kept between replies.
-    fn held(&self) -> Vec<String> {
-        if self.position == 0 {
-            Vec::new()
-        } else {
-            vec![CACHE.into(), HISTORY.into()]
+    fn turn_plan(&self) -> TurnPlan<'_> {
+        TurnPlan {
+            voice: self.voice, position:self.position, seed:self.seed, budget:self.budget,
+            slots_per_call:self.slots_per_call,
         }
     }
 
@@ -928,139 +879,31 @@ impl<E: Executor> Session<'_, E> {
         started: Instant,
         stream: Option<Streaming<'_>>,
     ) -> Result<VoiceReply> {
-        let voice = self.voice;
-        let frames = prompt
-            .waveform
-            .map_or(0, |wave| audio::mel_frame_count(wave.len()) as u64);
-        let prompt_len =
-            prompt.prefix.len() as u64 + frames.div_ceil(8) + prompt.suffix.len() as u64;
-        ensure!(
-            self.position + prompt_len + self.budget + 1 <= CAPACITY,
-            "prompt and reply budget exceed the context limit"
-        );
-        let mel_started = Instant::now();
-        let mel = prompt.waveform.map(audio::log_mel).transpose()?;
-        if let Some(timings) = timings.as_mut() {
-            timings.log_mel = mel_started.elapsed();
-        }
-        let start = self.position;
-        let reply_start = start + prompt_len;
-        let images: Vec<String> = prompt.images.iter().map(|(slot, _)| slot.clone()).collect();
+        let Prefill { encode, plan, reply_start } =
+            self.turn_plan().prepare(prompt, task, timings.as_deref_mut())?;
         let mut state = self.take()?;
-
-        // The audio encoder. A streamed turn runs it in its one plan.
-        let mut encode = None;
-        if let Some(mel) = mel {
-            let mut args = vec![Arg::Input(MEL.into()), Arg::U64(frames)];
-            args.extend(voice.weights.encode.iter().cloned());
-            let mut keep = self.held();
-            keep.extend(images.iter().cloned());
-            keep.push(AUDIO.into());
-            let plan = Plan {
-                inputs: vec![Buffer {
-                    name: MEL.into(),
-                    data: Data::F32(mel),
-                }],
-                calls: vec![Call {
-                    entry: "lfm3-audio.encode-input".into(),
-                    args,
-                    bind: vec![Some(AUDIO.into())],
-                }],
-                keep,
-                ..Plan::default()
-            };
-            if stream.is_some() {
-                encode = Some(plan);
-            } else {
-                let encoder_started = Instant::now();
-                self.run(&mut state, &plan)
-                    .context("encoding LFM3-Audio input")?;
-                if let Some(timings) = timings.as_mut() {
-                    timings.audio_encoder = encoder_started.elapsed();
-                }
-            }
+        let start = self.position;
+        let prompt_len = reply_start - start;
+        if let Some(timings) = timings.as_mut() {
+            timings.reused_positions = start;
+            timings.prefill_rows = prompt_len;
         }
-
-        // The prompt rows and the backbone prefill.
-        let table = voice.weights.backbone[0].clone();
-        let mut inputs = vec![tokens(PREFIX_TOKENS, &prompt.prefix)];
-        let mut calls = Vec::new();
-        if start == 0 {
-            calls.push(Call {
-                entry: "qwen3.init".into(),
-                args: vec![Arg::U64(CAPACITY)],
-                bind: vec![Some(CACHE.into()), Some(HISTORY.into())],
-            });
-        }
-        let embed = |input: &str, slot: &str| Call {
-            entry: "lfm3-audio.prompt-text".into(),
-            args: vec![Arg::Input(input.into()), table.clone()],
-            bind: vec![Some(slot.into())],
-        };
-        if prompt.waveform.is_some() {
-            inputs.push(tokens(SUFFIX_TOKENS, &prompt.suffix));
-            calls.push(embed(PREFIX_TOKENS, PREFIX));
-            calls.push(embed(SUFFIX_TOKENS, SUFFIX));
-            calls.push(Call {
-                entry: "lfm3-audio.prompt-audio".into(),
-                args: [PREFIX, AUDIO, SUFFIX].map(|s| Arg::Slot(s.into())).into(),
-                bind: vec![Some(PROMPT.into())],
-            });
-        } else {
-            calls.push(embed(PREFIX_TOKENS, PROMPT));
-        }
-        for (slot, image_start) in &prompt.images {
-            calls.push(Call {
-                entry: "qwen3.mm-insert-image".into(),
-                args: vec![
-                    Arg::Slot(PROMPT.into()),
-                    Arg::Slot(slot.clone()),
-                    Arg::U64(*image_start as u64),
-                    Arg::U64(2048),
-                ],
-                bind: vec![Some(PROMPT.into())],
-            });
-        }
-        let mut args = vec![
-            Arg::Slot(PROMPT.into()),
-            Arg::Slot(CACHE.into()),
-            Arg::Slot(HISTORY.into()),
-            Arg::U64(start),
-            Arg::U64(CAPACITY),
-            Arg::U64(self.budget),
-            Arg::U64(task as u64),
-        ];
-        args.extend(voice.weights.backbone.iter().cloned());
-        let mut bind: Vec<_> = STATE.iter().map(|s| Some(s.to_string())).collect();
-        bind.push(Some(REPLY_START.into()));
-        calls.push(Call {
-            entry: "lfm3-audio.prepare".into(),
-            args,
-            bind,
-        });
-        inputs.extend(voice.rope_input());
-        let mut keep: Vec<String> = STATE.iter().map(|s| s.to_string()).collect();
-        keep.push(REPLY_START.into());
-        let plan = Plan {
-            inputs,
-            calls,
-            keep: keep.clone(),
-            ..Plan::default()
-        };
         if let Some((every, emit)) = stream {
-            let mut plan = plan;
-            if let Some(encode) = encode {
-                plan.inputs.splice(0..0, encode.inputs);
-                plan.calls.splice(0..0, encode.calls);
-            }
-            return self.stream(state, plan, reply_start, every, timings, started, emit);
+            let plan = self.turn_plan().stream_plan(encode, plan, every);
+            return self.stream(state, plan, reply_start, timings, started, emit);
         }
+        if let Some(encoder) = encode {
+            let encoder_started = Instant::now();
+            self.run(&mut state, &encoder).context("encoding LFM3-Audio input")?;
+            if let Some(timings) = timings.as_mut() {
+                timings.audio_encoder = encoder_started.elapsed();
+            }
+        }
+        let voice = self.voice;
         let prefill_started = Instant::now();
         self.run(&mut state, &plan)
             .context("prefilling voice conversation")?;
         if let Some(timings) = timings.as_mut() {
-            timings.reused_positions = start;
-            timings.prefill_rows = prompt_len;
             timings.backbone_prefill = prefill_started.elapsed();
         }
 
@@ -1227,93 +1070,13 @@ impl<E: Executor> Session<'_, E> {
     fn stream(
         &mut self,
         mut state: E::State,
-        prefill: Plan,
+        plan: Plan,
         reply_start: u64,
-        every: u64,
         mut timings: Option<&mut ReplyTimings>,
         started: Instant,
         emit: &mut dyn FnMut(&Chunk, &[u8]) -> bool,
     ) -> Result<VoiceReply> {
         let voice = self.voice;
-        let mut args = vec![
-            StepArg::Arg(Arg::Slot(REPLY_START.into())),
-            StepArg::Arg(Arg::Counter(0)),
-        ];
-        args.extend(
-            [self.slots_per_call, self.budget, CAPACITY, self.seed]
-                .map(|n| StepArg::Arg(Arg::U64(n))),
-        );
-        args.extend(STATE.map(|s| StepArg::Arg(Arg::Slot(s.into()))));
-        let weights = &voice.weights;
-        args.extend(
-            weights
-                .backbone
-                .iter()
-                .chain(&weights.depth)
-                .chain(&weights.turn)
-                .cloned()
-                .map(StepArg::Arg),
-        );
-        args.extend([
-            StepArg::Arg(Arg::U64(every)),
-            StepArg::FirstThen {
-                first: Arg::Zeroed(32),
-                then: Arg::Slot(stream::CURSOR.into()),
-            },
-            StepArg::Arg(Arg::Input(stream::WINDOW.into())),
-        ]);
-        args.extend(weights.decode.iter().cloned().map(StepArg::Arg));
-        let mut bind: Vec<_> = STATE.iter().map(|s| Some(s.to_string())).collect();
-        bind.extend(
-            [
-                stream::CURSOR,
-                stream::TEXT_CHUNK,
-                stream::TEXT_LEN,
-                stream::PCM,
-                stream::PCM_LEN,
-                stream::CONTROL,
-            ]
-            .map(|s| Some(s.to_owned())),
-        );
-        let mut plan = prefill;
-        plan.inputs.push(Buffer {
-            name: stream::WINDOW.into(),
-            data: Data::F32(voice.window.clone()),
-        });
-        // After the slots run out, steps only flush held-back samples.
-        let max_steps = (self.budget + 1).div_ceil(self.slots_per_call) + every - 1;
-        plan.step = Some(Step {
-            entry: stream::STREAM.into(),
-            args,
-            bind,
-            stop: Some(Stop {
-                slot: stream::CONTROL.into(),
-                any_of: vec![1],
-            }),
-            chunks: vec![
-                Chunk {
-                    slot: stream::TEXT_CHUNK.into(),
-                    len: Some(stream::TEXT_LEN.into()),
-                    name: "emitted".into(),
-                    format: U64LE.into(),
-                    max_bytes: stream::MAX_TEXT_BYTES,
-                },
-                Chunk {
-                    slot: stream::PCM.into(),
-                    len: Some(stream::PCM_LEN.into()),
-                    name: "audio".into(),
-                    format: stream::PCM_FORMAT.into(),
-                    max_bytes: stream::MAX_PCM_BYTES,
-                },
-                Chunk::u64(stream::CONTROL, "control"),
-            ],
-            max_steps,
-        });
-        plan.outputs = vec![Output {
-            slot: PROGRESS.into(),
-            max_bytes: 1024,
-        }];
-        plan.keep = vec![CACHE.into(), HISTORY.into()];
         let (mut tokens, mut pcm, mut finished) = (Vec::new(), Vec::new(), false);
         let (mut first_text, mut first_audio) = (None, None);
         let outputs = self
