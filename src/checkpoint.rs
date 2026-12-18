@@ -1,4 +1,5 @@
 use std::{
+    cmp::Reverse,
     collections::{BTreeSet, HashMap, HashSet},
     fs::{self, File},
     path::{Path, PathBuf},
@@ -96,7 +97,6 @@ struct GpuGgufFile {
 
 enum GpuStorage {
     Mapped(GpuRegistration),
-    Device(MemOwn),
     Selected(HashMap<usize, ResidentTensor>),
 }
 
@@ -184,20 +184,22 @@ impl Checkpoint {
         let mut placement = WeightPlacement::new(dialect)?;
         let gpu_files = files
             .into_iter()
-            .map(|file| {
+            .enumerate()
+            .map(|(file_index, file)| {
                 // SAFETY: GpuGgufFile drops the registration before the mapping.
                 let registration = unsafe { placement.register(&file.bytes) };
                 let storage = if let Some(registration) = registration {
                     GpuStorage::Mapped(registration)
                 } else {
-                    MemOwn::from_u8_slice(&file.bytes, dialect)
-                        .map(GpuStorage::Device)
+                    let views = file.device_views(file_index)?;
+                    let tensors = prepare_selected(&file, views, dialect, &mut placement)
                         .with_context(|| {
                             format!(
-                                "failed to copy GGUF {} to {dialect:?} device memory",
+                                "uploading tensors from {} to {dialect:?}",
                                 file.path.display()
                             )
-                        })?
+                        })?;
+                    GpuStorage::Selected(tensors)
                 };
                 Ok(GpuGgufFile { storage, file })
             })
@@ -232,13 +234,12 @@ impl Checkpoint {
         );
         match &gpu_file.storage {
             GpuStorage::Mapped(mapping) => mapping.reference(view.file_offset, view.byte_len),
-            GpuStorage::Device(copy) => device_view(copy, view.file_offset, view.byte_len),
             GpuStorage::Selected(tensors) => match tensors
                 .get(&view.file_offset)
                 .context("GGUF tensor was not retained")?
             {
                 ResidentTensor::Mapped(mapping) => mapping.gpu_ref(),
-                ResidentTensor::Device(copy) => device_view(copy, 0, view.byte_len),
+                ResidentTensor::Device(copy) => device_view(copy, view.byte_len),
             },
         }
     }
@@ -278,7 +279,6 @@ impl Checkpoint {
         for file in &self.files {
             match &file.storage {
                 GpuStorage::Mapped(_) => mapped = true,
-                GpuStorage::Device(_) => device = true,
                 GpuStorage::Selected(tensors) => {
                     for tensor in tensors.values() {
                         match tensor {
@@ -338,22 +338,13 @@ fn group_views(
     Ok(views)
 }
 
-fn device_view(copy: &MemOwn, offset: usize, len: usize) -> Result<MemRef<'_>> {
+fn device_view(copy: &MemOwn, len: usize) -> Result<MemRef<'_>> {
     ensure!(
-        offset
-            .checked_add(len)
-            .is_some_and(|end| end as u64 <= copy.byte_len()),
+        len as u64 <= copy.byte_len(),
         "GGUF device view is out of bounds"
     );
     // SAFETY: the range lies in the live device allocation owned by copy.
-    Ok(unsafe {
-        MemRef::from_raw_parts(
-            copy.as_ptr().cast::<u8>().wrapping_add(offset).cast(),
-            len as u64,
-            copy.dialect(),
-            copy,
-        )
-    })
+    Ok(unsafe { MemRef::from_raw_parts(copy.as_ptr(), len as u64, copy.dialect(), copy) })
 }
 
 fn prepare_selected(
@@ -370,13 +361,13 @@ fn prepare_selected(
         .map(|view| {
             let start = view.file_offset;
             let len = view.byte_len;
-            if placement.maps_host()
+            if len != 0
+                && placement.maps_host()
                 && let Some(host_file) = &host_file
                 && let Some(mapping) = MappedWeight::from_file(host_file, start, len, placement)?
             {
                 return Ok((start, ResidentTensor::Mapped(mapping)));
             }
-            ensure!(len != 0, "cannot copy an empty GGUF mapping");
             let tensor = ResidentTensor::Device(MemOwn::from_u8_slice(
                 &file.bytes[start..start + len],
                 dialect,
@@ -1027,25 +1018,40 @@ impl GgufFile {
             expected_dtype,
             spec.name
         );
-        let element_count = spec
+        self.payload_view(&spec.gguf_name, info, file_index)
+    }
+
+    fn device_views(&self, file_index: usize) -> Result<Vec<TensorView>> {
+        let mut views = self
+            .tensors
+            .iter()
+            .map(|(name, info)| self.payload_view(name, info, file_index))
+            .collect::<Result<Vec<_>>>()?;
+        // Upload sequentially. Views sharing an offset borrow the largest allocation there.
+        views.sort_unstable_by_key(|view| (view.file_offset, Reverse(view.byte_len)));
+        views.dedup_by_key(|view| view.file_offset);
+        Ok(views)
+    }
+
+    fn payload_view(&self, name: &str, info: &TensorInfo, file_index: usize) -> Result<TensorView> {
+        let element_count = info
             .shape
             .iter()
             .try_fold(1_usize, |count, &dimension| count.checked_mul(dimension))
-            .with_context(|| format!("tensor {} element count overflowed", spec.gguf_name))?;
+            .with_context(|| format!("tensor {name} element count overflowed"))?;
         let byte_len = element_count
             .checked_mul(info.dtype.element_size())
-            .with_context(|| format!("tensor {} byte count overflowed", spec.gguf_name))?;
+            .with_context(|| format!("tensor {name} byte count overflowed"))?;
         let file_offset = self
             .data_start
             .checked_add(info.relative_offset)
-            .with_context(|| format!("tensor {} file offset overflowed", spec.gguf_name))?;
+            .with_context(|| format!("tensor {name} file offset overflowed"))?;
         let end = file_offset
             .checked_add(byte_len)
-            .with_context(|| format!("tensor {} range overflowed", spec.gguf_name))?;
+            .with_context(|| format!("tensor {name} range overflowed"))?;
         ensure!(
             end <= self.bytes.len(),
-            "GGUF tensor {} range {file_offset}..{end} exceeds file length {}",
-            spec.gguf_name,
+            "GGUF tensor {name} range {file_offset}..{end} exceeds file length {}",
             self.bytes.len()
         );
         Ok(TensorView {
@@ -1555,7 +1561,7 @@ mod tests {
     }
 
     #[test]
-    fn gguf_prefix_selects_globals_and_retained_tensors_across_shards() -> Result<()> {
+    fn gguf_full_and_prefix_tensor_ranges_across_shards() -> Result<()> {
         let mut full = ModelConfig::qwen3_0_6b();
         full.num_layers = 2;
         full.num_nextn_layers = 1;
@@ -1584,7 +1590,7 @@ mod tests {
             push_u32(&mut bytes, GGUF_VERSION);
             push_u64(&mut bytes, specs.len() as u64);
             push_u64(&mut bytes, 0);
-            let mut offset = 0;
+            let mut payload = Vec::new();
             for spec in specs {
                 push_string(&mut bytes, &spec.gguf_name);
                 push_u32(&mut bytes, spec.shape.len() as u32);
@@ -1597,10 +1603,12 @@ mod tests {
                     (30, 2)
                 };
                 push_u32(&mut bytes, dtype);
-                push_u64(&mut bytes, offset as u64);
-                offset += (spec.element_count() * size).next_multiple_of(DEFAULT_ALIGNMENT);
+                push_u64(&mut bytes, payload.len() as u64);
+                payload.resize(payload.len() + spec.element_count() * size, 0x7f);
+                payload.resize(payload.len().next_multiple_of(DEFAULT_ALIGNMENT), 0);
             }
-            bytes.resize(bytes.len().next_multiple_of(DEFAULT_ALIGNMENT) + offset, 0);
+            bytes.resize(bytes.len().next_multiple_of(DEFAULT_ALIGNMENT), 0);
+            bytes.extend(payload);
             fs::write(path, bytes)?;
             Ok(())
         };
@@ -1614,12 +1622,12 @@ mod tests {
             .partition::<Vec<_>, _>(|spec| spec.gguf_name.starts_with("blk.0."));
         write_shard(&paths[0], &first)?;
         write_shard(&paths[1], &second)?;
-        let result = open_gguf_files(&paths[0])
-            .and_then(|files| select_prefix_views(&files, &full, &weight_specs(&prefix)?));
+        let files = open_gguf_files(&paths[0]);
         for path in paths {
             fs::remove_file(path)?;
         }
-        let (selected, views) = result?;
+        let files = files?;
+        let (selected, views) = select_prefix_views(&files, &full, &weight_specs(&prefix)?)?;
         assert_eq!(selected["token_embd.weight"], 1);
         assert_eq!(selected["output_norm.weight"], 1);
         assert_eq!(selected["blk.0.attn_q.weight"], 0);
@@ -1629,6 +1637,20 @@ mod tests {
                 .all(|name| !name.starts_with("blk.1.") && !name.starts_with("blk.2."))
         );
         assert_eq!(views.iter().map(Vec::len).sum::<usize>(), selected.len());
+
+        for (file_index, (file, specs)) in files.iter().zip([first, second]).enumerate() {
+            let views = file.device_views(file_index)?;
+            assert_eq!(views.len(), specs.len());
+            for (view, spec) in views.iter().zip(specs) {
+                let expected = file.tensor_view(spec, file_index)?;
+                assert_eq!(
+                    (view.file_index, view.file_offset, view.byte_len),
+                    (expected.file_index, expected.file_offset, expected.byte_len)
+                );
+                let payload = &file.bytes[view.file_offset..view.file_offset + view.byte_len];
+                assert!(payload.iter().all(|&byte| byte == 0x7f));
+            }
+        }
         Ok(())
     }
 
