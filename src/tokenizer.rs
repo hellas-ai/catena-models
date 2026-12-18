@@ -143,7 +143,7 @@ impl QwenTokenizer {
             .transpose()
     }
 
-    fn from_gguf_metadata(metadata: GgufTokenizerMetadata) -> Result<Self> {
+    pub(crate) fn from_gguf_metadata(metadata: GgufTokenizerMetadata) -> Result<Self> {
         ensure!(
             metadata.model.as_deref() == Some("gpt2"),
             "unsupported GGUF tokenizer model {:?}; expected gpt2",
@@ -286,6 +286,42 @@ impl QwenTokenizer {
             .filter(|t| t.special)
             .map(|t| t.content.clone())
             .collect()
+    }
+
+    pub(crate) fn added_tokens(&self) -> impl Iterator<Item = &str> {
+        self.inner
+            .get_added_vocabulary()
+            .get_added_tokens_decoder()
+            .values()
+            .map(|t| t.content.as_str())
+    }
+
+    /// Encode text through the base model, skipping added-token matching.
+    /// Passing false to Tokenizer::encode only disables post-processing.
+    pub(crate) fn encode_text(&self, text: &str) -> Result<Vec<u64>> {
+        use tokenizers::{Model, Normalizer, OffsetType, PreTokenizedString, PreTokenizer};
+        let mut input = PreTokenizedString::from(text);
+        if let Some(normalizer) = self.inner.get_normalizer() {
+            input
+                .normalize(|s| normalizer.normalize(s))
+                .map_err(anyhow::Error::from_boxed)?;
+        }
+        if let Some(pre) = self.inner.get_pre_tokenizer() {
+            pre.pre_tokenize(&mut input)
+                .map_err(anyhow::Error::from_boxed)?;
+        }
+        input
+            .tokenize(|s| self.inner.get_model().tokenize(s.get()))
+            .map_err(anyhow::Error::from_boxed)?;
+        let encoding = input
+            .into_encoding(None, 0, OffsetType::None)
+            .map_err(anyhow::Error::from_boxed)?;
+        let added = self.inner.get_added_vocabulary().get_added_tokens_decoder();
+        ensure!(
+            !encoding.get_ids().iter().any(|id| added.contains_key(id)),
+            "base tokenizer produced a control token"
+        );
+        Ok(encoding.get_ids().iter().copied().map(u64::from).collect())
     }
 
     pub fn encode_without_special_tokens(&self, prompt: &str) -> Result<Vec<u64>> {

@@ -244,11 +244,27 @@ fn backbone_bindings(config: &ModelConfig) -> Result<Vec<Binding>> {
 /// Render `messages` and `tools` with the checkpoint's chat template and an
 /// assistant generation prompt.
 fn render_prompt(tokenizer: &QwenTokenizer, messages: &[Json], tools: &[Json]) -> Result<String> {
-    let mut env = minijinja::Environment::new();
-    env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
     let source = tokenizer
         .chat_template()
         .context("missing LFM3 chat template")?;
+    render_template(
+        source,
+        tokenizer.bos_token(),
+        tokenizer.eos_token(),
+        messages,
+        tools,
+    )
+}
+
+fn render_template(
+    source: &str,
+    bos: &str,
+    eos: &str,
+    messages: &[Json],
+    tools: &[Json],
+) -> Result<String> {
+    let mut env = minijinja::Environment::new();
+    env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
     let source = source
         .replace("{%- generation -%}", "")
         .replace("{%- endgeneration -%}", "");
@@ -256,7 +272,7 @@ fn render_prompt(tokenizer: &QwenTokenizer, messages: &[Json], tools: &[Json]) -
     let template = env.get_template("voice")?;
     Ok(template.render(minijinja::context! {
         messages, tools, add_generation_prompt => true,
-        bos_token => tokenizer.bos_token(), eos_token => tokenizer.eos_token(),
+        bos_token => bos, eos_token => eos,
         enable_thinking => false,
     })?)
 }
